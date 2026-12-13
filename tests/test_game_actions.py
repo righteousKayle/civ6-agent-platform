@@ -1,0 +1,316 @@
+import sys
+import unittest
+import ctypes
+import ctypes.util
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from civ6_advisor.actions.catalog import ACTIONS
+from civ6_advisor.actions.service import ActionService, game_script
+from civ6_advisor.actions.tuner import Connection, Tuner
+
+
+GAME = {"session": "2:123", "turn": 1, "player": 0, "control_token": "beef:3"}
+
+
+class GameActionsTest(unittest.TestCase):
+    def test_first_meet_choices_for_existing_observer(self):
+        library = ctypes.util.find_library('lua5.3')
+        if not library:
+            self.skipTest('Lua 5.3 runtime unavailable')
+        lua = ctypes.CDLL(library)
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.luaL_loadstring.restype = ctypes.c_int
+        lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_void_p]
+        lua.lua_pcallk.restype = ctypes.c_int
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        self.addCleanup(lua.lua_close, state)
+        lua.luaL_openlibs(state)
+        source = Path('civ6_advisor/actions/observe.lua').read_text()
+        script = '''
+ExposedMembers = {Civ6AdvisorControlToken = "token"}
+DiplomacyManager = {IsSessionIDOpen = function(id) return id == 4 end}
+Civ6AdvisorDialogueObserver = true
+Civ6AdvisorDialogue = {id=4, token="token", kind="FIRST_MEET_NEAR_INITIATOR", subtype="NONE", choices=""}
+''' + source + '''
+assert(pendingDialogue(0).choices == "WELCOME,EXIT")
+Civ6AdvisorDialogue.subtype = "POSITIVE"
+assert(pendingDialogue(0).choices == "EXIT")
+Civ6AdvisorDialogue.kind = "DECLARE_FRIEND"
+Civ6AdvisorDialogue.subtype = "AI_REFUSE_DEAL"
+Civ6AdvisorDialogue.choices = ""
+assert(pendingDialogue(0).choices == "EXIT")
+Civ6AdvisorDialogue.kind = "DIPLOMATIC_KUDO"
+Civ6AdvisorDialogue.subtype = "NONE"
+Civ6AdvisorDialogue.choices = ""
+assert(pendingDialogue(0).choices == "EXIT")
+Civ6AdvisorDialogue.kind = "DIPLOMATIC_WARNING"
+Civ6AdvisorDialogue.subtype = "NONE"
+Civ6AdvisorDialogue.choices = ""
+assert(pendingDialogue(0).choices == "EXIT")
+Civ6AdvisorDialogue.kind = "DECLARE_SURPRISE_WAR"
+Civ6AdvisorDialogue.subtype = "NONE"
+Civ6AdvisorDialogue.choices = ""
+assert(pendingDialogue(0).choices == "EXIT")
+Civ6AdvisorDialogue.kind = "RESIDENT_EMBASSY"
+Civ6AdvisorDialogue.subtype = "AI_ACCEPT_DEAL"
+Civ6AdvisorDialogue.choices = ""
+assert(pendingDialogue(0).choices == "EXIT")
+Civ6AdvisorDialogue.kind = "UNKNOWN_DECISION"
+Civ6AdvisorDialogue.subtype = "NONE"
+Civ6AdvisorDialogue.choices = ""
+assert(pendingDialogue(0).choices == "")
+Civ6AdvisorDialogue.id = 5
+assert(pendingDialogue(0) == nil)
+'''
+        self.assertEqual(lua.luaL_loadstring(state, script.encode()), 0)
+        self.assertEqual(lua.lua_pcallk(state, 0, 0, 0, 0, None), 0)
+
+    def setUp(self):
+        self.tuner = Mock()
+        self.tuner.run.return_value = "submitted"
+        self.service = ActionService(self.tuner, lambda: {"connection": "connected", "game": GAME})
+
+    def test_writes_are_bound_to_game_and_turn(self):
+        wrong = self.service.execute("move_unit", {"unit_id": 8, "x": 4, "y": 3},
+                                     "2:100", 1, "test", False)
+        self.assertEqual(wrong["status"], "blocked")
+        self.tuner.run.assert_not_called()
+        actual = self.service.execute("move_unit", {"unit_id": 8, "x": 4, "y": 3},
+                                      GAME["session"], 1, "test", False)
+        self.assertEqual(actual["status"], "submitted")
+        script = self.tuner.run.call_args.args[0]
+        self.assertIn('local expectedToken = "beef:3"', script)
+        self.assertIn('local requestId = "test"', script)
+
+    def test_rejects_undeclared_and_unescaped_action_parameters(self):
+        for params in ({"city_id": 1, "item": 'UNIT_SCOUT"; bad()'},
+                       {"city_id": 1, "item": "UNIT_SCOUT", "x": 1}):
+            with self.assertRaises(ValueError):
+                self.service.execute("set_production", params, GAME["session"], 1, "test", False)
+        self.tuner.run.assert_not_called()
+
+    def test_preview_and_unknown_result(self):
+        script = game_script(ACTIONS["end_turn"], {}, GAME, "test", True)
+        self.assertIn("local checkOnly = true", script)
+        self.tuner.run.side_effect = TimeoutError("reply lost")
+        result = self.service.execute("end_turn", {}, GAME["session"], 1, "test", False)
+        self.assertEqual(result["status"], "unknown")
+        self.assertEqual(result["request_id"], "test")
+
+    def test_windows_frames_and_persistent_connection(self):
+        server = r'''
+import re, struct, sys
+while header := sys.stdin.buffer.read(8):
+    length, tag = struct.unpack("<Ii", header)
+    payload = sys.stdin.buffer.read(length).rstrip(b"\0")
+    if payload == b"LSQ:":
+        result = b"LSQ:4\0GameCore_Tuner\0" + b"15\0InGame"
+    else:
+        assert tag == 3 and payload.startswith(b"CMD:15:")
+        token = re.search(rb'CIV6_CONTROL_[a-f0-9]+\|',payload)[0]
+        result = b"O\0InGame: " + token + b"ready"
+    response = result + b"\0"
+    sys.stdout.buffer.write(struct.pack("<Ii",len(response),tag) + response)
+    sys.stdout.buffer.flush()
+'''
+        tuner = Tuner("unused")
+        tuner.command = [sys.executable, "-u", "-c", server]
+        self.addCleanup(tuner.close)
+        self.assertEqual(tuner.run('respond("ready")'), "ready")
+        first = tuner.connection
+        self.assertEqual(tuner.run('respond("ready")'), "ready")
+        self.assertIs(tuner.connection, first)
+
+    def test_stalled_windows_pipe_drops_the_connection(self):
+        tuner = Tuner("unused")
+        tuner.command = [sys.executable, "-c", "import time; time.sleep(30)"]
+        self.addCleanup(tuner.close)
+        with patch.object(Connection, "game_context", return_value=15):
+            with self.assertRaisesRegex(ConnectionError, "did not accept the request"):
+                tuner.run("--" + "x" * (1024 * 1024))
+        self.assertIsNone(tuner.connection)
+
+    def test_inspect_parses_builder_tasks(self):
+        # 19 core fields + 6 extra fields (economy, city_states, met_civs, city_meta, avail_govs, builder_tasks)
+        core = [
+            "true", "NONE", "false", "false", "TECH_MINING", "CIVIC_CODE_OF_LAWS",
+            "TECH_POTTERY", "CIVIC_CRAFTSMANSHIP",
+            "196608,UNIT_BUILDER,56,14,2,0,-1",
+            "65536,56,14,2,0,-",
+            "-,-", "", "196608", "", "", "skip_unit",
+            "observed", "", "",
+        ]
+        extra = [
+            "50,5,3,2,0,0,0,0,0,0,0,酋邦,0",
+            "", "", "", "",
+            "196608,56,14,3,IMPROVEMENT_MINE,57:14:IMPROVEMENT_PASTURE:RESOURCE_CATTLE:牛:TERRAIN_GRASS::1:2/55:15:IMPROVEMENT_FARM:::TERRAIN_PLAINS::1:0",
+        ]
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+        self.assertEqual(len(inspected["builder_tasks"]), 1)
+        bt = inspected["builder_tasks"][0]
+        self.assertEqual(bt["unit_id"], 196608)
+        self.assertEqual(bt["charges"], 3)
+        self.assertEqual(bt["can_build_here"], ["IMPROVEMENT_MINE"])
+        self.assertEqual(len(bt["nearby_targets"]), 2)
+        self.assertEqual(bt["nearby_targets"][0]["improvement"], "IMPROVEMENT_PASTURE")
+        self.assertEqual(bt["nearby_targets"][0]["resource_name"], "牛")
+        self.assertEqual(bt["nearby_targets"][0]["distance"], 1)
+        self.assertEqual(bt["nearby_targets"][0]["priority"], 2)
+
+    def test_inspect_parses_wonders_diplomacy_governors_gp_religion(self):
+        core = [
+            "true", "ENDTURN_BLOCKING_PRODUCTION", "false", "false",
+            "TECH_MASONRY", "CIVIC_EARLY_EMPIRE",
+            "TECH_IRON_WORKING,TECH_WRITING", "CIVIC_POLITICAL_PHILOSOPHY",
+            "327682,UNIT_WARRIOR,20,31,2,0,-1",
+            "65536,20,30,4,0,-",
+            "-,-", "9,1,DELEGATION,FIRST_MEET,2,WELCOME,REFUSE,EXIT", "327682",
+            "65536,UNIT_SCOUT,BUILDING_GRANARY", "", "skip_unit",
+            "observed", "", "",
+        ]
+        extra = [
+            "180,12.5,14.2,8.0,30,2.5,20,2,8,0,1,酋邦,24,31",
+            "12,日内瓦,scientific,2,0,0,CIVILIZATION_GENEVA",
+            "1,马其顿,亚历山大,0,-4,CIVILIZATION_MACEDON,LEADER_ALEXANDER",
+            "65536,西安,0,8,10,6,5,26,100",
+            "GOVERNMENT_CLASSICAL_REPUBLIC",
+            "",
+            # Extra[6]: placement_candidates
+            "65536,BUILDING_PYRAMIDS:WONDER:14:21_30/22_30,DISTRICT_CAMPUS:DISTRICT:6:19_30",
+            # Extra[7]: own_districts ~ built_wonders ~ natural_wonders
+            "65536:DISTRICT_HOLY_SITE~BUILDING_STONEHENGE:1~FEATURE_PANTANAL:15:18",
+            # Extra[8]: diplomacy_details ~ extra_luxuries ~ strategic_resources
+            "1:CIVILIZATION_MACEDON:LEADER_ALEXANDER:DIPLOMATIC_DELEGATION/DECLARE_FRIEND/MAKE_DEAL:0:0:0:220:15.5:THEM=GOLD*95@0+ME=RESOURCE_IRON*18@0~RESOURCE_SILK=2~RESOURCE_IRON=20_2,RESOURCE_NITER=10_1",
+            # Extra[9]: governors
+            "1~GOVERNOR_THE_RESOURCE_MANAGER,GOVERNOR_THE_EDUCATOR~GOVERNOR_THE_DEFENDER:65536:1:GOVERNOR_PROMOTION_REDOUBT:GOVERNOR_PROMOTION_GARRISON_COMMANDER",
+            # Extra[10]: great_people
+            "42,GREAT_PERSON_INDIVIDUAL_HYPATIA,GREAT_PERSON_CLASS_SCIENTIST,1,1,1,600,1,400",
+            # Extra[11]: religion ~ upgrades/promos ~ trade
+            "1:BELIEF_RELIGIOUS_SETTLEMENTS/BELIEF_GOD_OF_THE_FORGE~327682:1:UNIT_SWORDSMAN:110:PROMOTION_BATTLECRY:15:15:0~0:1:65537_25_22_0",
+        ]
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        self.assertEqual(inspected["economy"]["golden_age_threshold"], 31)
+        self.assertEqual(inspected["economy"]["era_score"], 24)
+        self.assertEqual(inspected["city_states"][0]["civ_type"], "CIVILIZATION_GENEVA")
+        self.assertEqual(inspected["met_civs"][0]["leader_type"], "LEADER_ALEXANDER")
+
+        self.assertEqual(len(inspected["placement_candidates"]), 1)
+        items = inspected["placement_candidates"][0]["items"]
+        self.assertEqual(items[0]["item"], "BUILDING_PYRAMIDS")
+        self.assertEqual(items[0]["kind"], "WONDER")
+        self.assertEqual(items[0]["valid_tiles"][0], {"x": 21, "y": 30})
+        self.assertEqual(items[1]["item"], "DISTRICT_CAMPUS")
+
+        self.assertEqual(inspected["city_districts"]["65536"], ["DISTRICT_HOLY_SITE"])
+        self.assertEqual(inspected["built_wonders"], [{"wonder": "BUILDING_STONEHENGE", "owner_player": 1}])
+        self.assertEqual(inspected["natural_wonders"], [{"feature": "FEATURE_PANTANAL", "x": 15, "y": 18}])
+
+        dip = inspected["diplomacy_details"][0]
+        self.assertEqual(dip["leader_type"], "LEADER_ALEXANDER")
+        self.assertIn("DIPLOMATIC_DELEGATION", dip["available_actions"])
+        self.assertEqual(dip["gold"], 220.0)
+        self.assertIn("RESOURCE_IRON", dip["incoming_deal"])
+        self.assertEqual(inspected["extra_luxuries"], {"RESOURCE_SILK": 2})
+        self.assertEqual(inspected["strategic_resources"]["RESOURCE_NITER"]["amount"], 10)
+
+        self.assertEqual(inspected["governors"]["points_available"], 1)
+        self.assertIn("GOVERNOR_THE_RESOURCE_MANAGER", inspected["governors"]["available_to_appoint"])
+        self.assertEqual(inspected["governors"]["appointed"][0]["governor_type"], "GOVERNOR_THE_DEFENDER")
+
+        self.assertEqual(inspected["great_people"][0]["individual_type"], "GREAT_PERSON_INDIVIDUAL_HYPATIA")
+        self.assertTrue(inspected["great_people"][0]["can_recruit"])
+
+        self.assertTrue(inspected["religion"]["can_choose_pantheon"])
+        self.assertIn("BELIEF_RELIGIOUS_SETTLEMENTS", inspected["religion"]["available_pantheons"])
+        self.assertEqual(inspected["unit_upgrades"][0]["to_type"], "UNIT_SWORDSMAN")
+        self.assertEqual(inspected["unit_promotions"][0]["available_promotions"], ["PROMOTION_BATTLECRY"])
+        self.assertEqual(inspected["unit_experience"]["327682"], {"xp": 15, "next_level_xp": 15, "level": 0})
+        self.assertEqual(inspected["trade"]["capacity"], 1)
+        self.assertEqual(inspected["trade"]["targets"][0]["x"], 25)
+
+    def test_inspect_parses_match_meta_and_game_modes(self):
+        core = [
+            "true", "ENDTURN_BLOCKING_UNITS", "true", "false", "", "CIVIC_CODE_OF_LAWS",
+            "TECH_POTTERY", "CIVIC_CODE_OF_LAWS",
+            "65536,UNIT_SETTLER,37,12,2,0,-1", "", "-,-", "", "65536", "", "", "found_city",
+            "observed", "", "",
+        ]
+        extra = [
+            "", "", "", "", "", "", "", "", "", "", "", "", "",
+            "RULESET_EXPANSION_2~CIVILIZATION_CHINA~中国~LEADER_QIN~秦始皇（天命者）~DIFFICULTY_PRINCE~王子~GAMESPEED_STANDARD~标准~Continents.lua~大陆~MAPSIZE_DUEL~决斗~GAMEMODE_MONOPOLIES:垄断与公司模式;GAMEMODE_SECRETSOCIETIES:秘密结社模式",
+        ]
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        self.assertEqual(inspected["ruleset"], "RULESET_EXPANSION_2")
+        self.assertEqual(inspected["game_modes"], [
+            {"id": "GAMEMODE_MONOPOLIES", "name": "垄断与公司模式"},
+            {"id": "GAMEMODE_SECRETSOCIETIES", "name": "秘密结社模式"},
+        ])
+        meta = inspected["match_meta"]
+        self.assertEqual(meta["civilization_name"], "中国")
+        self.assertEqual(meta["leader_name"], "秦始皇（天命者）")
+        self.assertEqual(meta["difficulty_name"], "王子")
+        self.assertEqual(meta["game_speed_name"], "标准")
+        self.assertEqual(meta["map_name"], "大陆")
+        self.assertEqual(meta["map_size_name"], "决斗")
+
+    def test_inspect_map_parses_strategic_snapshot(self):
+        players = "0,me,me,,中国,秦始皇,#1A8738,#F5F5DC;63,barbarian,barbarian,,蛮族,,#8B0000,#111111"
+        tiles = ";".join([
+            "37,12,2,g,for,3,0,RESOURCE_WHEAT:B,IMPROVEMENT_FARM,DISTRICT_CITY_CENTER,,0,1,2.2.1.0.0.0",
+            "38,12,1,ph,,0,,RESOURCE_IRON:S,IMPROVEMENT_MINE!,,, , ,1.3.0.0.0.0".replace(" ", ""),
+        ])
+        cities = "0,65536,西安,37,12,3,1,20,100,0"
+        units = "0,131073,UNIT_WARRIOR,勇士,35,10,100,2,combat;63,999,UNIT_SCOUT,侦察兵,38,12,80,3,recon"
+        self.tuner.run.return_value = "|".join(["map", "84", "54", "1", "0", players, tiles, cities, units])
+        snap = self.service.inspect_map(GAME)
+
+        self.assertEqual(snap["width"], 84)
+        self.assertEqual(snap["height"], 54)
+        self.assertTrue(snap["wrap_x"])
+        self.assertEqual(len(snap["players"]), 2)
+        self.assertEqual(snap["players"][0]["primary_color"], "#1A8738")
+        self.assertEqual(len(snap["tiles"]), 2)
+        self.assertEqual(snap["tiles"][0]["t"], "g")
+        self.assertEqual(snap["tiles"][0]["f"], "for")
+        self.assertEqual(snap["tiles"][0]["rv"], 3)
+        self.assertEqual(snap["tiles"][0]["ow"], 0)
+        self.assertEqual(snap["tiles"][0]["rs"], "RESOURCE_WHEAT")
+        self.assertEqual(snap["tiles"][0]["rc"], "B")
+        self.assertEqual(snap["tiles"][0]["di"], "DISTRICT_CITY_CENTER")
+        self.assertEqual(snap["tiles"][0]["ylds"], [2, 2, 1, 0, 0, 0])
+        self.assertTrue(snap["tiles"][0]["fw"])
+        self.assertTrue(snap["tiles"][1]["ip"])
+        self.assertEqual(snap["cities"][0]["name"], "西安")
+        self.assertTrue(snap["cities"][0]["is_capital"])
+        self.assertEqual(len(snap["units"]), 2)
+        self.assertEqual(snap["units"][1]["owner"], 63)
+
+    def test_inspect_parses_active_wonder_sites_and_map_info(self):
+        core = [
+            "true", "ENDTURN_BLOCKING_UNITS", "false", "false", "TECH_MINING", "CIVIC_CRAFTSMANSHIP",
+            "TECH_POTTERY", "CIVIC_FOREIGN_TRADE",
+            "196608,UNIT_BUILDER,1,16,2,0,-1",
+            "65536,43,17,3,123,BUILDING_GREAT_BATH",
+            "-,-", "", "196608", "", "", "skip_unit",
+            "observed", "", "",
+        ]
+        extra = [""] * 15 + ["0"] + [""] * 5 + [
+            "65536:BUILDING_GREAT_BATH:43:16",
+            "44,26,1",
+        ]
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+        self.assertEqual(
+            inspected["active_wonder_sites"],
+            [{"city_id": 65536, "item": "BUILDING_GREAT_BATH", "x": 43, "y": 16}],
+        )
+        self.assertEqual(inspected["map_info"], {"width": 44, "height": 26, "wrap_x": True})

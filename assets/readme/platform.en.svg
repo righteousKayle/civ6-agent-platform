@@ -1,0 +1,84 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 740" width="1280" height="740" font-family="Inter,Arial,Noto Sans CJK SC,sans-serif" role="img" aria-labelledby="title">
+<title id="title">CIV6-AI platform and cross-match learning</title>
+<defs>
+  <linearGradient id="bg" x2="0" y2="1"><stop stop-color="#111d34"/><stop offset=".56" stop-color="#0c1425"/><stop offset="1" stop-color="#072624"/></linearGradient>
+  <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="1" cy="1" r="1" fill="#8ea1ba" opacity=".14"/></pattern>
+  <path id="right" d="M0 0h108l-10-8m10 8-10 8" fill="none" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+</defs>
+<rect width="1280" height="740" rx="22" fill="url(#bg)"/><rect width="1280" height="740" rx="22" fill="url(#grid)"/>
+<text x="42" y="60" font-size="38" fill="#eef4ff" font-weight="800" text-anchor="start">CIV6-AI</text>
+<text x="216" y="59" font-size="30" fill="#83beff" font-weight="600" text-anchor="start">Agent Platform</text>
+<text x="1238" y="57" font-size="22" fill="#c1ccde" font-weight="500" text-anchor="end">Web console    /    Advice    ·    Approval    ·    Autoplay</text>
+<path d="M42 86H1238" stroke="#33425d" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<g transform="translate(42 128)">
+<rect width="308" height="186" rx="17" fill="#172842" stroke="#3a577a" stroke-width="1.6"/>
+<g transform="translate(21 24)"><path d="M2 6h28v20H2zM11 6v20M21 6v20M2 16h28M21 16l-5 5-5-5 5-5z" stroke="#83beff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="68" y="50" font-size="26" fill="#eef4ff" font-weight="700" text-anchor="start">Game + Mod</text>
+<path d="M22 75H286" stroke="#334b69" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="21" y="116" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Lua.log events and snapshots</text>
+<text x="21" y="154" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">FireTuner queries and actions</text>
+</g>
+<g transform="translate(486 128)">
+<rect width="308" height="186" rx="17" fill="#172842" stroke="#3a577a" stroke-width="1.6"/>
+<g transform="translate(21 24)"><path d="M4 10h23l-6-6M28 22H5l6 6" stroke="#83beff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="68" y="50" font-size="26" fill="#eef4ff" font-weight="700" text-anchor="start">MCP bridge</text>
+<path d="M22 75H286" stroke="#334b69" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="21" y="116" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">9 tools · 50 actions</text>
+<text x="21" y="154" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Sync, preflight and readback</text>
+</g>
+<g transform="translate(930 128)">
+<rect width="308" height="186" rx="17" fill="#172842" stroke="#3a577a" stroke-width="1.6"/>
+<g transform="translate(21 24)"><path d="M6 6h20v20H6zM12 12h8v8h-8zM11 2v4M21 2v4M11 26v4M21 26v4M2 11h4M2 21h4M26 11h4M26 21h4" stroke="#83beff" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="68" y="50" font-size="26" fill="#eef4ff" font-weight="700" text-anchor="start">Xiaowen agent</text>
+<path d="M22 75H286" stroke="#334b69" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="21" y="116" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Local model or hosted API</text>
+<text x="21" y="154" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Retrieve strategies and plan</text>
+</g>
+<g transform="translate(42 508)">
+<rect width="308" height="186" rx="17" fill="#0e3535" stroke="#23685d" stroke-width="1.6"/>
+<g transform="translate(21 24)"><path d="M3 3v25h26M9 22v-6M17 22V9M25 22V4" stroke="#44e7c2" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="68" y="50" font-size="26" fill="#eef4ff" font-weight="700" text-anchor="start">Turn scoring</text>
+<path d="M22 75H286" stroke="#25534d" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="21" y="116" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Execution, tactics, economy</text>
+<text x="21" y="154" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Pacing checks at T+5, T+15</text>
+</g>
+<g transform="translate(486 508)">
+<rect width="308" height="186" rx="17" fill="#0e3535" stroke="#23685d" stroke-width="1.6"/>
+<g transform="translate(21 24)"><path d="M16 3 28 8v8q0 8-12 14Q4 24 4 16V8zM10 15l4 4 8-8" stroke="#44e7c2" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="68" y="50" font-size="26" fill="#eef4ff" font-weight="700" text-anchor="start">Lesson testing</text>
+<path d="M22 75H286" stroke="#25534d" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="21" y="116" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Blind tests on past turns</text>
+<text x="21" y="154" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Live trials and replay tests</text>
+</g>
+<g transform="translate(930 508)">
+<rect width="308" height="186" rx="17" fill="#0e3535" stroke="#23685d" stroke-width="1.6"/>
+<g transform="translate(21 24)"><path d="M2 5q7-2 14 3 7-5 14-3v22q-7-2-14 2-7-4-14-2zM16 8v21M7 12l4 1M7 17l4 1M21 13l4-1M21 18l4-1" stroke="#44e7c2" stroke-width="2.4" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+</g>
+<text x="68" y="50" font-size="26" fill="#eef4ff" font-weight="700" text-anchor="start">Lesson library</text>
+<path d="M22 75H286" stroke="#25534d" stroke-width="1" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="21" y="116" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Promote or retire lessons</text>
+<text x="21" y="154" font-size="19" fill="#c1ccde" font-weight="500" text-anchor="start">Match lessons to game state</text>
+</g>
+<use href="#right" transform="translate(364 198) scale(1 1)" stroke="#83beff"/>
+<use href="#right" transform="translate(472 245) scale(-1 1)" stroke="#ffca81"/>
+<text x="418" y="178" font-size="21" fill="#83beff" font-weight="600" text-anchor="middle">Events</text>
+<text x="418" y="282" font-size="21" fill="#ffca81" font-weight="600" text-anchor="middle">Actions</text>
+<use href="#right" transform="translate(364 606) scale(1 1)" stroke="#44e7c2"/>
+<text x="418" y="579" font-size="20" fill="#44e7c2" font-weight="600" text-anchor="middle">Reflect</text>
+<use href="#right" transform="translate(808 198) scale(1 1)" stroke="#83beff"/>
+<use href="#right" transform="translate(916 245) scale(-1 1)" stroke="#ffca81"/>
+<text x="862" y="178" font-size="21" fill="#83beff" font-weight="600" text-anchor="middle">Live state</text>
+<text x="862" y="282" font-size="21" fill="#ffca81" font-weight="600" text-anchor="middle">Requests</text>
+<use href="#right" transform="translate(808 606) scale(1 1)" stroke="#44e7c2"/>
+<text x="862" y="579" font-size="20" fill="#44e7c2" font-weight="600" text-anchor="middle">Outcomes</text>
+<path d="M196 314V496l-9-12m9 12 9-12M1084 508V326l-9 12m9-12 9 12" stroke="#44e7c2" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+<text x="218" y="420" font-size="21" fill="#44e7c2" font-weight="600" text-anchor="start">Turn log</text>
+<text x="1062" y="420" font-size="21" fill="#44e7c2" font-weight="600" text-anchor="end">Lessons</text>
+<text x="640" y="400" font-size="34" fill="#eef4ff" font-weight="700" text-anchor="middle">Learn from each turn</text>
+<text x="640" y="445" font-size="20" fill="#44e7c2" font-weight="500" text-anchor="middle">Update the lesson library without changing model weights</text>
+</svg>

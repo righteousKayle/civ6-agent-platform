@@ -1,0 +1,321 @@
+CREATE TABLE IF NOT EXISTS wiki_entries (
+  id SERIAL PRIMARY KEY,
+  slug TEXT UNIQUE NOT NULL,
+  category TEXT NOT NULL,
+  entity_type TEXT NOT NULL DEFAULT 'GUIDE',
+  entity_code TEXT NOT NULL DEFAULT '',
+  title TEXT NOT NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  content_md TEXT NOT NULL DEFAULT '',
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  data_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  source_kind TEXT NOT NULL DEFAULT 'curated',
+  source_url TEXT NOT NULL DEFAULT '',
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+ALTER TABLE wiki_entries ADD COLUMN IF NOT EXISTS entity_type TEXT NOT NULL DEFAULT 'GUIDE';
+ALTER TABLE wiki_entries ADD COLUMN IF NOT EXISTS entity_code TEXT NOT NULL DEFAULT '';
+ALTER TABLE wiki_entries ADD COLUMN IF NOT EXISTS data_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE wiki_entries ADD COLUMN IF NOT EXISTS source_kind TEXT NOT NULL DEFAULT 'curated';
+
+CREATE INDEX IF NOT EXISTS idx_wiki_category ON wiki_entries(category);
+CREATE INDEX IF NOT EXISTS idx_wiki_entity_code ON wiki_entries(entity_code);
+CREATE INDEX IF NOT EXISTS idx_wiki_entity_type ON wiki_entries(entity_type);
+CREATE INDEX IF NOT EXISTS idx_wiki_source_kind ON wiki_entries(source_kind);
+
+CREATE TABLE IF NOT EXISTS strategies (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  category TEXT NOT NULL,
+  scope TEXT NOT NULL DEFAULT 'global',
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  enabled BOOLEAN NOT NULL DEFAULT TRUE,
+  priority INT NOT NULL DEFAULT 50,
+  trigger_condition TEXT NOT NULL DEFAULT '',
+  steps JSONB NOT NULL DEFAULT '[]'::jsonb,
+  abandon_condition TEXT NOT NULL DEFAULT '',
+  description TEXT NOT NULL DEFAULT '',
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  confidence REAL NOT NULL DEFAULT 0.75,
+  source_kind TEXT NOT NULL DEFAULT 'manual',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_strategies_category ON strategies(category);
+
+CREATE TABLE IF NOT EXISTS matches (
+  id TEXT PRIMARY KEY,
+  title TEXT NOT NULL,
+  leader TEXT NOT NULL,
+  civilization TEXT NOT NULL,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  game_modes JSONB NOT NULL DEFAULT '[]'::jsonb,
+  difficulty TEXT NOT NULL DEFAULT '神级',
+  game_speed TEXT NOT NULL DEFAULT '标准',
+  map_type TEXT NOT NULL DEFAULT '盘古大陆',
+  status TEXT NOT NULL CHECK (status IN ('ongoing', 'completed')),
+  result TEXT NOT NULL DEFAULT '',
+  current_turn INT NOT NULL DEFAULT 1,
+  host_name TEXT NOT NULL DEFAULT 'civ6-windows',
+  external_match_id TEXT NOT NULL DEFAULT '',
+  started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  ended_at TIMESTAMPTZ
+);
+
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS game_modes JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+CREATE INDEX IF NOT EXISTS idx_matches_status ON matches(status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS match_configs (
+  match_id TEXT PRIMARY KEY REFERENCES matches(id) ON DELETE CASCADE,
+  load_all_strategies BOOLEAN NOT NULL DEFAULT TRUE,
+  disabled_strategy_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  victory_goal TEXT NOT NULL DEFAULT '科技胜利',
+  intent_style TEXT NOT NULL DEFAULT '防守反击',
+  style_tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  hard_constraints JSONB NOT NULL DEFAULT '[]'::jsonb,
+  thinking_intensity TEXT NOT NULL DEFAULT 'standard' CHECK (thinking_intensity IN ('fast', 'standard', 'deep')),
+  thinking_scope JSONB NOT NULL DEFAULT '["tactical","economy","diplomacy","grand_strategy"]'::jsonb,
+  action_mode TEXT NOT NULL DEFAULT 'manual' CHECK (action_mode IN ('auto', 'manual', 'advise_only')),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS match_turns (
+  id SERIAL PRIMARY KEY,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  turn_number INT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'settled',
+  summary TEXT NOT NULL DEFAULT '',
+  action_mode_used TEXT NOT NULL DEFAULT 'manual',
+  thinking_duration_ms INT NOT NULL DEFAULT 0,
+  unit_action_count INT NOT NULL DEFAULT 0,
+  hostile_alert_level TEXT NOT NULL DEFAULT 'none',
+  resources_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  units_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  cities_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  factions_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  plans_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  thinking_chain_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  unit_final_actions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  map_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  context_usage_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (match_id, turn_number)
+);
+
+ALTER TABLE match_turns ADD COLUMN IF NOT EXISTS map_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+ALTER TABLE match_turns ADD COLUMN IF NOT EXISTS context_usage_json JSONB NOT NULL DEFAULT '{}'::jsonb;
+
+CREATE INDEX IF NOT EXISTS idx_match_turns_match_turn ON match_turns(match_id, turn_number DESC);
+
+-- V1 Round 1: Verifiable observations, decision revisions, and action execution audit trail
+CREATE TABLE IF NOT EXISTS observations (
+  id TEXT PRIMARY KEY,
+  match_id TEXT REFERENCES matches(id) ON DELETE CASCADE,
+  host TEXT NOT NULL,
+  session TEXT NOT NULL,
+  player INT NOT NULL DEFAULT 0,
+  turn_number INT NOT NULL,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  state_version TEXT NOT NULL DEFAULT '',
+  quality TEXT NOT NULL DEFAULT 'trusted',
+  world_json JSONB NOT NULL,
+  observed_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_observations_match_turn ON observations(match_id, turn_number DESC, observed_at DESC);
+
+CREATE TABLE IF NOT EXISTS decision_plans (
+  id TEXT PRIMARY KEY,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  turn_number INT NOT NULL,
+  revision INT NOT NULL DEFAULT 1,
+  observation_id TEXT REFERENCES observations(id) ON DELETE SET NULL,
+  session TEXT NOT NULL,
+  model_preset TEXT NOT NULL DEFAULT '',
+  action_mode TEXT NOT NULL DEFAULT 'manual',
+  status TEXT NOT NULL DEFAULT 'pending_review',
+  parse_failed BOOLEAN NOT NULL DEFAULT FALSE,
+  parse_error TEXT NOT NULL DEFAULT '',
+  user_instruction TEXT NOT NULL DEFAULT '',
+  summary TEXT NOT NULL DEFAULT '',
+  steps_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (match_id, turn_number, revision)
+);
+
+CREATE INDEX IF NOT EXISTS idx_decision_plans_match_turn ON decision_plans(match_id, turn_number DESC, revision DESC);
+
+CREATE TABLE IF NOT EXISTS action_executions (
+  step_id TEXT PRIMARY KEY,
+  plan_id TEXT REFERENCES decision_plans(id) ON DELETE SET NULL,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  turn_number INT NOT NULL,
+  step_index INT NOT NULL DEFAULT 0,
+  request_id TEXT UNIQUE NOT NULL,
+  action_code TEXT NOT NULL,
+  parameters_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  expected_session TEXT NOT NULL,
+  expected_turn INT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'submitting',
+  submit_status TEXT NOT NULL DEFAULT '',
+  submit_detail TEXT NOT NULL DEFAULT '',
+  verification_status TEXT NOT NULL DEFAULT 'pending',
+  verification_summary TEXT NOT NULL DEFAULT '',
+  verification_evidence_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  player_override_detected BOOLEAN NOT NULL DEFAULT FALSE,
+  before_observation_id TEXT REFERENCES observations(id) ON DELETE SET NULL,
+  after_observation_id TEXT REFERENCES observations(id) ON DELETE SET NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_action_executions_match_turn ON action_executions(match_id, turn_number DESC, created_at DESC);
+
+-- Evidence is derived from immutable decision revisions; publication is a human decision.
+ALTER TABLE decision_plans ADD COLUMN IF NOT EXISTS learning_json JSONB NOT NULL DEFAULT '{}';
+CREATE TABLE IF NOT EXISTS lesson_reviews (
+  ruleset TEXT NOT NULL,
+  rule TEXT NOT NULL,
+  version TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('approved','rejected','candidate')),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (ruleset,rule,version)
+);
+CREATE TABLE IF NOT EXISTS lesson_evidence (
+  plan_id TEXT REFERENCES decision_plans(id) ON DELETE CASCADE,
+  rule TEXT NOT NULL,
+  version TEXT NOT NULL,
+  outcome TEXT NOT NULL,
+  detail TEXT NOT NULL,
+  PRIMARY KEY (plan_id,rule,version)
+);
+CREATE TABLE IF NOT EXISTS learning_trials (
+  id SERIAL PRIMARY KEY,
+  plan_id TEXT NOT NULL REFERENCES decision_plans(id) ON DELETE CASCADE,
+  version TEXT NOT NULL,
+  model TEXT NOT NULL,
+  input_json JSONB NOT NULL,
+  baseline_json JSONB NOT NULL,
+  proposed_json JSONB NOT NULL,
+  preference TEXT CHECK (preference IN ('baseline','proposed','neither')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learning_trials_plan ON learning_trials(plan_id);
+CREATE INDEX IF NOT EXISTS idx_action_executions_plan ON action_executions(plan_id);
+ALTER TABLE match_configs ADD COLUMN IF NOT EXISTS auto_stop_turn INT;
+
+-- Autonomous self-improvement: multi-dimensional evaluations, dynamic lessons, auto-gate, and lifecycle tracking
+CREATE TABLE IF NOT EXISTS turn_evaluations (
+  plan_id TEXT PRIMARY KEY REFERENCES decision_plans(id) ON DELETE CASCADE,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  turn_number INT NOT NULL,
+  session TEXT NOT NULL,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  overall_score REAL NOT NULL,
+  execution_score REAL NOT NULL,
+  tactical_score REAL NOT NULL,
+  economy_score REAL NOT NULL,
+  tempo_score REAL,
+  horizon_settled INT NOT NULL DEFAULT 0,
+  severe_incident BOOLEAN NOT NULL DEFAULT FALSE,
+  deductions_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  metrics_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_turn_evaluations_match_turn ON turn_evaluations(match_id, turn_number DESC);
+CREATE INDEX IF NOT EXISTS idx_turn_evaluations_ruleset_score ON turn_evaluations(ruleset, overall_score);
+
+CREATE TABLE IF NOT EXISTS learned_lessons (
+  id TEXT PRIMARY KEY,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  origin TEXT NOT NULL DEFAULT 'auto_reflect' CHECK (origin IN ('builtin', 'auto_reflect')),
+  category TEXT NOT NULL DEFAULT 'tactical',
+  title TEXT NOT NULL,
+  condition_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  advice TEXT NOT NULL,
+  anti_pattern TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'candidate' CHECK (
+    status IN ('candidate', 'gating', 'trial', 'active', 'retired', 'locked_disabled', 'locked_active')
+  ),
+  confidence REAL NOT NULL DEFAULT 0.5,
+  stats_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  source_plan_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_learned_lessons_ruleset_status ON learned_lessons(ruleset, status, confidence DESC);
+
+CREATE TABLE IF NOT EXISTS lesson_applications (
+  id SERIAL PRIMARY KEY,
+  lesson_id TEXT NOT NULL REFERENCES learned_lessons(id) ON DELETE CASCADE,
+  plan_id TEXT NOT NULL REFERENCES decision_plans(id) ON DELETE CASCADE,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  turn_number INT NOT NULL,
+  status_at_apply TEXT NOT NULL,
+  settled_horizon INT NOT NULL DEFAULT 0,
+  outcome TEXT NOT NULL DEFAULT 'pending' CHECK (outcome IN ('pending', 'improved', 'neutral', 'regressed')),
+  score_delta REAL,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (lesson_id, plan_id)
+);
+CREATE INDEX IF NOT EXISTS idx_lesson_applications_lesson ON lesson_applications(lesson_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS auto_gate_runs (
+  id SERIAL PRIMARY KEY,
+  lesson_id TEXT NOT NULL REFERENCES learned_lessons(id) ON DELETE CASCADE,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  verdict TEXT NOT NULL CHECK (verdict IN ('pass', 'fail', 'inconclusive')),
+  summary TEXT NOT NULL DEFAULT '',
+  pain_tested INT NOT NULL DEFAULT 0,
+  pain_improved INT NOT NULL DEFAULT 0,
+  anchor_tested INT NOT NULL DEFAULT 0,
+  anchor_regressed INT NOT NULL DEFAULT 0,
+  details_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_auto_gate_runs_lesson ON auto_gate_runs(lesson_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS reflection_logs (
+  id SERIAL PRIMARY KEY,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  trigger_kind TEXT NOT NULL,
+  turn_range TEXT NOT NULL DEFAULT '',
+  plan_id TEXT REFERENCES decision_plans(id) ON DELETE SET NULL,
+  summary TEXT NOT NULL DEFAULT '',
+  lesson_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_reflection_logs_match ON reflection_logs(match_id, created_at DESC);
+
+-- Experiment groups for repeated-run comparison
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS experiment_group TEXT NOT NULL DEFAULT '';
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS run_index INT NOT NULL DEFAULT 1;
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS spawn_fingerprint TEXT NOT NULL DEFAULT '';
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS save_identity TEXT NOT NULL DEFAULT '';
+CREATE INDEX IF NOT EXISTS idx_matches_experiment_group ON matches(experiment_group, run_index);
+
+-- Allow global user_feedback lessons in learned_lessons
+ALTER TABLE learned_lessons DROP CONSTRAINT IF EXISTS learned_lessons_origin_check;
+ALTER TABLE learned_lessons ADD CONSTRAINT learned_lessons_origin_check CHECK (
+  origin IN ('builtin', 'auto_reflect', 'user_feedback')
+);
+
+-- Persistent queue for chat-mode player feedback so restarts never drop distillation jobs
+CREATE TABLE IF NOT EXISTS user_feedback_queue (
+  id SERIAL PRIMARY KEY,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  turn_number INT NOT NULL,
+  message TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processed', 'failed')),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  processed_at TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS idx_user_feedback_queue_pending ON user_feedback_queue(status, created_at ASC);

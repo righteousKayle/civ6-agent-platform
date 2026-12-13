@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Mod id="6d0861fb-8e19-4e4f-8d46-353ae5e93b8d" version="5">
+  <Properties>
+    <Name>Civ VI Advisor Probe</Name>
+    <Description>Writes local game observations to Lua.log for the second screen.</Description>
+    <AffectsSavedGames>0</AffectsSavedGames>
+    <CompatibleVersions>1.2,2.0</CompatibleVersions>
+  </Properties>
+  <InGameActions>
+    <AddGameplayScripts id="Civ6AdvisorSaveIdentity">
+      <File>Civ6AdvisorSaveIdentity.lua</File>
+    </AddGameplayScripts>
+    <ImportFiles id="Civ6AdvisorProbeFiles">
+      <File>Civ6AdvisorProbe.lua</File>
+      <File>Civ6AdvisorProbe.xml</File>
+    </ImportFiles>
+    <AddUserInterfaces id="Civ6AdvisorProbeContext">
+      <Properties>
+        <Context>InGame</Context>
+      </Properties>
+      <File>Civ6AdvisorProbe.xml</File>
+    </AddUserInterfaces>
+  </InGameActions>
+  <Files>
+    <File>Civ6AdvisorSaveIdentity.lua</File>
+    <File>Civ6AdvisorProbe.lua</File>
+    <File>Civ6AdvisorProbe.xml</File>
+  </Files>
+</Mod>

@@ -1,0 +1,468 @@
+import http from 'node:http'
+import https from 'node:https'
+import { CONFIG } from '../config.js'
+
+export function resolveOpenAiEndpoint(baseUrl: string, suffix: 'chat/completions' | 'models'): string {
+  const trimmed = baseUrl.replace(/\/+$/, '')
+  if (trimmed.endsWith(`/${suffix}`)) return trimmed
+  if (suffix === 'models' && trimmed.endsWith('/chat/completions')) {
+    return trimmed.slice(0, -'/chat/completions'.length) + '/models'
+  }
+  if (/\/(v\d[^/]*|openai)(\/openai)?$/i.test(trimmed)) return `${trimmed}/${suffix}`
+  return `${trimmed}/v1/${suffix}`
+}
+
+export interface StreamDeltaEvent {
+  reasoningDelta: string
+  contentDelta: string
+  reasoningTotal: string
+  contentTotal: string
+  elapsedMs: number
+}
+
+export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh'
+
+export interface LlmTokenUsage {
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  cached_tokens: number
+  reasoning_tokens: number
+  context_window: number
+  model?: string
+}
+
+export interface TurnContextUsage {
+  prompt_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  cached_tokens: number
+  reasoning_tokens: number
+  last_prompt_tokens: number
+  last_total_tokens: number
+  context_window: number
+  calls: number
+  model?: string
+}
+
+let cachedModelMeta: { fetchedAt: number; contextWindow: number; modelId: string } | null = null
+
+export async function fetchLocalModelContextMeta(): Promise<{ contextWindow: number; modelId: string }> {
+  const now = Date.now()
+  if (cachedModelMeta && now - cachedModelMeta.fetchedAt < 5 * 60 * 1000) {
+    return { contextWindow: cachedModelMeta.contextWindow, modelId: cachedModelMeta.modelId }
+  }
+  const result = await new Promise<{ contextWindow: number; modelId: string }>((resolve) => {
+    let url: URL
+    try {
+      url = new URL(resolveOpenAiEndpoint(CONFIG.modelBaseUrl, 'models'))
+    } catch {
+      resolve({ contextWindow: 0, modelId: '' })
+      return
+    }
+    const transport = url.protocol === 'https:' ? https : http
+    const headers: Record<string, string> = {}
+    if (CONFIG.modelApiKey) {
+      headers.Authorization = `Bearer ${CONFIG.modelApiKey}`
+    }
+    const req = transport.request(
+      {
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80,
+        path: `${url.pathname}${url.search}`,
+        method: 'GET',
+        headers,
+        timeout: 2000,
+      },
+      (res) => {
+        const chunks: Buffer[] = []
+        res.on('data', (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+        res.on('end', () => {
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString('utf-8')) as {
+              data?: Array<{
+                id?: string
+                max_model_len?: number
+                context_length?: number
+                max_context_length?: number
+                meta?: { n_ctx?: number }
+              }>
+            }
+            const first = parsed.data?.[0]
+            const ctx =
+              Number(
+                first?.max_model_len ??
+                  first?.context_length ??
+                  first?.max_context_length ??
+                  first?.meta?.n_ctx ??
+                  0
+              ) || 0
+            resolve({
+              contextWindow: ctx > 0 ? ctx : 0,
+              modelId: typeof first?.id === 'string' ? first.id : '',
+            })
+          } catch {
+            resolve({ contextWindow: 0, modelId: '' })
+          }
+        })
+      }
+    )
+    req.on('timeout', () => {
+      req.destroy()
+      resolve({ contextWindow: 0, modelId: '' })
+    })
+    req.on('error', () => resolve({ contextWindow: 0, modelId: '' }))
+    req.end()
+  })
+  if (result.contextWindow > 0 || result.modelId) {
+    cachedModelMeta = { fetchedAt: now, ...result }
+  }
+  return result
+}
+
+export function usageToTurnContext(
+  usage?: LlmTokenUsage | null,
+  fallbackContextWindow = 0
+): TurnContextUsage | undefined {
+  if (!usage) return undefined
+  const prompt = Math.max(0, Math.round(usage.prompt_tokens || 0))
+  const completion = Math.max(0, Math.round(usage.completion_tokens || 0))
+  const total = Math.max(prompt + completion, Math.round(usage.total_tokens || 0))
+  if (total <= 0) return undefined
+  const cached = Math.max(0, Math.round(usage.cached_tokens || 0))
+  const reasoning = Math.max(0, Math.round(usage.reasoning_tokens || 0))
+  const contextWindow = Math.max(0, Math.round(usage.context_window || fallbackContextWindow || 0))
+  return {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: total,
+    cached_tokens: cached,
+    reasoning_tokens: reasoning,
+    last_prompt_tokens: prompt,
+    last_total_tokens: total,
+    context_window: contextWindow,
+    calls: 1,
+    ...(usage.model ? { model: usage.model } : {}),
+  }
+}
+
+export function mergeTurnContextUsage(
+  prev?: Partial<TurnContextUsage> | null,
+  next?: Partial<TurnContextUsage> | null
+): TurnContextUsage | undefined {
+  const hasPrev = Boolean(prev && Number(prev.total_tokens || 0) > 0)
+  const hasNext = Boolean(next && Number(next.total_tokens || 0) > 0)
+  if (!hasPrev && !hasNext) return undefined
+  if (!hasPrev) {
+    return {
+      prompt_tokens: Math.max(0, Math.round(Number(next!.prompt_tokens || 0))),
+      completion_tokens: Math.max(0, Math.round(Number(next!.completion_tokens || 0))),
+      total_tokens: Math.max(0, Math.round(Number(next!.total_tokens || 0))),
+      cached_tokens: Math.max(0, Math.round(Number(next!.cached_tokens || 0))),
+      reasoning_tokens: Math.max(0, Math.round(Number(next!.reasoning_tokens || 0))),
+      last_prompt_tokens: Math.max(0, Math.round(Number(next!.last_prompt_tokens ?? next!.prompt_tokens ?? 0))),
+      last_total_tokens: Math.max(0, Math.round(Number(next!.last_total_tokens ?? next!.total_tokens ?? 0))),
+      context_window: Math.max(0, Math.round(Number(next!.context_window || 0))),
+      calls: Math.max(1, Math.round(Number(next!.calls || 1))),
+      ...(next!.model ? { model: next!.model } : {}),
+    }
+  }
+  if (!hasNext) {
+    return {
+      prompt_tokens: Math.max(0, Math.round(Number(prev!.prompt_tokens || 0))),
+      completion_tokens: Math.max(0, Math.round(Number(prev!.completion_tokens || 0))),
+      total_tokens: Math.max(0, Math.round(Number(prev!.total_tokens || 0))),
+      cached_tokens: Math.max(0, Math.round(Number(prev!.cached_tokens || 0))),
+      reasoning_tokens: Math.max(0, Math.round(Number(prev!.reasoning_tokens || 0))),
+      last_prompt_tokens: Math.max(0, Math.round(Number(prev!.last_prompt_tokens ?? prev!.prompt_tokens ?? 0))),
+      last_total_tokens: Math.max(0, Math.round(Number(prev!.last_total_tokens ?? prev!.total_tokens ?? 0))),
+      context_window: Math.max(0, Math.round(Number(prev!.context_window || 0))),
+      calls: Math.max(1, Math.round(Number(prev!.calls || 1))),
+      ...(prev!.model ? { model: prev!.model } : {}),
+    }
+  }
+  const p = prev!
+  const n = next!
+  return {
+    prompt_tokens: Math.max(0, Math.round(Number(p.prompt_tokens || 0) + Number(n.prompt_tokens || 0))),
+    completion_tokens: Math.max(0, Math.round(Number(p.completion_tokens || 0) + Number(n.completion_tokens || 0))),
+    total_tokens: Math.max(0, Math.round(Number(p.total_tokens || 0) + Number(n.total_tokens || 0))),
+    cached_tokens: Math.max(0, Math.round(Number(p.cached_tokens || 0) + Number(n.cached_tokens || 0))),
+    reasoning_tokens: Math.max(0, Math.round(Number(p.reasoning_tokens || 0) + Number(n.reasoning_tokens || 0))),
+    last_prompt_tokens: Math.max(0, Math.round(Number(n.last_prompt_tokens ?? n.prompt_tokens ?? p.last_prompt_tokens ?? 0))),
+    last_total_tokens: Math.max(0, Math.round(Number(n.last_total_tokens ?? n.total_tokens ?? p.last_total_tokens ?? 0))),
+    context_window: Math.max(0, Math.round(Number(n.context_window || p.context_window || 0))),
+    calls: Math.max(1, Math.round(Number(p.calls || 1) + Number(n.calls || 1))),
+    ...(n.model || p.model ? { model: n.model || p.model } : {}),
+  }
+}
+
+export type LocalModelPriority = 'live' | 'checkpoint' | 'background'
+
+const PRIORITY_RANK: Record<LocalModelPriority, number> = {
+  live: 0,
+  checkpoint: 1,
+  background: 2,
+}
+
+let activeLocalModelCalls = 0
+const localModelWaiters: Array<{ priority: LocalModelPriority; seq: number; wake: () => void }> = []
+let localModelSeq = 0
+
+export function isLocalModelBusy(): boolean {
+  return activeLocalModelCalls > 0 || localModelWaiters.length > 0
+}
+
+export function getLocalModelQueueDepth(): number {
+  return activeLocalModelCalls + localModelWaiters.length
+}
+
+/**
+ * Guarantees bounded concurrency (default 1 for single-GPU local inference)
+ * when calling the configured primary LLM.
+ * Live turn planning and stage checkpoint audits take priority over background tasks.
+ */
+export async function withLocalModelSlot<T>(
+  fn: () => Promise<T>,
+  priority: LocalModelPriority = 'live',
+): Promise<T> {
+  if (activeLocalModelCalls >= CONFIG.modelMaxConcurrency) {
+    await new Promise<void>((resolve) => {
+      localModelWaiters.push({ priority, seq: ++localModelSeq, wake: resolve })
+      localModelWaiters.sort(
+        (a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.seq - b.seq,
+      )
+    })
+  }
+  activeLocalModelCalls += 1
+  try {
+    return await fn()
+  } finally {
+    activeLocalModelCalls = Math.max(0, activeLocalModelCalls - 1)
+    if (activeLocalModelCalls < CONFIG.modelMaxConcurrency) {
+      const next = localModelWaiters.shift()
+      if (next) {
+        next.wake()
+      }
+    }
+  }
+}
+
+export function streamLocalChatCompletion(params: {
+  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  maxTokens: number
+  temperature?: number
+  topP?: number
+  topK?: number
+  presencePenalty?: number
+  reasoningEffort?: ReasoningEffort
+  reasoningBudgetTokens?: number
+  priority?: LocalModelPriority
+  onDelta?: (ev: StreamDeltaEvent) => void
+}): Promise<{
+  content: string
+  reasoning: string
+  elapsed_ms: number
+  finish_reason?: string
+  usage?: LlmTokenUsage
+}> {
+  return withLocalModelSlot(() => {
+    const started = Date.now()
+    const modelMetaPromise = fetchLocalModelContextMeta().catch(() => ({ contextWindow: 0, modelId: '' }))
+    return new Promise((resolve, reject) => {
+    const payload: Record<string, unknown> = {
+      model: CONFIG.modelName,
+      messages: params.messages,
+      temperature: params.temperature ?? 0.95,
+      top_p: params.topP ?? 0.95,
+      presence_penalty: params.presencePenalty ?? 0.6,
+      max_tokens: params.maxTokens,
+      stream: true,
+      stream_options: { include_usage: true },
+    }
+    if (CONFIG.modelSendExtendedParams) {
+      payload.top_k = params.topK ?? 20
+    }
+    if (params.reasoningEffort) {
+      payload.reasoning_effort = params.reasoningEffort
+    }
+    if (
+      CONFIG.modelSendExtendedParams &&
+      typeof params.reasoningBudgetTokens === 'number' &&
+      params.reasoningBudgetTokens > 0
+    ) {
+      payload.reasoning_budget_tokens = params.reasoningBudgetTokens
+    }
+
+    const body = Buffer.from(JSON.stringify(payload), 'utf-8')
+    const url = new URL(resolveOpenAiEndpoint(CONFIG.modelBaseUrl, 'chat/completions'))
+    const transport = url.protocol === 'https:' ? https : http
+
+    let reasoningTotal = ''
+    let contentTotal = ''
+    let finishReason: string | undefined
+    let reportedModel: string | undefined
+    let capturedUsage: LlmTokenUsage | undefined
+    let buffer = ''
+
+    const headers: Record<string, string | number> = {
+      'Content-Type': 'application/json',
+      'Content-Length': body.length,
+      Accept: 'text/event-stream',
+    }
+    if (CONFIG.modelApiKey) {
+      headers.Authorization = `Bearer ${CONFIG.modelApiKey}`
+    }
+
+    const req = transport.request(
+      {
+        hostname: url.hostname,
+        port: url.port ? Number(url.port) : url.protocol === 'https:' ? 443 : 80,
+        path: `${url.pathname}${url.search}`,
+        method: 'POST',
+        headers,
+        timeout: CONFIG.modelTimeoutMs,
+      },
+      (res) => {
+        if ((res.statusCode || 500) >= 400) {
+          const errChunks: Buffer[] = []
+          res.on('data', (c) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
+          res.on('end', () => {
+            reject(new Error(`推理模型 HTTP ${res.statusCode}: ${Buffer.concat(errChunks).toString('utf-8').slice(0, 300)}`))
+          })
+          return
+        }
+
+        res.setEncoding('utf-8')
+        res.on('data', (chunk: string) => {
+          buffer += chunk
+          const lines = buffer.split(/\r?\n/)
+          buffer = lines.pop() ?? ''
+
+          for (const rawLine of lines) {
+            const line = rawLine.trim()
+            if (!line || line.startsWith(':')) continue
+            if (!line.startsWith('data:')) continue
+            const dataStr = line.slice(5).trim()
+            if (dataStr === '[DONE]') continue
+            try {
+              const parsed = JSON.parse(dataStr) as {
+                model?: string
+                choices?: Array<{
+                  finish_reason?: string | null
+                  delta?: { content?: string; reasoning_content?: string }
+                }>
+                usage?: {
+                  prompt_tokens?: number
+                  completion_tokens?: number
+                  total_tokens?: number
+                  prompt_tokens_details?: { cached_tokens?: number }
+                  completion_tokens_details?: { reasoning_tokens?: number }
+                }
+                timings?: {
+                  cache_n?: number
+                  prompt_n?: number
+                  predicted_n?: number
+                }
+              }
+              if (typeof parsed.model === 'string' && parsed.model) {
+                reportedModel = parsed.model
+              }
+              if (parsed.usage && typeof parsed.usage.prompt_tokens === 'number') {
+                const prompt = Math.max(0, Math.round(parsed.usage.prompt_tokens))
+                const completion = Math.max(0, Math.round(parsed.usage.completion_tokens ?? 0))
+                const total = Math.max(prompt + completion, Math.round(parsed.usage.total_tokens ?? 0))
+                capturedUsage = {
+                  prompt_tokens: prompt,
+                  completion_tokens: completion,
+                  total_tokens: total,
+                  cached_tokens: Math.max(0, Math.round(parsed.usage.prompt_tokens_details?.cached_tokens ?? 0)),
+                  reasoning_tokens: Math.max(
+                    0,
+                    Math.round(parsed.usage.completion_tokens_details?.reasoning_tokens ?? 0)
+                  ),
+                  context_window: 0,
+                  ...(reportedModel ? { model: reportedModel } : {}),
+                }
+              } else if (!capturedUsage && parsed.timings && typeof parsed.timings.prompt_n === 'number') {
+                const cacheN = Math.max(0, Math.round(parsed.timings.cache_n ?? 0))
+                const promptN = Math.max(0, Math.round(parsed.timings.prompt_n ?? 0))
+                const predN = Math.max(0, Math.round(parsed.timings.predicted_n ?? 0))
+                const prompt = promptN + cacheN
+                capturedUsage = {
+                  prompt_tokens: prompt,
+                  completion_tokens: predN,
+                  total_tokens: prompt + predN,
+                  cached_tokens: cacheN,
+                  reasoning_tokens: 0,
+                  context_window: 0,
+                  ...(reportedModel ? { model: reportedModel } : {}),
+                }
+              }
+              const choice = parsed.choices?.[0]
+              if (choice?.finish_reason) {
+                finishReason = choice.finish_reason
+              }
+              const delta = choice?.delta
+              if (!delta) continue
+              const reasoningDelta = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
+              const contentDelta = typeof delta.content === 'string' ? delta.content : ''
+              if (reasoningDelta || contentDelta) {
+                reasoningTotal += reasoningDelta
+                contentTotal += contentDelta
+                params.onDelta?.({
+                  reasoningDelta,
+                  contentDelta,
+                  reasoningTotal,
+                  contentTotal,
+                  elapsedMs: Date.now() - started,
+                })
+              }
+            } catch {
+              // ignore malformed partial SSE line
+            }
+          }
+        })
+
+        res.on('end', () => {
+          void modelMetaPromise.then((meta) => {
+            const finalUsage = capturedUsage
+              ? {
+                  ...capturedUsage,
+                  context_window: meta.contextWindow || capturedUsage.context_window || 0,
+                  ...(capturedUsage.model || meta.modelId ? { model: capturedUsage.model || meta.modelId } : {}),
+                }
+              : undefined
+            resolve({
+              content: contentTotal,
+              reasoning: reasoningTotal,
+              elapsed_ms: Date.now() - started,
+              finish_reason: finishReason,
+              ...(finalUsage ? { usage: finalUsage } : {}),
+            })
+          })
+        })
+      }
+    )
+
+    req.on('timeout', () => req.destroy(new Error(`推理模型流式请求超时 (${Math.round(CONFIG.modelTimeoutMs / 1000)}s)`)))
+    req.on('error', reject)
+    req.write(body)
+    req.end()
+  })
+  }, params.priority ?? 'live')
+}
+
+export function extractJsonObject(text: string): Record<string, unknown> | null {
+  const cleaned = text.replace(/<think>[\s\S]*?<\/think>/g, '').trim()
+  const fence = cleaned.match(/```(?:json)?\s*([\s\S]*?)```/)
+  const candidate = fence ? fence[1].trim() : cleaned
+  const firstBrace = candidate.indexOf('{')
+  const lastBrace = candidate.lastIndexOf('}')
+  if (firstBrace < 0 || lastBrace <= firstBrace) return null
+  try {
+    return JSON.parse(candidate.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>
+  } catch {
+    return null
+  }
+}

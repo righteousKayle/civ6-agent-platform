@@ -1,0 +1,54 @@
+[
+  {
+    "title": "缺铁应急守城：金币直购弓箭手",
+    "summary": "当铁库存跌破 20 导致无法升级剑客，但国库金币充足（>=240）时，立即在主城金币购买弓箭手稳住防线。",
+    "role": "defense",
+    "applicable_rulesets": ["RULESET_EXPANSION_2"],
+    "applicable_versions": [],
+    "triggers": [
+      {"kind": "strategic_max", "resource": "RESOURCE_IRON", "amount": 19, "text": "铁库存不足 20"},
+      {"kind": "gold_min", "amount": 240, "text": "可用金币 >= 240"},
+      {"kind": "tech_unlocked", "tech": "TECH_ARCHERY", "text": "已解锁箭术"}
+    ],
+    "steps": [
+      {
+        "title": "金币购买弓箭手形成即时城防火力",
+        "action_type": "purchase_item",
+        "target_hint": {"item": "UNIT_ARCHER"},
+        "parameters": {"item": "UNIT_ARCHER", "currency": "gold"}
+      }
+    ],
+    "abandon_conditions": [
+      {"kind": "gold_below", "threshold": 240, "text": "可用金币低于 240"},
+      {"kind": "tech_locked", "tech": "TECH_ARCHERY", "text": "尚未解锁箭术"},
+      {"kind": "hard_constraint_conflict", "text": "违反金币保留硬约束时放弃"}
+    ],
+    "tags": ["防守", "缺铁应急", "弓箭手"],
+    "evidence": [
+      {"kind": "import_quote", "outcome": "neutral", "summary": "弓箭手不消耗战略资源，240 金币可立即落地提供 25 远程火力"}
+    ]
+  },
+  {
+    "title": "城防稳固后转建古城墙",
+    "summary": "在防守姿态下若已解锁砌砖且暂无更高优的即时战力升级，优先在主城排产古城墙。",
+    "role": "defense",
+    "applicable_rulesets": ["RULESET_EXPANSION_2"],
+    "applicable_versions": [],
+    "triggers": [
+      {"kind": "stance", "stances": ["defense"], "text": "处于防守优先姿态"},
+      {"kind": "tech_unlocked", "tech": "TECH_MASONRY", "text": "已解锁砌砖"}
+    ],
+    "steps": [
+      {
+        "title": "在主城建造古城墙",
+        "action_type": "set_production",
+        "target_hint": {"item": "BUILDING_WALLS"},
+        "parameters": {"item": "BUILDING_WALLS"}
+      }
+    ],
+    "abandon_conditions": [
+      {"kind": "tech_locked", "tech": "TECH_MASONRY", "text": "尚未解锁砌砖"}
+    ],
+    "tags": ["防守", "城墙"]
+  }
+]

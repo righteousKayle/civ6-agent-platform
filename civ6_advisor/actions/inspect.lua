@@ -1,0 +1,1504 @@
+local function inspect()
+    local blocking = "UNKNOWN"
+    if NotificationManager and NotificationManager.GetFirstEndTurnBlocking then
+        local id = NotificationManager.GetFirstEndTurnBlocking(me)
+        if id ~= nil then
+            blocking = tostring(id)
+            for name, value in pairs(EndTurnBlockingTypes or {}) do
+                if value == id then blocking = name; break end
+            end
+        end
+    end
+    local winner, victory = Game.GetWinningTeam()
+    local techs, culture = player:GetTechs(), player:GetCulture()
+    local tech = GameInfo.Technologies[techs:GetResearchingTech()]
+    local civic = GameInfo.Civics[culture:GetProgressingCivic()]
+    local research, civics, units, cities, policies, production, availablePolicies = {}, {}, {}, {}, {}, {}, {}
+    for row in GameInfo.Technologies() do
+        if techs:CanResearch(row.Index) then table.insert(research, row.TechnologyType) end
+    end
+    for row in GameInfo.Civics() do
+        if culture:CanProgress(row.Index) then table.insert(civics, row.CivicType) end
+    end
+    for _, unit in player:GetUnits():Members() do
+        local row = GameInfo.Units[unit:GetType()]
+        local activity = UnitManager.GetActivityType(unit) or -1
+        table.insert(units, table.concat({unit:GetID(), row.UnitType, unit:GetX(), unit:GetY(),
+            unit:GetMovesRemaining(), unit:GetDamage(), activity}, ","))
+    end
+    for _, city in player:GetCities():Members() do
+        local queue = city:GetBuildQueue()
+        local current = queue:GetCurrentProductionTypeHash() or 0
+        local item = current ~= 0 and (GameInfo.Units[current] or GameInfo.Buildings[current] or GameInfo.Districts[current]
+            or GameInfo.Projects[current]) or nil
+        local itemType = item and (item.UnitType or item.BuildingType or item.DistrictType or item.ProjectType) or "-"
+        table.insert(cities, table.concat({city:GetID(), city:GetX(), city:GetY(), city:GetPopulation(),
+            current, itemType}, ","))
+        if current == 0 then
+            local candidates = {city:GetID()}
+            for _, pair in ipairs({
+                {GameInfo.Units, "UnitType", "PARAM_UNIT_TYPE"},
+                {GameInfo.Buildings, "BuildingType", "PARAM_BUILDING_TYPE"},
+                {GameInfo.Projects, "ProjectType", "PARAM_PROJECT_TYPE"},
+            }) do
+                local paramKey = CityOperationTypes and CityOperationTypes[pair[3]]
+                for item in pair[1]() do
+                    if item.IsWonder ~= true and item.IsWonder ~= 1 and queue:CanProduce(item.Hash, true) then
+                        local okOp = true
+                        if paramKey and CityManager and CityManager.CanStartOperation then
+                            local params = {[paramKey] = item.Hash}
+                            local okCall, allowed = pcall(CityManager.CanStartOperation, city, CityOperationTypes.BUILD, params, true)
+                            if okCall then okOp = allowed == true end
+                        end
+                        if okOp then
+                            table.insert(candidates, item[pair[2]])
+                        end
+                    end
+                end
+            end
+            table.insert(production, table.concat(candidates, ","))
+        end
+    end
+    if culture.GetSlotPolicy then
+        for slot = 0, culture:GetNumPolicySlots() - 1 do
+            local policy = GameInfo.Policies[culture:GetSlotPolicy(slot)]
+            table.insert(policies, policy and policy.PolicyType or "-")
+            if not policy and culture.CanSlotPolicy then
+                local candidates = {slot}
+                for item in GameInfo.Policies() do
+                    if culture:CanSlotPolicy(item.Index, slot) then table.insert(candidates, item.PolicyType) end
+                end
+                table.insert(availablePolicies, table.concat(candidates, ","))
+            end
+        end
+    end
+    local dialog = pendingDialogue(me)
+    local data = ""
+    if dialog then
+        data = table.concat({dialog.id, dialog.other, dialog.kind or "-", dialog.subtype or "-",
+            dialog.serial, dialog.choices}, ",")
+    elseif DiplomacyManager.FindOpenSessionID then
+        -- An interaction may have opened before the observer was installed.
+        for id = 0, GameDefines.MAX_PLAYERS - 1 do
+            if id ~= me and Players[id] and player:GetDiplomacy():HasMet(id) then
+                local sid = DiplomacyManager.FindOpenSessionID(me, id)
+                if sid and sid >= 0 and DiplomacyManager.IsSessionIDOpen(sid) then
+                    data = table.concat({sid, id, "UNKNOWN", "-", 0, ""}, ",")
+                    break
+                end
+            end
+        end
+    end
+    local function collectUnitActions(targetUnit)
+        local acts = {}
+        if not targetUnit then return acts end
+        for _, entry in ipairs({{"skip_unit", "SKIP_TURN"}, {"explore", "AUTOMATE_EXPLORE"},
+                {"fortify_unit", "FORTIFY"}, {"alert_unit", "ALERT"}, {"heal_unit", "HEAL"},
+                {"sleep_unit", "SLEEP"}, {"found_city", "FOUND_CITY"}}) do
+            local operation = UnitOperationTypes[entry[2]]
+            if not operation then
+                local row = GameInfo.UnitOperations["UNITOPERATION_" .. entry[2]]
+                operation = row and row.Hash
+            end
+            if operation then
+                local okStart, canStart = pcall(UnitManager.CanStartOperation, targetUnit, operation, nil, {})
+                if okStart and canStart then
+                    table.insert(acts, entry[1])
+                end
+            end
+        end
+        for _, entry in ipairs({{"rush_wonder", "WONDER_PRODUCTION"}, {"rush_district", "DISTRICT_PRODUCTION"}}) do
+            local cmd = UnitCommandTypes and UnitCommandTypes[entry[2]]
+            if not cmd and GameInfo.UnitCommands then
+                local row = GameInfo.UnitCommands["UNITCOMMAND_" .. entry[2]]
+                cmd = row and row.Hash
+            end
+            if cmd then
+                local okCmd, canCmd = pcall(UnitManager.CanStartCommand, targetUnit, cmd, {}, true)
+                if okCmd and canCmd then
+                    table.insert(acts, entry[1])
+                end
+            end
+        end
+        return acts
+    end
+    local readyUnit = player:GetUnits():GetFirstReadyUnit()
+    local readyActions = collectUnitActions(readyUnit)
+    local allUnitActions = {}
+    for _, unit in player:GetUnits():Members() do
+        if (unit:GetMovesRemaining() or 0) > 0 then
+            local acts = collectUnitActions(unit)
+            table.insert(allUnitActions, tostring(unit:GetID()) .. ":" .. table.concat(acts, ","))
+        end
+    end
+    local combatOK, combat, hostiles, attacks = pcall(inspectCombat, me, player)
+    if not combatOK then
+        combat, hostiles, attacks = tostring(combat):gsub("[|\r\n]", " "), "", ""
+    end
+
+    local function cleanStr(v)
+        local s = tostring(v or "")
+        if Locale and Locale.Lookup and s:match("^LOC_") then
+            local okL, looked = pcall(Locale.Lookup, s)
+            if okL and looked and looked ~= "" then s = looked end
+        end
+        return (s:gsub("[|;,\r\n]", " "))
+    end
+
+    local function safeNum(fn, obj, ...)
+        if not obj or not fn then return 0 end
+        local okN, val = pcall(fn, obj, ...)
+        if okN and type(val) == "number" and val == val then
+            return math.floor(val * 10 + 0.5) / 10
+        end
+        return 0
+    end
+
+    local economyStr = ""
+    local okEco, ecoVal = pcall(function()
+        local treasury = player:GetTreasury()
+        local goldBal = safeNum(treasury and treasury.GetGoldBalance, treasury)
+        local goldYield = safeNum(treasury and treasury.GetGoldYield, treasury)
+        local goldMaint = safeNum(treasury and treasury.GetTotalMaintenance, treasury)
+        local goldNet = math.floor((goldYield - goldMaint) * 10 + 0.5) / 10
+        local sciYield = safeNum(techs and techs.GetScienceYield, techs)
+        local culYield = safeNum(culture and culture.GetCultureYield, culture)
+        local rel = player.GetReligion and player:GetReligion() or nil
+        local faithBal = safeNum(rel and rel.GetFaithBalance, rel)
+        local faithYield = safeNum(rel and rel.GetFaithYield, rel)
+        local resObj = player.GetResources and player:GetResources() or nil
+        local ironRow = GameInfo.Resources and GameInfo.Resources["RESOURCE_IRON"] or nil
+        local horseRow = GameInfo.Resources and GameInfo.Resources["RESOURCE_HORSES"] or nil
+        local ironAmt = ironRow and safeNum(resObj and resObj.GetResourceAmount, resObj, ironRow.Index) or 0
+        local ironPer = ironRow and safeNum(resObj and resObj.GetResourceAccumulationPerTurn, resObj, ironRow.Index) or 0
+        local horseAmt = horseRow and safeNum(resObj and resObj.GetResourceAmount, resObj, horseRow.Index) or 0
+        local horsePer = horseRow and safeNum(resObj and resObj.GetResourceAccumulationPerTurn, resObj, horseRow.Index) or 0
+        local inf = player.GetInfluence and player:GetInfluence() or nil
+        local envoysAvail = safeNum(inf and inf.GetTokensToGive, inf)
+        local govIdx = culture and culture.GetCurrentGovernment and culture:GetCurrentGovernment() or -1
+        local govRow = (govIdx and govIdx >= 0 and GameInfo.Governments) and GameInfo.Governments[govIdx] or nil
+        local govName = govRow and cleanStr(govRow.Name or govRow.GovernmentType) or "酋邦制"
+        local eraScore, goldenThreshold = "-", "-"
+        if Game.GetEras then
+            local okE, eras = pcall(Game.GetEras)
+            if okE and eras and eras.GetPlayerCurrentScore then
+                local okScore, score = pcall(eras.GetPlayerCurrentScore, eras, me)
+                if okScore and type(score) == "number" then eraScore = score end
+                local okThreshold, threshold = pcall(eras.GetPlayerGoldenAgeThreshold, eras, me)
+                if okThreshold and type(threshold) == "number" and threshold > 0 then
+                    goldenThreshold = threshold
+                end
+            end
+        end
+        return table.concat({
+            goldBal, goldNet, sciYield, culYield, faithBal, faithYield,
+            ironAmt, ironPer, horseAmt, horsePer, envoysAvail, govName, eraScore, goldenThreshold
+        }, ",")
+    end)
+    if okEco and type(ecoVal) == "string" then economyStr = ecoVal end
+
+    local cityStatesList, metCivsList, cityMetaList = {}, {}, {}
+    pcall(function()
+        local dip = player:GetDiplomacy()
+        if not dip or not Players then return end
+        for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+            local other = Players[oid]
+            if oid ~= me and other and other:IsAlive() and dip:HasMet(oid) then
+                local isMajor = other.IsMajor and other:IsMajor()
+                local isBarb = other.IsBarbarian and other:IsBarbarian()
+                local cfg = PlayerConfigurations and PlayerConfigurations[oid] or nil
+                local atWar = dip.IsAtWarWith and dip:IsAtWarWith(oid) and "1" or "0"
+                if not isMajor and not isBarb then
+                    local cname = cfg and cfg.GetCivilizationShortDescription and cleanStr(cfg:GetCivilizationShortDescription()) or ("城邦#" .. oid)
+                    local ltype = cfg and cfg.GetLeaderTypeName and cfg:GetLeaderTypeName() or ""
+                    local lrow = ltype ~= "" and GameInfo.Leaders and GameInfo.Leaders[ltype] or nil
+                    local inh = lrow and lrow.InheritFrom or ""
+                    local cat = "minor"
+                    if inh:find("SCIENTIFIC") then cat = "scientific"
+                    elseif inh:find("CULTURAL") then cat = "cultural"
+                    elseif inh:find("INDUSTRIAL") then cat = "industrial"
+                    elseif inh:find("MILITARISTIC") then cat = "militaristic"
+                    elseif inh:find("RELIGIOUS") then cat = "religious"
+                    elseif inh:find("TRADE") then cat = "trade" end
+                    local oInf = other.GetInfluence and other:GetInfluence() or nil
+                    local sent = safeNum(oInf and oInf.GetTokensReceived, oInf, me)
+                    local suz = (oInf and oInf.GetSuzerain and oInf:GetSuzerain() == me) and "1" or "0"
+                    local civTypeName = cfg and cfg.GetCivilizationTypeName and cleanStr(cfg:GetCivilizationTypeName()) or ""
+                    table.insert(cityStatesList, table.concat({oid, cname, cat, sent, suz, atWar, civTypeName}, ","))
+                elseif isMajor then
+                    local cname = cfg and cfg.GetCivilizationShortDescription and cleanStr(cfg:GetCivilizationShortDescription()) or ("文明#" .. oid)
+                    local lname = cfg and cfg.GetLeaderName and cleanStr(cfg:GetLeaderName()) or ""
+                    local civTypeName = cfg and cfg.GetCivilizationTypeName and cleanStr(cfg:GetCivilizationTypeName()) or ""
+                    local leaderTypeName = cfg and cfg.GetLeaderTypeName and cleanStr(cfg:GetLeaderTypeName()) or ""
+                    local stateVal = 0
+                    if dip.GetRelationship then
+                        local okR, r = pcall(dip.GetRelationship, dip, oid)
+                        if okR and type(r) == "number" then stateVal = r end
+                    end
+                    table.insert(metCivsList, table.concat({oid, cname, lname, atWar, stateVal, civTypeName, leaderTypeName}, ","))
+                end
+            end
+        end
+    end)
+
+    pcall(function()
+        for _, city in player:GetCities():Members() do
+            local queue = city:GetBuildQueue()
+            local cname = cleanStr(city:GetName())
+            local turnsLeft = safeNum(queue and queue.GetTurnsLeft, queue)
+            local food = YieldTypes and safeNum(city.GetYield, city, YieldTypes.FOOD) or 0
+            local prod = YieldTypes and safeNum(city.GetYield, city, YieldTypes.PRODUCTION) or 0
+            local sci = YieldTypes and safeNum(city.GetYield, city, YieldTypes.SCIENCE) or 0
+            local gold = YieldTypes and safeNum(city.GetYield, city, YieldTypes.GOLD) or 0
+            local def = 0
+            if city.GetDefenseStrength then def = safeNum(city.GetDefenseStrength, city) end
+            local loy = 100
+            if city.GetCulturalIdentity then
+                local okCI, ci = pcall(city.GetCulturalIdentity, city)
+                if okCI and ci and ci.GetLoyalty then loy = safeNum(ci.GetLoyalty, ci) end
+            end
+            table.insert(cityMetaList, table.concat({city:GetID(), cname, turnsLeft, food, prod, sci, gold, def, loy}, ","))
+        end
+    end)
+
+    local availGovsList = {}
+    pcall(function()
+        if culture and culture.IsGovernmentUnlocked and GameInfo.Governments then
+            local curGov = culture.GetCurrentGovernment and culture:GetCurrentGovernment() or -1
+            for row in GameInfo.Governments() do
+                if row.Index ~= curGov and row.GovernmentType ~= "GOVERNMENT_CHIEFDOM"
+                        and culture:IsGovernmentUnlocked(row.Index) then
+                    table.insert(availGovsList, row.GovernmentType)
+                end
+            end
+        end
+    end)
+
+    local builderTasksList = {}
+    pcall(function()
+        local builders = {}
+        local ownCivilians = {}
+        for _, unit in player:GetUnits():Members() do
+            local urow = GameInfo.Units[unit:GetType()]
+            if urow then
+                if urow.FormationClass == "FORMATION_CLASS_CIVILIAN" then
+                    ownCivilians[unit:GetX() .. "," .. unit:GetY()] = unit:GetID()
+                end
+                if urow.UnitType == "UNIT_BUILDER" then
+                    local charges = unit.GetBuildCharges and unit:GetBuildCharges() or 0
+                    if charges > 0 then
+                        table.insert(builders, { unit = unit, charges = charges })
+                    end
+                end
+            end
+        end
+        if #builders == 0 then return end
+
+        local buildOp = UnitOperationTypes.BUILD_IMPROVEMENT
+        if not buildOp then
+            local opRow = GameInfo.UnitOperations and GameInfo.UnitOperations["UNITOPERATION_BUILD_IMPROVEMENT"]
+            buildOp = opRow and opRow.Hash
+        end
+        local repairOp = UnitOperationTypes.REPAIR
+        if not repairOp then
+            local opRow = GameInfo.UnitOperations and GameInfo.UnitOperations["UNITOPERATION_REPAIR"]
+            repairOp = opRow and opRow.Hash
+        end
+
+        local coreImps = {
+            "IMPROVEMENT_PASTURE",
+            "IMPROVEMENT_PLANTATION",
+            "IMPROVEMENT_CAMP",
+            "IMPROVEMENT_QUARRY",
+            "IMPROVEMENT_FISHING_BOATS",
+            "IMPROVEMENT_MINE",
+            "IMPROVEMENT_LUMBER_MILL",
+            "IMPROVEMENT_FARM",
+            "IMPROVEMENT_OIL_WELL",
+            "IMPROVEMENT_OFFSHORE_OIL_RIG",
+        }
+        local unlockedImp = {}
+        for _, impType in ipairs(coreImps) do
+            local impRow = GameInfo.Improvements and GameInfo.Improvements[impType]
+            if impRow and impRow.Buildable ~= false and impRow.Buildable ~= 0 then
+                local okTech = true
+                if impRow.PrereqTech and impRow.PrereqTech ~= "" then
+                    local tRow = GameInfo.Technologies and GameInfo.Technologies[impRow.PrereqTech]
+                    okTech = tRow ~= nil and techs:HasTech(tRow.Index)
+                end
+                local okCivic = true
+                if impRow.PrereqCivic and impRow.PrereqCivic ~= "" then
+                    local cRow = GameInfo.Civics and GameInfo.Civics[impRow.PrereqCivic]
+                    okCivic = cRow ~= nil and culture:HasCivic(cRow.Index)
+                end
+                if okTech and okCivic then unlockedImp[impType] = true end
+            end
+        end
+
+        local resToImp = {}
+        local resMustRemoveFeat = {}
+        if GameInfo.Improvement_ValidResources then
+            for rrow in GameInfo.Improvement_ValidResources() do
+                if unlockedImp[rrow.ImprovementType] and not resToImp[rrow.ResourceType] then
+                    resToImp[rrow.ResourceType] = rrow.ImprovementType
+                    resMustRemoveFeat[rrow.ResourceType] = (rrow.MustRemoveFeature == true or rrow.MustRemoveFeature == 1)
+                end
+            end
+        end
+
+        local hostileCoords = {}
+        local dip = player:GetDiplomacy()
+        local vis = PlayersVisibility and PlayersVisibility[me]
+        if dip and Players then
+            for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                local other = Players[oid]
+                if oid ~= me and other and other:IsAlive()
+                        and (other:IsBarbarian() or dip:IsAtWarWith(oid)) then
+                    for _, eu in other:GetUnits():Members() do
+                        if not vis or (vis:IsVisible(eu:GetX(), eu:GetY()) and vis:IsUnitVisible(eu)) then
+                            hostileCoords[eu:GetX() .. "," .. eu:GetY()] = true
+                        end
+                    end
+                end
+            end
+        end
+
+        local sailingRow = GameInfo.Technologies and GameInfo.Technologies["TECH_SAILING"]
+        local canEmbarkBuilder = sailingRow ~= nil and techs:HasTech(sailingRow.Index)
+        local resObj = player.GetResources and player:GetResources() or nil
+
+        local mapW, mapH = Map.GetGridSize()
+        local wrapX = Map.IsWrapX and Map.IsWrapX() or false
+        local seenPlots = {}
+        local candidatePlots = {}
+
+        local function cleanTok(v)
+            return (cleanStr(v):gsub("[/:]", " "))
+        end
+
+        local function canClearFeature(featRow)
+            if not featRow then return true end
+            if not featRow.Removable then return false end
+            if featRow.RemoveTech and featRow.RemoveTech ~= "" then
+                local tr = GameInfo.Technologies and GameInfo.Technologies[featRow.RemoveTech]
+                return tr ~= nil and techs:HasTech(tr.Index)
+            end
+            return true
+        end
+
+        for _, city in player:GetCities():Members() do
+            local cx, cy = city:GetX(), city:GetY()
+            for dy = -3, 3 do
+                local py = cy + dy
+                if py >= 0 and py < mapH then
+                    for dx = -3, 3 do
+                        local px = cx + dx
+                        if wrapX then
+                            px = ((px % mapW) + mapW) % mapW
+                        end
+                        if px >= 0 and px < mapW and Map.GetPlotDistance(cx, cy, px, py) <= 3 then
+                            local plot = Map.GetPlot(px, py)
+                            if plot then
+                                local pidx = plot:GetIndex()
+                                if not seenPlots[pidx] then
+                                    seenPlots[pidx] = true
+                                    local owner = plot.GetOwner and plot:GetOwner() or -1
+                                    local impTypeIdx = plot.GetImprovementType and plot:GetImprovementType() or -1
+                                    local isPillaged = plot.IsImprovementPillaged and plot:IsImprovementPillaged() or false
+                                    local distIdx = plot.GetDistrictType and plot:GetDistrictType() or -1
+                                    local isCity = plot.IsCity and plot:IsCity() or false
+                                    local isImpass = (plot.IsImpassable and plot:IsImpassable()) or (plot.IsMountain and plot:IsMountain()) or false
+                                    local isWater = plot.IsWater and plot:IsWater() or false
+
+                                    if owner == me and not isCity and distIdx == -1 and not isImpass
+                                            and not hostileCoords[px .. "," .. py] then
+                                        local resIdx = plot.GetResourceType and plot:GetResourceType() or -1
+                                        local resRow = (resIdx >= 0 and GameInfo.Resources) and GameInfo.Resources[resIdx] or nil
+                                        local resVisible = false
+                                        if resRow then
+                                            if resObj and resObj.IsResourceVisible then
+                                                local okV, v = pcall(resObj.IsResourceVisible, resObj, resIdx)
+                                                resVisible = okV and v == true
+                                            elseif not resRow.PrereqTech or resRow.PrereqTech == "" then
+                                                resVisible = true
+                                            else
+                                                local tr = GameInfo.Technologies and GameInfo.Technologies[resRow.PrereqTech]
+                                                resVisible = tr ~= nil and techs:HasTech(tr.Index)
+                                            end
+                                        end
+                                        local featIdx = plot.GetFeatureType and plot:GetFeatureType() or -1
+                                        local featRow = (featIdx >= 0 and GameInfo.Features) and GameInfo.Features[featIdx] or nil
+                                        local featType = featRow and featRow.FeatureType or ""
+                                        local terrIdx = plot.GetTerrainType and plot:GetTerrainType() or -1
+                                        local terrRow = (terrIdx >= 0 and GameInfo.Terrains) and GameInfo.Terrains[terrIdx] or nil
+                                        local terrType = terrRow and terrRow.TerrainType or ""
+
+                                        local suggestedImp = nil
+                                        local priority = -1
+                                        local resType = ""
+                                        local resName = ""
+
+                                        if impTypeIdx >= 0 and isPillaged and not isWater then
+                                            suggestedImp = "REPAIR"
+                                            priority = 4
+                                        elseif impTypeIdx == -1 then
+                                            if resVisible and resRow then
+                                                resType = resRow.ResourceType or ""
+                                                resName = cleanTok(resRow.Name or resType)
+                                                local mapped = resToImp[resType]
+                                                local featOk = true
+                                                if featRow and resMustRemoveFeat[resType] then
+                                                    featOk = canClearFeature(featRow)
+                                                end
+                                                if mapped and featOk and (not isWater or (mapped == "IMPROVEMENT_FISHING_BOATS" and canEmbarkBuilder)) then
+                                                    suggestedImp = mapped
+                                                    if resRow.ResourceClassType == "RESOURCECLASS_LUXURY"
+                                                            or resRow.ResourceClassType == "RESOURCECLASS_STRATEGIC" then
+                                                        priority = 3
+                                                    else
+                                                        priority = 2
+                                                    end
+                                                end
+                                            end
+                                            if not suggestedImp and not resVisible and not isWater then
+                                                if featType == "FEATURE_FOREST" and unlockedImp["IMPROVEMENT_LUMBER_MILL"] then
+                                                    suggestedImp = "IMPROVEMENT_LUMBER_MILL"
+                                                    priority = 1
+                                                elseif featType == "" or featType:find("FLOODPLAINS") or featType == "FEATURE_VOLCANIC_SOIL" then
+                                                    if terrType:find("_HILLS") and unlockedImp["IMPROVEMENT_MINE"] then
+                                                        suggestedImp = "IMPROVEMENT_MINE"
+                                                        priority = 1
+                                                    elseif (terrType == "TERRAIN_GRASS" or terrType == "TERRAIN_PLAINS" or featType:find("FLOODPLAINS"))
+                                                            and unlockedImp["IMPROVEMENT_FARM"] then
+                                                        suggestedImp = "IMPROVEMENT_FARM"
+                                                        priority = 0
+                                                    end
+                                                end
+                                            end
+                                        end
+
+                                        if suggestedImp then
+                                            table.insert(candidatePlots, {
+                                                x = px, y = py, imp = suggestedImp,
+                                                resType = resType, resName = resName,
+                                                terrain = terrType, feature = featType,
+                                                priority = priority,
+                                            })
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for _, b in ipairs(builders) do
+            local unit = b.unit
+            local uid = unit:GetID()
+            local ux, uy = unit:GetX(), unit:GetY()
+            local canHere = {}
+            local canHereSeen = {}
+            local curPlot = Map.GetPlot(ux, uy)
+
+            if curPlot and curPlot.IsImprovementPillaged and curPlot:IsImprovementPillaged() and repairOp then
+                if UnitManager.CanStartOperation(unit, repairOp, nil, {}) then
+                    table.insert(canHere, "REPAIR")
+                    canHereSeen["REPAIR"] = true
+                end
+            end
+
+            if curPlot and buildOp then
+                local rIdx = curPlot.GetResourceType and curPlot:GetResourceType() or -1
+                local rRow = (rIdx >= 0 and GameInfo.Resources) and GameInfo.Resources[rIdx] or nil
+                local preferredImp = rRow and resToImp[rRow.ResourceType] or nil
+                local orderedImps = {}
+                if preferredImp then table.insert(orderedImps, preferredImp) end
+                for _, impType in ipairs(coreImps) do
+                    if impType ~= preferredImp then table.insert(orderedImps, impType) end
+                end
+                for _, impType in ipairs(orderedImps) do
+                    if not canHereSeen[impType] then
+                        local impRow = GameInfo.Improvements and GameInfo.Improvements[impType]
+                        if impRow then
+                            local opParams = {
+                                [UnitOperationTypes.PARAM_IMPROVEMENT_TYPE] = impRow.Hash,
+                                [UnitOperationTypes.PARAM_X] = ux,
+                                [UnitOperationTypes.PARAM_Y] = uy,
+                            }
+                            if UnitManager.CanStartOperation(unit, buildOp, nil, opParams) then
+                                table.insert(canHere, impType)
+                                canHereSeen[impType] = true
+                            end
+                        end
+                    end
+                end
+            end
+
+            local ranked = {}
+            for _, c in ipairs(candidatePlots) do
+                local occ = ownCivilians[c.x .. "," .. c.y]
+                if not (c.x == ux and c.y == uy) and (occ == nil or occ == uid) then
+                    local dist = Map.GetPlotDistance(ux, uy, c.x, c.y)
+                    table.insert(ranked, {
+                        x = c.x, y = c.y, imp = c.imp,
+                        resType = c.resType, resName = c.resName,
+                        terrain = c.terrain, feature = c.feature,
+                        dist = dist, priority = c.priority,
+                    })
+                end
+            end
+            table.sort(ranked, function(a, b)
+                if a.priority ~= b.priority then return a.priority > b.priority end
+                if a.dist ~= b.dist then return a.dist < b.dist end
+                if a.x ~= b.x then return a.x < b.x end
+                return a.y < b.y
+            end)
+
+            local targetStrs = {}
+            for i = 1, math.min(#ranked, 6) do
+                local t = ranked[i]
+                table.insert(targetStrs, table.concat({
+                    t.x, t.y, t.imp, t.resType, t.resName, t.terrain, t.feature, t.dist, t.priority
+                }, ":"))
+            end
+
+            table.insert(builderTasksList, table.concat({
+                uid, ux, uy, b.charges,
+                table.concat(canHere, "/"),
+                table.concat(targetStrs, "/"),
+            }, ","))
+        end
+    end)
+
+    -- Extra[6]: Placement candidates for World Wonders & Districts with verified legal (x, y) tiles
+    -- Extra[21]: Active (incomplete) world wonder sites owned by player (city_id:wonder:x:y;...)
+    -- Extra[22]: Map grid metadata (width,height,wrap_x)
+    local placementCandidatesList = {}
+    local activeWonderSitesList = {}
+    local mapInfoStr = ""
+    pcall(function()
+        local mapW, mapH = Map.GetGridSize()
+        local wrapX = Map.IsWrapX and Map.IsWrapX() or false
+        mapInfoStr = table.concat({mapW or 0, mapH or 0, wrapX and "1" or "0"}, ",")
+        local buildOp = CityOperationTypes and CityOperationTypes.BUILD or nil
+
+        local wonderRows, districtRows = {}, {}
+        local wonderByIdx, wonderByHash = {}, {}
+        if GameInfo.Buildings then
+            for row in GameInfo.Buildings() do
+                if (row.IsWonder == true or row.IsWonder == 1) and row.InternalOnly ~= true and row.InternalOnly ~= 1 then
+                    table.insert(wonderRows, row)
+                    wonderByIdx[row.Index] = row
+                    if row.Hash then wonderByHash[row.Hash] = row end
+                end
+            end
+        end
+        if GameInfo.Districts then
+            for row in GameInfo.Districts() do
+                if row.DistrictType ~= "DISTRICT_CITY_CENTER" and row.InternalOnly ~= true and row.InternalOnly ~= 1 then
+                    table.insert(districtRows, row)
+                end
+            end
+        end
+
+        local placedWonderTypes = {}
+        local seenWonderPlot = {}
+        local cityCount = 0
+        local ownedEmptyByCity = {}
+        for _, city in player:GetCities():Members() do
+            cityCount = cityCount + 1
+            local cid = city:GetID()
+            local queue = city:GetBuildQueue()
+            local curHash = queue and queue:GetCurrentProductionTypeHash() or 0
+            local curWonder = curHash ~= 0 and wonderByHash[curHash] or nil
+            if curWonder then placedWonderTypes[curWonder.BuildingType] = true end
+
+            local cx, cy = city:GetX(), city:GetY()
+            local ownedTiles = {}
+            for dy = -3, 3 do
+                local py = cy + dy
+                if py >= 0 and py < mapH then
+                    for dx = -3, 3 do
+                        local px = cx + dx
+                        if wrapX then px = ((px % mapW) + mapW) % mapW end
+                        if px >= 0 and px < mapW and Map.GetPlotDistance(cx, cy, px, py) <= 3 then
+                            local plot = Map.GetPlot(px, py)
+                            if plot then
+                                local owner = plot.GetOwner and plot:GetOwner() or -1
+                                if owner == me then
+                                    local wIdx = plot.GetWonderType and plot:GetWonderType() or -1
+                                    if wIdx >= 0 then
+                                        local wRow = wonderByIdx[wIdx] or (GameInfo.Buildings and GameInfo.Buildings[wIdx])
+                                        local pKey = px .. "," .. py
+                                        if wRow and not seenWonderPlot[pKey] then
+                                            local okComp, comp = pcall(function() return plot.IsWonderComplete and plot:IsWonderComplete() end)
+                                            local isComplete = okComp and comp == true
+                                            local ownerCity = city
+                                            if Cities and Cities.GetPlotPurchaseCity then
+                                                local okOC, oc = pcall(Cities.GetPlotPurchaseCity, plot)
+                                                if okOC and oc and oc.GetOwner and oc:GetOwner() == me then ownerCity = oc end
+                                            end
+                                            local blds = ownerCity.GetBuildings and ownerCity:GetBuildings() or nil
+                                            local hasBuilt = false
+                                            if blds and blds.HasBuilding then
+                                                local okH, hb = pcall(blds.HasBuilding, blds, wRow.Index)
+                                                hasBuilt = okH and hb == true
+                                            end
+                                            if not isComplete and not hasBuilt then
+                                                seenWonderPlot[pKey] = true
+                                                placedWonderTypes[wRow.BuildingType] = true
+                                                table.insert(activeWonderSitesList, table.concat({
+                                                    tostring(ownerCity:GetID()), wRow.BuildingType, px, py
+                                                }, ":"))
+                                            end
+                                        end
+                                    end
+                                    local isCity = plot.IsCity and plot:IsCity() or false
+                                    local distIdx = plot.GetDistrictType and plot:GetDistrictType() or -1
+                                    if not isCity and distIdx == -1 then
+                                        table.insert(ownedTiles, {x = px, y = py})
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            ownedEmptyByCity[cid] = ownedTiles
+        end
+
+        if not buildOp then return end
+        for _, city in player:GetCities():Members() do
+            local queue = city:GetBuildQueue()
+            local curHash = queue and queue:GetCurrentProductionTypeHash() or 0
+            if curHash == 0 or cityCount <= 6 then
+                local ownedTiles = ownedEmptyByCity[city:GetID()] or {}
+                local cityItems = {}
+                local function scanRows(rows, kind, paramKey, codeField, limit)
+                    local added = 0
+                    for _, row in ipairs(rows) do
+                        if added >= limit then break end
+                        local skipPlaced = (kind == "WONDER" and placedWonderTypes[row[codeField]])
+                        if not skipPlaced then
+                            local okCan, canProd = pcall(queue.CanProduce, queue, row.Hash, true)
+                            if okCan and canProd then
+                                local validCoords = {}
+                                for _, tile in ipairs(ownedTiles) do
+                                    local params = {
+                                        [paramKey] = row.Hash,
+                                        [CityOperationTypes.PARAM_X] = tile.x,
+                                        [CityOperationTypes.PARAM_Y] = tile.y,
+                                    }
+                                    local okOp, allowed = pcall(CityManager.CanStartOperation, city, buildOp, params, true)
+                                    if okOp and allowed then
+                                        table.insert(validCoords, tile.x .. "_" .. tile.y)
+                                        if #validCoords >= 3 then break end
+                                    end
+                                end
+                                if #validCoords > 0 then
+                                    local okT, turns = pcall(queue.GetTurnsLeft, queue, row[codeField])
+                                    local tNum = (okT and type(turns) == "number" and turns >= 0) and math.floor(turns) or 0
+                                    table.insert(cityItems, table.concat({
+                                        row[codeField], kind, tNum, table.concat(validCoords, "/")
+                                    }, ":"))
+                                    added = added + 1
+                                end
+                            end
+                        end
+                    end
+                end
+
+                scanRows(districtRows, "DISTRICT", CityOperationTypes.PARAM_DISTRICT_TYPE, "DistrictType", 8)
+                scanRows(wonderRows, "WONDER", CityOperationTypes.PARAM_BUILDING_TYPE, "BuildingType", 8)
+
+                if #cityItems > 0 then
+                    table.insert(placementCandidatesList, tostring(city:GetID()) .. "," .. table.concat(cityItems, ","))
+                end
+            end
+        end
+    end)
+
+    -- Extra[7]: Own city districts, built world wonders, and revealed natural wonders
+    local worldWondersStr = ""
+    pcall(function()
+        local ownDistParts, builtWonderParts, natWonderParts = {}, {}, {}
+
+        for _, city in player:GetCities():Members() do
+            local dists = {}
+            local cDists = city.GetDistricts and city:GetDistricts() or nil
+            if cDists and cDists.Members then
+                for _, d in cDists:Members() do
+                    local dRow = GameInfo.Districts and GameInfo.Districts[d:GetType()] or nil
+                    if dRow and dRow.DistrictType ~= "DISTRICT_CITY_CENTER" then
+                        table.insert(dists, dRow.DistrictType)
+                    end
+                end
+            end
+            if #dists > 0 then
+                table.insert(ownDistParts, tostring(city:GetID()) .. ":" .. table.concat(dists, "/"))
+            end
+        end
+
+        local wonderList = {}
+        if GameInfo.Buildings then
+            for row in GameInfo.Buildings() do
+                if row.IsWonder == true or row.IsWonder == 1 then
+                    table.insert(wonderList, row)
+                end
+            end
+        end
+        if Players and #wonderList > 0 then
+            local seenW = {}
+            for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                local other = Players[oid]
+                if other and other:IsAlive() and other.GetCities then
+                    for _, oCity in other:GetCities():Members() do
+                        local blds = oCity.GetBuildings and oCity:GetBuildings() or nil
+                        if blds and blds.HasBuilding then
+                            for _, w in ipairs(wonderList) do
+                                if not seenW[w.BuildingType] then
+                                    local okH, hasB = pcall(blds.HasBuilding, blds, w.Index)
+                                    if okH and hasB then
+                                        seenW[w.BuildingType] = true
+                                        table.insert(builtWonderParts, w.BuildingType .. ":" .. tostring(oid))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        local vis = PlayersVisibility and PlayersVisibility[me] or nil
+        if vis and Map and Map.GetPlotCount and GameInfo.Features then
+            local seenNW = {}
+            local count = Map.GetPlotCount()
+            for idx = 0, count - 1 do
+                local plot = Map.GetPlotByIndex(idx)
+                if plot then
+                    local fIdx = plot.GetFeatureType and plot:GetFeatureType() or -1
+                    if fIdx >= 0 then
+                        local fRow = GameInfo.Features[fIdx]
+                        if fRow and (fRow.NaturalWonder == true or fRow.NaturalWonder == 1) and not seenNW[fRow.FeatureType] then
+                            local px, py = plot:GetX(), plot:GetY()
+                            local okRev, rev = pcall(vis.IsRevealed, vis, px, py)
+                            if okRev and rev then
+                                seenNW[fRow.FeatureType] = true
+                                table.insert(natWonderParts, table.concat({fRow.FeatureType, px, py}, ":"))
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        worldWondersStr = table.concat({
+            table.concat(ownDistParts, ","),
+            table.concat(builtWonderParts, ","),
+            table.concat(natWonderParts, ","),
+        }, "~")
+    end)
+
+    -- Extra[8]: Deep diplomacy details (available actions, partner treasury, incoming deals, all 7 strategic & extra luxuries)
+    local diplomacyDetailsStr = ""
+    pcall(function()
+        local dip = player:GetDiplomacy()
+        local dipCivParts = {}
+        local ownExtraRes, allStratParts = {}, {}
+
+        local ownTreas = player.GetTreasury and player:GetTreasury() or nil
+        local ownGold = safeNum(ownTreas and ownTreas.GetGoldBalance, ownTreas)
+        local ownCult = player.GetCulture and player:GetCulture() or nil
+        local embRow = GameInfo.Civics and GameInfo.Civics["CIVIC_DIPLOMATIC_SERVICE"] or nil
+        local hasEmbassyCivic = false
+        if ownCult and embRow and ownCult.HasCivic then
+            local okC, hc = pcall(ownCult.HasCivic, ownCult, embRow.Index)
+            hasEmbassyCivic = okC and hc == true
+        end
+
+        local function getDiploStateType(oid, other)
+            local idx = nil
+            if other and other.GetDiplomaticAI then
+                local okAi, ai = pcall(other.GetDiplomaticAI, other)
+                if okAi and ai and ai.GetDiplomaticStateIndex then
+                    local okS, s = pcall(ai.GetDiplomaticStateIndex, ai, me)
+                    if okS and s ~= nil then idx = s end
+                end
+            end
+            if idx == nil and player.GetDiplomaticAI then
+                local okAi, ai = pcall(player.GetDiplomaticAI, player)
+                if okAi and ai and ai.GetDiplomaticStateIndex then
+                    local okS, s = pcall(ai.GetDiplomaticStateIndex, ai, oid)
+                    if okS and s ~= nil then idx = s end
+                end
+            end
+            if idx == nil and dip and dip.GetDiplomaticState then
+                local okS, s = pcall(dip.GetDiplomaticState, dip, oid)
+                if okS and s ~= nil then idx = s end
+            end
+            if idx ~= nil and GameInfo.DiplomaticStates then
+                local row = GameInfo.DiplomaticStates[idx]
+                if row and row.StateType then return row.StateType end
+            end
+            return ""
+        end
+
+        if dip and Players then
+            for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                local other = Players[oid]
+                if oid ~= me and other and other:IsAlive() and other.IsMajor and other:IsMajor() and dip:HasMet(oid) then
+                    local cfg = PlayerConfigurations and PlayerConfigurations[oid] or nil
+                    local civType = cfg and cfg.GetCivilizationTypeName and cleanStr(cfg:GetCivilizationTypeName()) or ""
+                    local leaderType = cfg and cfg.GetLeaderTypeName and cleanStr(cfg:GetLeaderTypeName()) or ""
+                    local atWar = dip.IsAtWarWith and dip:IsAtWarWith(oid) or false
+                    local stateType = getDiploStateType(oid, other)
+                    local isFriend = (stateType == "DIPLO_STATE_DECLARED_FRIEND" or stateType == "DIPLO_STATE_ALLIED")
+                    local isDenounced = (stateType == "DIPLO_STATE_DENOUNCED")
+                    if not isFriend and dip.HasDeclaredFriendship then
+                        local okF, f = pcall(dip.HasDeclaredFriendship, dip, oid)
+                        isFriend = okF and f == true
+                    end
+                    if not isFriend and dip.HasAllied then
+                        local okA, a = pcall(dip.HasAllied, dip, oid)
+                        isFriend = okA and a == true
+                    end
+                    local hasDeleg = false
+                    if dip.HasDelegationAt then
+                        local okD, d = pcall(dip.HasDelegationAt, dip, oid)
+                        hasDeleg = okD and d == true
+                    end
+                    local hasEmb = false
+                    if dip.HasEmbassyAt then
+                        local okE, e = pcall(dip.HasEmbassyAt, dip, oid)
+                        hasEmb = okE and e == true
+                    end
+                    local canWar = false
+                    if dip.CanDeclareWarOn then
+                        local okW, w = pcall(dip.CanDeclareWarOn, dip, oid)
+                        canWar = okW and w == true
+                    end
+                    local canPeace = false
+                    if atWar and dip.CanMakePeaceWith then
+                        local okP, p = pcall(dip.CanMakePeaceWith, dip, oid)
+                        canPeace = okP and p == true
+                    end
+                    local availActs = {}
+                    if atWar then
+                        if canPeace then table.insert(availActs, "MAKE_PEACE") end
+                    else
+                        if not hasDeleg and not hasEmb and not isDenounced and ownGold >= 25 then
+                            table.insert(availActs, "DIPLOMATIC_DELEGATION")
+                        end
+                        if not isFriend and not isDenounced then
+                            table.insert(availActs, "DECLARE_FRIEND")
+                        end
+                        if not hasEmb and not isDenounced and hasEmbassyCivic and ownGold >= 50 then
+                            table.insert(availActs, "RESIDENT_EMBASSY")
+                        end
+                        table.insert(availActs, "MAKE_DEAL")
+                        if not isFriend and not isDenounced then
+                            table.insert(availActs, "DENOUNCE")
+                        end
+                        if canWar and not isFriend then
+                            table.insert(availActs, "DECLARE_SURPRISE_WAR")
+                            table.insert(availActs, "DECLARE_FORMAL_WAR")
+                        end
+                    end
+
+                    local oTreas = other.GetTreasury and other:GetTreasury() or nil
+                    local oGold = safeNum(oTreas and oTreas.GetGoldBalance, oTreas)
+                    local oGpt = safeNum(oTreas and oTreas.GetGoldYield, oTreas) - safeNum(oTreas and oTreas.GetTotalMaintenance, oTreas)
+                    oGpt = math.floor(oGpt * 10 + 0.5) / 10
+
+                    local dealSummary = ""
+                    local hasPendingDeal = false
+                    if DealManager and DealManager.HasPendingDeal then
+                        local okPd, pd = pcall(DealManager.HasPendingDeal, me, oid)
+                        hasPendingDeal = okPd and pd == true
+                    end
+                    local hasOpenSess = false
+                    if DiplomacyManager and DiplomacyManager.FindOpenSessionID and DiplomacyManager.IsSessionIDOpen then
+                        local okSid, sid = pcall(DiplomacyManager.FindOpenSessionID, me, oid)
+                        hasOpenSess = okSid and sid ~= nil and sid >= 0 and DiplomacyManager.IsSessionIDOpen(sid) == true
+                    end
+                    if (hasPendingDeal or hasOpenSess) and DealManager and DealDirection and DealManager.GetWorkingDeal then
+                        local okD, inc = pcall(DealManager.GetWorkingDeal, DealDirection.INCOMING, me, oid)
+                        if okD and inc and inc.GetItemCount and inc:GetItemCount() > 0 then
+                            local itemsDesc = {}
+                            local okI, items = pcall(inc.Items, inc)
+                            if okI and items then
+                                for item in items do
+                                    local okFrom, fromId = pcall(item.GetFromPlayerID, item)
+                                    local okType, iType = pcall(item.GetType, item)
+                                    local okAmt, amt = pcall(item.GetAmount, item)
+                                    local okDur, dur = pcall(item.GetDuration, item)
+                                    local okVal, valName = pcall(item.GetValueTypeName, item)
+                                    local side = (okFrom and fromId == me) and "ME" or "THEM"
+                                    local label = (okVal and valName and valName ~= "") and cleanStr(valName) or tostring(okType and iType or "ITEM")
+                                    label = label:gsub("[:/~,;]", "_")
+                                    table.insert(itemsDesc, side .. "=" .. label .. "*" .. tostring(okAmt and amt or 1) .. "@" .. tostring(okDur and dur or 0))
+                                end
+                            end
+                            dealSummary = table.concat(itemsDesc, "+")
+                        end
+                    end
+
+                    table.insert(dipCivParts, table.concat({
+                        oid, civType, leaderType,
+                        table.concat(availActs, "/"),
+                        isFriend and "1" or "0",
+                        hasDeleg and "1" or "0",
+                        hasEmb and "1" or "0",
+                        oGold, oGpt, dealSummary
+                    }, ":"))
+                end
+            end
+        end
+
+        local resObj = player.GetResources and player:GetResources() or nil
+        if resObj and GameInfo.Resources then
+            for row in GameInfo.Resources() do
+                local amt = safeNum(resObj.GetResourceAmount, resObj, row.Index)
+                if row.ResourceClassType == "RESOURCECLASS_LUXURY" and amt >= 2 then
+                    table.insert(ownExtraRes, row.ResourceType .. "=" .. tostring(math.floor(amt)))
+                elseif row.ResourceClassType == "RESOURCECLASS_STRATEGIC" then
+                    local per = safeNum(resObj.GetResourceAccumulationPerTurn, resObj, row.Index)
+                    if amt > 0 or per > 0 then
+                        table.insert(allStratParts, row.ResourceType .. "=" .. tostring(math.floor(amt)) .. "_" .. tostring(per))
+                    end
+                end
+            end
+        end
+
+        diplomacyDetailsStr = table.concat({
+            table.concat(dipCivParts, ";"),
+            table.concat(ownExtraRes, ","),
+            table.concat(allStratParts, ","),
+        }, "~")
+    end)
+
+    -- Extra[9]: Governors state (points available, appointable, appointed & promotable)
+    local governorsStr = ""
+    pcall(function()
+        local govMgr = player.GetGovernors and player:GetGovernors() or nil
+        if not govMgr then return end
+        local ptsTotal = safeNum(govMgr.GetGovernorPoints, govMgr)
+        local ptsSpent = safeNum(govMgr.GetGovernorPointsSpent, govMgr)
+        local ptsAvail = math.max(0, math.floor(ptsTotal - ptsSpent))
+        local appointedSet = {}
+        local appointedParts = {}
+
+        local promoByGov = {}
+        if GameInfo.GovernorPromotionSets then
+            for row in GameInfo.GovernorPromotionSets() do
+                promoByGov[row.GovernorType] = promoByGov[row.GovernorType] or {}
+                table.insert(promoByGov[row.GovernorType], row.GovernorPromotion)
+            end
+        end
+
+        local okList, _, govList = pcall(govMgr.GetGovernorList, govMgr)
+        local iterList = nil
+        if okList then
+            if type(govList) == "table" then iterList = govList
+            elseif type(_) == "table" then iterList = _ end
+        end
+        if iterList then
+            for _, gov in ipairs(iterList) do
+                local okT, gIdx = pcall(gov.GetType, gov)
+                local gRow = (okT and GameInfo.Governors) and GameInfo.Governors[gIdx] or nil
+                if gRow then
+                    appointedSet[gRow.GovernorType] = true
+                    local okC, aCity = pcall(gov.GetAssignedCity, gov)
+                    local cid = (okC and aCity and aCity.GetID) and aCity:GetID() or -1
+                    local okEst, isEst = pcall(gov.IsEstablished, gov)
+                    local ownedP, availP = {}, {}
+                    for _, pCode in ipairs(promoByGov[gRow.GovernorType] or {}) do
+                        local pRow = GameInfo.GovernorPromotions and GameInfo.GovernorPromotions[pCode] or nil
+                        if pRow then
+                            local okHas, hasP = pcall(gov.HasPromotion, gov, pRow.Hash)
+                            if okHas and hasP then
+                                table.insert(ownedP, pCode)
+                            elseif ptsAvail > 0 then
+                                table.insert(availP, pCode)
+                            end
+                        end
+                    end
+                    table.insert(appointedParts, table.concat({
+                        gRow.GovernorType, cid, (okEst and isEst) and "1" or "0",
+                        table.concat(ownedP, "/"), table.concat(availP, "/")
+                    }, ":"))
+                end
+            end
+        end
+
+        local appointable = {}
+        if ptsAvail > 0 and GameInfo.Governors then
+            for row in GameInfo.Governors() do
+                if not appointedSet[row.GovernorType] then
+                    if not row.TraitType or row.TraitType == "" then
+                        table.insert(appointable, row.GovernorType)
+                    end
+                end
+            end
+        end
+
+        governorsStr = table.concat({
+            tostring(ptsAvail),
+            table.concat(appointable, ","),
+            table.concat(appointedParts, ";"),
+        }, "~")
+    end)
+
+    -- Extra[10]: Great People timeline & recruit/patronize eligibility
+    local greatPeopleStr = ""
+    pcall(function()
+        local gp = Game.GetGreatPeople and Game.GetGreatPeople() or nil
+        if not gp or not gp.GetTimeline then return end
+        local okTl, timeline = pcall(gp.GetTimeline, gp)
+        if not okTl or type(timeline) ~= "table" then return end
+        local goldYield = GameInfo.Yields and GameInfo.Yields["YIELD_GOLD"] and GameInfo.Yields["YIELD_GOLD"].Index or nil
+        local faithYield = GameInfo.Yields and GameInfo.Yields["YIELD_FAITH"] and GameInfo.Yields["YIELD_FAITH"].Index or nil
+        local gpParts = {}
+        for _, entry in ipairs(timeline) do
+            local indId = entry.Individual
+            local indRow = (indId ~= nil and GameInfo.GreatPersonIndividuals) and GameInfo.GreatPersonIndividuals[indId] or nil
+            local clsRow = (entry.Class ~= nil and GameInfo.GreatPersonClasses) and GameInfo.GreatPersonClasses[entry.Class] or nil
+            if indRow then
+                local okRec, canRec = pcall(gp.CanRecruitPerson, gp, me, indId)
+                local okRej, canRej = pcall(gp.CanRejectPerson, gp, me, indId)
+                local canGold, goldCost = false, 0
+                if goldYield ~= nil then
+                    local okCG, cg = pcall(gp.CanPatronizePerson, gp, me, indId, goldYield)
+                    canGold = okCG and cg == true
+                    local okGC, gc = pcall(gp.GetPatronizeCost, gp, me, indId, goldYield)
+                    if okGC and type(gc) == "number" then goldCost = math.floor(gc) end
+                end
+                local canFaith, faithCost = false, 0
+                if faithYield ~= nil then
+                    local okCF, cf = pcall(gp.CanPatronizePerson, gp, me, indId, faithYield)
+                    canFaith = okCF and cf == true
+                    local okFC, fc = pcall(gp.GetPatronizeCost, gp, me, indId, faithYield)
+                    if okFC and type(fc) == "number" then faithCost = math.floor(fc) end
+                end
+                table.insert(gpParts, table.concat({
+                    indId,
+                    indRow.GreatPersonIndividualType,
+                    clsRow and clsRow.GreatPersonClassType or "",
+                    (okRec and canRec) and "1" or "0",
+                    (okRej and canRej) and "1" or "0",
+                    canGold and "1" or "0",
+                    goldCost,
+                    canFaith and "1" or "0",
+                    faithCost,
+                }, ","))
+            end
+        end
+        greatPeopleStr = table.concat(gpParts, ";")
+    end)
+
+    -- Extra[11]: Religion pantheon/beliefs, Unit upgrades & promotions, Trade capacity & destinations
+    local religionUpgradesTradeStr = ""
+    pcall(function()
+        -- Section 1: Religion
+        local relPart = "0:"
+        pcall(function()
+            local rel = player.GetReligion and player:GetReligion() or nil
+            if not rel then return end
+            local okCanP, canP = pcall(rel.CanCreatePantheon, rel)
+            local canPantheon = (okCanP and canP == true) or (blocking == "ENDTURN_BLOCKING_PANTHEON")
+            local availPantheons = {}
+            if canPantheon and GameInfo.Beliefs then
+                local taken = {}
+                local gRel = Game.GetReligion and Game.GetReligion() or nil
+                if gRel and gRel.GetPantheons then
+                    local okTaken, list = pcall(gRel.GetPantheons, gRel)
+                    if okTaken and type(list) == "table" then
+                        for _, bIdx in ipairs(list) do taken[bIdx] = true end
+                    end
+                end
+                for row in GameInfo.Beliefs() do
+                    if row.BeliefClassType == "BELIEF_CLASS_PANTHEON" and not taken[row.Index] then
+                        table.insert(availPantheons, row.BeliefType)
+                        if #availPantheons >= 15 then break end
+                    end
+                end
+            end
+            relPart = (canPantheon and "1" or "0") .. ":" .. table.concat(availPantheons, "/")
+        end)
+
+        -- Section 2: Unit upgrades & promotions
+        local upgPromoParts = {}
+        local function experienceValue(experience, method)
+            if not experience or not experience[method] then return "" end
+            local ok, value = pcall(experience[method], experience)
+            return ok and type(value) == "number" and value == value and math.floor(value) or ""
+        end
+        pcall(function()
+            local upgMap = {}
+            local promotionRequirements = promotionPrerequisites()
+            if GameInfo.UnitUpgrades then
+                for row in GameInfo.UnitUpgrades() do upgMap[row.Unit] = row.UpgradeUnit end
+            end
+            local upgCmd = UnitCommandTypes and UnitCommandTypes.UPGRADE or nil
+            local promoCmd = UnitCommandTypes and UnitCommandTypes.PROMOTE or nil
+            for _, unit in player:GetUnits():Members() do
+                local uRow = GameInfo.Units and GameInfo.Units[unit:GetType()] or nil
+                if uRow then
+                    local canUpg, toType, goldCost = false, "", 0
+                    if upgCmd and upgMap[uRow.UnitType] then
+                        local okU, allowed = pcall(UnitManager.CanStartCommand, unit, upgCmd, {}, false)
+                        if okU and allowed then
+                            canUpg = true
+                            toType = upgMap[uRow.UnitType]
+                            goldCost = math.floor(safeNum(unit.GetUpgradeCost, unit))
+                        end
+                    end
+                    local availPromos = {}
+                    local exp = unit.GetExperience and unit:GetExperience() or nil
+                    local xp = experienceValue(exp, "GetExperiencePoints")
+                    local nextXP = experienceValue(exp, "GetExperienceForNextLevel")
+                    local level = experienceValue(exp, "GetLevel")
+                    if promoCmd and GameInfo.UnitPromotions and uRow.PromotionClass then
+                        for pRow in GameInfo.UnitPromotions() do
+                            if promotionAvailable(unit, pRow, promotionRequirements) then
+                                local okS, allowed = pcall(UnitManager.CanStartCommand, unit, promoCmd,
+                                    {[UnitCommandTypes.PARAM_PROMOTION_TYPE] = pRow.Hash}, true)
+                                if okS and allowed then
+                                    table.insert(availPromos, pRow.UnitPromotionType)
+                                end
+                            end
+                        end
+                    end
+                    if canUpg or #availPromos > 0 or xp ~= "" then
+                        table.insert(upgPromoParts, table.concat({
+                            unit:GetID(),
+                            canUpg and "1" or "0",
+                            toType,
+                            goldCost,
+                            table.concat(availPromos, "/"),
+                            xp, nextXP, level,
+                        }, ":"))
+                    end
+                end
+            end
+        end)
+
+        -- Section 3: Trade capacity & idle trader targets
+        local tradePart = "0:0:"
+        pcall(function()
+            local trade = player.GetTrade and player:GetTrade() or nil
+            local cap = trade and math.floor(safeNum(trade.GetOutgoingRouteCapacity, trade)) or 0
+            local used = trade and math.floor(safeNum(trade.GetNumOutgoingRoutes, trade)) or 0
+            local targets = {}
+            local hasIdleTrader = false
+            for _, u in player:GetUnits():Members() do
+                local uRow = GameInfo.Units and GameInfo.Units[u:GetType()] or nil
+                if uRow and uRow.UnitType == "UNIT_TRADER" and u:GetMovesRemaining() > 0 then
+                    hasIdleTrader = true
+                    break
+                end
+            end
+            if hasIdleTrader and cap > used and Players then
+                local dip = player:GetDiplomacy()
+                for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                    local other = Players[oid]
+                    if other and other:IsAlive() and (oid == me or (dip and dip:HasMet(oid) and not dip:IsAtWarWith(oid))) then
+                        for _, c in other:GetCities():Members() do
+                            table.insert(targets, table.concat({c:GetID(), c:GetX(), c:GetY(), oid}, "_"))
+                            if #targets >= 10 then break end
+                        end
+                    end
+                    if #targets >= 10 then break end
+                end
+            end
+            tradePart = table.concat({used, cap, table.concat(targets, "/")}, ":")
+        end)
+
+        religionUpgradesTradeStr = table.concat({
+            relPart,
+            table.concat(upgPromoParts, ";"),
+            tradePart,
+        }, "~")
+    end)
+
+    -- Candidate sites are heuristics from revealed terrain, not a promise that founding will succeed.
+    local settlerSites = {}
+    local vis = PlayersVisibility and PlayersVisibility[me]
+    if vis and Map.GetGridSize and Map.GetPlotDistance then
+        local width, height = Map.GetGridSize()
+        for _, unit in player:GetUnits():Members() do
+            local row = GameInfo.Units[unit:GetType()]
+            if row and row.UnitType == "UNIT_SETTLER" then
+                local ux, uy = unit:GetX(), unit:GetY()
+                local sites = {}
+                for dy = -7, 7 do
+                    for dx = -7, 7 do
+                        local x, y = ux + dx, uy + dy
+                        if x >= 0 and x < width and y >= 0 and y < height and Map.GetPlotDistance(ux, uy, x, y) <= 7 then
+                            local okV, revealed = pcall(vis.IsRevealed, vis, x, y)
+                            local p = okV and revealed and Map.GetPlot(x, y) or nil
+                            if p and not p:IsWater() and not p:IsImpassable() and not p:IsMountain() then
+                                local owner = p:GetOwner()
+                                local valid = owner == -1 or owner == me
+                                for _, city in player:GetCities():Members() do
+                                    if Map.GetPlotDistance(x, y, city:GetX(), city:GetY()) < 4 then valid = false end
+                                end
+                                if valid then
+                                    for cy = math.max(0, y - 3), math.min(height - 1, y + 3) do
+                                        for cx = math.max(0, x - 3), math.min(width - 1, x + 3) do
+                                            if Map.GetPlotDistance(x, y, cx, cy) < 4 then
+                                                local seen, isRevealed = pcall(vis.IsRevealed, vis, cx, cy)
+                                                local cp = seen and isRevealed and Map.GetPlot(cx, cy) or nil
+                                                if cp and cp.IsCity and cp:IsCity() then valid = false end
+                                            end
+                                        end
+                                    end
+                                end
+                                for hostile in string.gmatch(hostiles or "", "[^;]+") do
+                                    local _, _, _, hx, hy = string.match(hostile, "^([^,]+),([^,]+),([^,]+),([^,]+),([^,]+)")
+                                    if hx and hy and Map.GetPlotDistance(x, y, tonumber(hx), tonumber(hy)) <= 2 then valid = false end
+                                end
+                                if valid and (x ~= ux or y ~= uy) then
+                                    local args = {[UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y}
+                                    local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, args)
+                                    if okMove and canMove then
+                                        local water = p.IsFreshWater and p:IsFreshWater() or false
+                                        local coastal = p.IsCoastalLand and p:IsCoastalLand() or false
+                                        local dist = Map.GetPlotDistance(ux, uy, x, y)
+                                        local score = (water and 20 or coastal and 10 or 0) - dist
+                                        table.insert(sites, {x=x, y=y, distance=dist, score=score, water=water})
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                table.sort(sites, function(a,b) if a.score ~= b.score then return a.score > b.score end if a.x ~= b.x then return a.x < b.x end return a.y < b.y end)
+                for i = 1, math.min(8, #sites) do
+                    local s = sites[i]
+                    table.insert(settlerSites, table.concat({unit:GetID(), s.x, s.y, s.distance, s.score, tostring(s.water)}, ","))
+                end
+            end
+        end
+    end
+
+    -- Extra[13]: Match metadata & enabled game modes
+    local matchMetaStr = ""
+    pcall(function()
+        local function cleanMeta(v)
+            local s = cleanStr(v)
+            s = s:gsub("[~:]", " ")
+            if s:match("^LOC_") then return "" end
+            return s
+        end
+
+        local rulesetVal = ""
+        if GameConfiguration and GameConfiguration.GetRuleSet then
+            local okR, r = pcall(GameConfiguration.GetRuleSet)
+            if okR and r then rulesetVal = cleanMeta(r) end
+        end
+
+        local civType, civName, leaderType, leaderName = "", "", "", ""
+        local diffType, diffName = "", ""
+        local pc = PlayerConfigurations and PlayerConfigurations[me] or nil
+        if pc then
+            if pc.GetCivilizationTypeName then
+                local ok, v = pcall(pc.GetCivilizationTypeName, pc)
+                if ok and v then civType = cleanMeta(v) end
+            end
+            if pc.GetCivilizationShortDescription then
+                local ok, v = pcall(pc.GetCivilizationShortDescription, pc)
+                if ok and v then civName = cleanMeta(v) end
+            end
+            if pc.GetLeaderTypeName then
+                local ok, v = pcall(pc.GetLeaderTypeName, pc)
+                if ok and v then leaderType = cleanMeta(v) end
+            end
+            if pc.GetLeaderName then
+                local ok, v = pcall(pc.GetLeaderName, pc)
+                if ok and v then leaderName = cleanMeta(v) end
+            end
+            if pc.GetHandicapTypeID then
+                local ok, hId = pcall(pc.GetHandicapTypeID, pc)
+                if ok and hId ~= nil and GameInfo and GameInfo.Difficulties then
+                    local dRow = GameInfo.Difficulties[hId]
+                    if dRow then
+                        diffType = cleanMeta(dRow.DifficultyType or "")
+                        diffName = cleanMeta(dRow.Name or "")
+                    end
+                end
+            end
+        end
+        if diffType == "" and GameConfiguration and GameConfiguration.GetValue then
+            local ok, hVal = pcall(GameConfiguration.GetValue, "GAME_HANDICAP")
+            if ok and hVal ~= nil then
+                local dRow = GameInfo and GameInfo.Difficulties and GameInfo.Difficulties[hVal] or nil
+                if dRow then
+                    diffType = cleanMeta(dRow.DifficultyType or "")
+                    diffName = cleanMeta(dRow.Name or "")
+                elseif type(hVal) == "string" then
+                    diffType = cleanMeta(hVal)
+                end
+            end
+        end
+
+        local speedType, speedName = "", ""
+        if GameConfiguration then
+            local spVal = nil
+            if GameConfiguration.GetGameSpeedType then
+                local ok, v = pcall(GameConfiguration.GetGameSpeedType)
+                if ok and v ~= nil then spVal = v end
+            end
+            if spVal == nil and GameConfiguration.GetValue then
+                local ok, v = pcall(GameConfiguration.GetValue, "GAME_SPEED_TYPE")
+                if ok and v ~= nil then spVal = v end
+            end
+            if spVal ~= nil then
+                local sRow = GameInfo and GameInfo.GameSpeeds and GameInfo.GameSpeeds[spVal] or nil
+                if sRow then
+                    speedType = cleanMeta(sRow.GameSpeedType or "")
+                    speedName = cleanMeta(sRow.Name or "")
+                elseif type(spVal) == "string" then
+                    speedType = cleanMeta(spVal)
+                end
+            end
+        end
+
+        local mapScript, mapName, mapSizeType, mapSizeName = "", "", "", ""
+        if MapConfiguration then
+            if MapConfiguration.GetScript then
+                local ok, v = pcall(MapConfiguration.GetScript)
+                if ok and v then mapScript = tostring(v) end
+            end
+            if mapScript == "" and MapConfiguration.GetValue then
+                local ok, v = pcall(MapConfiguration.GetValue, "MAP_SCRIPT")
+                if ok and v then mapScript = tostring(v) end
+            end
+            local msVal = nil
+            if MapConfiguration.GetMapSize then
+                local ok, v = pcall(MapConfiguration.GetMapSize)
+                if ok and v ~= nil then msVal = v end
+            end
+            if msVal == nil and MapConfiguration.GetValue then
+                local ok, v = pcall(MapConfiguration.GetValue, "MAP_SIZE")
+                if ok and v ~= nil then msVal = v end
+            end
+            if msVal ~= nil then
+                local mRow = GameInfo and GameInfo.Maps and GameInfo.Maps[msVal] or nil
+                if mRow then
+                    mapSizeType = cleanMeta(mRow.MapSizeType or "")
+                    mapSizeName = cleanMeta(mRow.Name or "")
+                elseif type(msVal) == "string" then
+                    mapSizeType = cleanMeta(msVal)
+                end
+            end
+        end
+        if mapScript ~= "" and DB and DB.ConfigurationQuery then
+            local escaped = mapScript:gsub("'", "''")
+            local okQ, rows = pcall(DB.ConfigurationQuery, "SELECT Name FROM Maps WHERE File = '" .. escaped .. "' LIMIT 1")
+            if okQ and type(rows) == "table" and rows[1] and rows[1].Name then
+                mapName = cleanMeta(rows[1].Name)
+            end
+        end
+        local cleanMapScript = cleanMeta(mapScript)
+
+        local modeCandidates = {}
+        local seenModes = {}
+        local function addModeCandidate(cfgId, locName)
+            if type(cfgId) ~= "string" or cfgId == "" or seenModes[cfgId] then return end
+            seenModes[cfgId] = true
+            table.insert(modeCandidates, { id = cfgId, name = locName or "" })
+        end
+        local knownModes = {
+            { "GAMEMODE_APOCALYPSE", "LOC_GAMEMODE_APOCALYPSE_NAME" },
+            { "GAMEMODE_DRAMATICAGES", "LOC_GAMEMODE_DRAMATICAGES_NAME" },
+            { "GAMEMODE_MONOPOLIES", "LOC_GAMEMODE_MONOPOLIES_NAME" },
+            { "GAMEMODE_SECRETSOCIETIES", "LOC_GAMEMODE_SECRETSOCIETIES_NAME" },
+            { "GAMEMODE_HEROES", "LOC_GAMEMODE_HEROES_NAME" },
+            { "GAMEMODE_TOWERDEFENSE", "LOC_GAMEMODE_TOWERDEFENSE_NAME" },
+            { "GAMEMODE_BARBARIANCLANS", "LOC_GAMEMODE_BARBARIANCLANS_NAME" },
+            { "GAMEMODE_BARBARIAN_CLANS", "LOC_GAMEMODE_BARBARIAN_CLANS_NAME" },
+            { "GAMEMODE_TREE_RANDOMIZER", "LOC_GAMEMODE_TREE_RANDOMIZER_NAME" },
+        }
+        for _, m in ipairs(knownModes) do
+            addModeCandidate(m[1], m[2])
+        end
+        if DB and DB.ConfigurationQuery then
+            local okP, pRows = pcall(DB.ConfigurationQuery,
+                "SELECT DISTINCT ConfigurationId, Name FROM Parameters WHERE GroupId = 'GameModes' AND ConfigurationGroup = 'Game'")
+            if okP and type(pRows) == "table" then
+                for _, r in ipairs(pRows) do
+                    addModeCandidate(r.ConfigurationId, r.Name)
+                end
+            end
+            local okG, gRows = pcall(DB.ConfigurationQuery, "SELECT DISTINCT GameModeType, Name FROM GameModeItems")
+            if okG and type(gRows) == "table" then
+                for _, r in ipairs(gRows) do
+                    addModeCandidate(r.GameModeType, r.Name)
+                end
+            end
+        end
+
+        local enabledModes = {}
+        if GameConfiguration and GameConfiguration.GetValue then
+            for _, cand in ipairs(modeCandidates) do
+                local okV, val = pcall(GameConfiguration.GetValue, cand.id)
+                if okV and (val == true or val == 1 or val == "1" or val == "true" or (type(val) == "number" and val > 0)) then
+                    local mid = cleanMeta(cand.id)
+                    local mname = cleanMeta(cand.name)
+                    if mid ~= "" then
+                        table.insert(enabledModes, mid .. ":" .. mname)
+                    end
+                end
+            end
+        end
+
+        matchMetaStr = table.concat({
+            rulesetVal, civType, civName, leaderType, leaderName,
+            diffType, diffName, speedType, speedName,
+            cleanMapScript, mapName, mapSizeType, mapSizeName,
+            table.concat(enabledModes, ";"),
+        }, "~")
+    end)
+
+    local remaining, dedicationOptions, activeDedications = dedicationChoices(me)
+    local dedicationRows = {}
+    for _, row in pairs(dedicationOptions) do
+        local name = Locale.Lookup(row.CategoryDescription):gsub("[|;~]", " ")
+        table.insert(dedicationRows, row.CommemorationType .. "~" .. name)
+    end
+    table.sort(dedicationRows)
+    local techPrerequisites = {}
+    if GameInfo.TechnologyPrereqs then
+        for row in GameInfo.TechnologyPrereqs() do
+            table.insert(techPrerequisites, row.Technology .. ":" .. row.PrereqTech)
+        end
+    end
+    local purchaseObserved, purchases, cityBuildings = pcall(inspectPurchases, player)
+    return table.concat({"observed", tostring(player:IsTurnActive()), blocking, tostring(UI.CanEndTurn()),
+        tostring((winner ~= nil and winner >= 0 and victory ~= nil and victory >= 0) or not player:IsAlive()),
+        tech and tech.TechnologyType or "", civic and civic.CivicType or "",
+        table.concat(research, ","), table.concat(civics, ","), table.concat(units, ";"),
+        table.concat(cities, ";"), table.concat(policies, ","), data,
+        readyUnit and readyUnit:GetID() or "", table.concat(production, ";"),
+        table.concat(availablePolicies, ";"), table.concat(readyActions, ","),
+        combat, hostiles, attacks,
+        economyStr, table.concat(cityStatesList, ";"), table.concat(metCivsList, ";"),
+        table.concat(cityMetaList, ";"), table.concat(availGovsList, ","),
+        table.concat(builderTasksList, ";"),
+        table.concat(placementCandidatesList, ";"),
+        worldWondersStr,
+        diplomacyDetailsStr,
+        governorsStr,
+        greatPeopleStr,
+        religionUpgradesTradeStr, table.concat(settlerSites, ";"), matchMetaStr,
+        table.concat(allUnitActions, ";"), tostring(remaining), table.concat(dedicationRows, ";"),
+        table.concat(activeDedications, ","), table.concat(techPrerequisites, ";"),
+        purchaseObserved and purchases or "", purchaseObserved and cityBuildings or "",
+        table.concat(activeWonderSitesList, ";"), mapInfoStr}, "|")
+end
+local ok, result = pcall(inspect)
+if ok then respond(result) else respond("unknown|" .. tostring(result)) end

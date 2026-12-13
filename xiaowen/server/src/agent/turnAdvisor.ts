@@ -1,0 +1,2221 @@
+import { chooseTurnStrategies, type StrategySelection } from './strategySelection.js'
+import type { describeUnitProgression } from '../domain/unitProgression.js'
+import { leaderPlan, type Site } from './leaderPlan.js'
+import { buildMacroDecisionHints } from '../learning/macroPacing.js'
+import {
+  departingUnits,
+  exposed,
+  findSafeRetreatCity,
+  findSafeRetreatEscort,
+  hexDistance,
+  isOwnCityTile,
+  isSoleDefender,
+  risks,
+  type Memory,
+  type SafetyWorld,
+} from '../learning/policy.js'
+import { ACTION_LABEL_ZH, translateCode } from '../domain/i18n.js'
+import { sanitizeActionParameters, type LiveInspectResult } from '../bridge/mcpClient.js'
+import {
+  retrieveKnowledgeForQuestion,
+  retrieveKnowledgeForTurn,
+  retrievePlayerIdentity,
+  type PlayerIdentityKnowledge,
+  type RetrievedKnowledgePack,
+} from '../domain/knowledgeRetriever.js'
+import {
+  extractJsonObject,
+  mergeTurnContextUsage,
+  streamLocalChatCompletion,
+  usageToTurnContext,
+  type StreamDeltaEvent,
+  type TurnContextUsage,
+} from './llmClient.js'
+
+export interface TurnActionStep {
+  lesson_ids?: string[]
+  step_id?: string
+  request_id?: string
+  unit_id: number
+  unit_name: string
+  unit_type: string
+  coords: string
+  action_code: string
+  action_label: string
+  parameters: Record<string, unknown>
+  target: string
+  urgency: 'critical' | 'high' | 'medium' | 'low'
+  reason: string
+}
+
+export interface LocalModelTurnAdvice {
+  thought_process: string
+  turn_summary: string
+  unit_final_actions: TurnActionStep[]
+  elapsed_ms: number
+  raw_reasoning?: string
+  parse_failed: boolean
+  parse_error?: string
+  knowledge_retrieved?: {
+    total_matched: number
+    matched_titles: string[]
+  }
+  context_usage?: TurnContextUsage
+  strategy_selection?: StrategySelection
+}
+
+function isBuilderUnit(unit: { type: string; raw_type?: string }): boolean {
+  return unit.raw_type === 'UNIT_BUILDER' || unit.type === 'UNIT_BUILDER' || unit.type === '建造者'
+}
+
+function isSettlerUnit(unit: { type: string; raw_type?: string }): boolean {
+  return unit.raw_type === 'UNIT_SETTLER' || unit.type === 'UNIT_SETTLER' || unit.type === '开拓者'
+}
+
+function isCivilianUnit(unit: { type: string; raw_type?: string; category?: string }): boolean {
+  if (unit.category === 'civilian') return true
+  if (isBuilderUnit(unit) || isSettlerUnit(unit)) return true
+  const raw = unit.raw_type || unit.type
+  return raw === 'UNIT_TRADER' || raw === '商人' || /^UNIT_GREAT_/.test(raw)
+}
+
+const CIVILIAN_FORBIDDEN_COMBAT_ACTIONS = new Set([
+  'melee_attack',
+  'ranged_attack',
+  'air_attack',
+  'upgrade_unit',
+  'promote_unit',
+  'explore',
+])
+
+const CIVILIAN_STAY_PUT_ALIASES = new Set(['fortify_unit', 'alert_unit', 'heal_unit'])
+
+const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于实时观测的局势、自动检索的官方《风云变幻》规则知识（civ6_knowledge）、玩家意图与已加载策略，只输出【本回合真正需要执行的步骤清单】，玩家会点击一次「下一步」按顺序自动执行这些步骤并结束本回合。
+严格规则：
+1. 所有数值判断（科技尤里卡、政策效果、政体槽位、单位战力、世界奇观造价与选址、区域相邻加成、城邦宗主国特效、总督晋升与伟人效果）优先以输入中的 civ6_knowledge 为准，不要凭记忆捏造数值。
+2. 绝对不要为 MP=0（本回合已行动完毕）的单位输出任何移动/攻击/改良动作！
+3. 外交弹窗最高优先：如果 dialogue 非空且 choices 非空，必须优先输出 action_code="respond_to_dialogue"、parameters={"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME|REFUSE|EXIT"}（choice 必须来自 dialogue.choices）。
+4. 政体/政策/科研/市政/生产/使者/宗教：
+   - needs_government=true 时输出 change_government，parameters={"item":"GOVERNMENT_..."}；
+   - needs_policies=true 时为每个空槽输出 set_policy_slot，parameters={"slot":槽位数字,"item":"POLICY_..."}；
+   - needs_research=true 时输出 research，parameters={"item":"TECH_..."}；
+   - needs_civic=true 时输出 civic，parameters={"item":"CIVIC_..."}；
+   - needs_production=true 或决定抢建世界奇观/拍专业区域时输出 set_production：
+     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production）；
+     * 世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
+   - 需要紧急补兵、扩张、改良地块、发展宗教或尽快获得建筑收益时，比较即时购买与排队生产。可对 purchase_options 中该城市的候选输出 purchase_item，parameters={"city_id":数字,"item":"...","currency":"gold|faith"}，按候选填写实际币种。分别核算金币和信仰余额，考虑升级、伟人赞助等开支和玩家的储备要求。正在生产的城市也可购买。跳过 blocked_actions_this_turn 中已拒绝的城市、物品和币种组合。
+   - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
+   - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
+   - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）。
+   - 和平发育期务必核对 decision_hints 中的 pantheon_window（缺信仰抢万神殿时及时插神王卡）、district_opportunities（尽早拍下学院/圣地/商业中心/港口/市政广场锁造价，勿连续盲造粮仓水磨拖延核心区域）、unused_trade_routes（有空商路槽优先补商人）与 pacing_gaps。
+5. 主要文明外交与交易（依据 diplomacy_details 与 extra_luxuries）：
+   - 可输出 open_diplomacy，parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}（interaction 必须来自该文明的 available_actions）；
+   - 若某文明有 incoming_deal，可输出 respond_to_deal，parameters={"target_player":id,"accept":true|false}；
+   - 若有 extra_luxuries（数量 >= 2）且对方和平且有金币，可输出 propose_exchange，parameters={"target_player":id,"offer":"RESOURCE_...","offer_amount":1,"offer_duration":30,"request":"GOLD","request_amount":金币数,"request_duration":0}。
+6. 总督与伟人（依据 governors 与 great_people）：
+   - 若 governors.points_available > 0，可输出 appoint_governor（{"item":"GOVERNOR_..."}）或 promote_governor（{"item":"GOVERNOR_...","promotion":"GOVERNOR_PROMOTION_..."}）；若已任命总督尚未派驻（city_id < 0），可输出 assign_governor（{"city_id":城市ID,"item":"GOVERNOR_..."}）；
+   - 若 great_people 中有 can_recruit=true，可输出 recruit_great_person（{"individual_id":数字}）或 reject_great_person；符合赞助条件时可输出 patronize_great_person（{"individual_id":数字,"currency":"gold|faith"}）。
+7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
+   - 经验晋升使用 unit_promotions 的具体选项，尽早兑现，优先于普通探索或待命。兵种换代只使用 unit_upgrades，比较金钱、战略资源和战术价值。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
+   - 仅传 unit_id（禁止额外传 x/y）：found_city / explore / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder 或 rush_district 时，可直接输出该指令消耗劳力加速在建奇观或区域；
+   - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack 等行动！
+   - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
+   - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
+8. 建造者（UNIT_BUILDER）禁止输出 explore，必须查看 builder_tasks 与 decision_hints 中的安全状态：
+   - 安全优先：若当前暴露在敌方 2 格威胁范围内（或本回合护卫将离开），优先 move_unit 撤回可达己方城市或静止护卫格；若已在城内/受护卫格且所有改良目标都处于威胁范围，应直接输出 skip_unit 原地待命，不要冒险出城。
+   - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets 输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
+9. 开拓者优先在可建城时建城，否则从安全的 settler_sites 选择地点并输出 move_unit；若附近候选地均处于敌军威胁范围且无护航，应保留 skip_unit 或撤回安全区域。
+10. 如果所有步骤执行完即可结束本回合，在清单最后追加一条 action_code="end_turn"、parameters={}。
+11. 如果输入中包含 user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或参数！
+12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
+
+13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 判断保护关系，非可操作单位不能下令。唯一守军生命不超过 35 时避免冒险近战，近三回合有近城威胁时不要让唯一守军自动探索。生产时评估近期损失。
+14. 策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
+严格输出单个 JSON 对象：
+{
+  "thought_process": "简要中文决策依据与预期结果",
+  "turn_summary": "一句话总结本回合待执行步骤（不超过 45 字）",
+  "steps": [
+    {
+      "kind": "dialogue | diplomacy | government | policy | research | civic | production | envoy | governor | great_person | religion | unit | end_turn",
+      "unit_id": 0,
+      "action_code": "respond_to_dialogue | open_diplomacy | respond_to_deal | propose_exchange | change_government | set_policy_slot | research | civic | set_production | purchase_item | send_envoy | appoint_governor | assign_governor | promote_governor | recruit_great_person | choose_pantheon | choose_dedication | found_city | build_improvement | repair_improvement | rush_wonder | rush_district | move_unit | melee_attack | ranged_attack | city_ranged_attack | upgrade_unit | promote_unit | trade_route | explore | skip_unit | end_turn ...",
+      "action_label": "简明中文动作，例如：建造世界奇观金字塔于(12,18) / 向马其顿派遣代表团 / 任命总督马格努斯 / 研发炼铁术 / 结束本回合",
+      "parameters": {},
+      "target": "目标说明",
+      "urgency": "critical | high | medium | low",
+      "lesson_ids": [],
+      "reason": "执行此步的核心理由（不超过 40 字）"
+    }
+  ]
+}`
+
+export interface TurnPlanningInput {
+  inspect: LiveInspectResult
+  unitProgression?: ReturnType<typeof describeUnitProgression>
+  world?: SafetyWorld
+  attemptedDiplomacy?: Array<{ target_player: number; interaction: string }>
+  unsuccessfulExploreUnits?: number[]
+  blockedActions?: Array<{
+    action_code: string
+    unit_id?: number
+    city_id?: number
+    item?: string
+    currency?: string
+    detail?: string
+  }>
+  units: Array<{
+    id: number
+    name: string
+    type: string
+    raw_type?: string
+    category?: string
+    x: number
+    y: number
+    mp: number
+    hp: number
+  }>
+  cities: Array<{ id: number; name: string; production_item: string }>
+  config: {
+    victory_goal: string
+    intent_style: string
+    hard_constraints: string[]
+    thinking_intensity: string
+    thinking_scope: string[]
+    action_mode: string
+  }
+  strategies: Array<{
+    id: string
+    title: string
+    trigger_condition: string
+    steps?: string[]
+    abandon_condition?: string
+    confidence?: number
+  }>
+  strategySelection?: StrategySelection
+  learning?: {
+    sites?: Site[]
+    memory: Memory
+    lessons: Array<{
+      rule: string
+      title?: string
+      category?: string
+      status?: string
+      confidence?: number
+      advice: string
+      exit: string
+      samples: number
+    }>
+  }
+  riskFeedback?: string[]
+  userInstruction?: string
+  onDelta?: (ev: StreamDeltaEvent) => void
+  completionFn?: typeof streamLocalChatCompletion
+  knowledgeRetrieverFn?: (args: {
+    inspect: LiveInspectResult
+    units: Array<{ type: string; raw_type?: string }>
+    userInstruction?: string
+  }) => Promise<RetrievedKnowledgePack>
+}
+
+const AWAKE_UNIT_ACTIVITIES = new Set([-1, 1797587246]) // ACTIVITY_NO_ACTIVITY (-1), ACTIVITY_AWAKE (1797587246)
+
+function resolveSafetyWorld(params: TurnPlanningInput): SafetyWorld {
+  if (params.world) return params.world
+  const units: SafetyWorld['units'] = {}
+  for (const [idStr, raw] of Object.entries(params.inspect.units || {})) {
+    const id = Number(idStr)
+    if (!Number.isFinite(id)) continue
+    units[idStr] = {
+      id,
+      type: raw.type || '',
+      x: raw.x,
+      y: raw.y,
+      damage: raw.damage ?? 0,
+    }
+  }
+  if (Object.keys(units).length === 0) {
+    for (const u of params.units) {
+      units[String(u.id)] = {
+        id: u.id,
+        type: u.raw_type || u.type,
+        x: u.x,
+        y: u.y,
+        damage: Math.max(0, 100 - u.hp),
+      }
+    }
+  }
+  const cities: SafetyWorld['cities'] = {}
+  for (const [cidStr, raw] of Object.entries(params.inspect.cities || {})) {
+    const id = Number(cidStr)
+    if (!Number.isFinite(id) || typeof raw.x !== 'number' || typeof raw.y !== 'number') continue
+    cities[cidStr] = { id, name: raw.name || `城市#${id}`, x: raw.x, y: raw.y }
+  }
+  return {
+    units,
+    cities,
+    visibleHostiles: params.inspect.visible_hostiles || [],
+    builderTasks: params.inspect.builder_tasks || [],
+    mapInfo: params.inspect.map_info,
+  }
+}
+
+function filterActionableUnits(
+  units: TurnPlanningInput['units'],
+  inspect: LiveInspectResult
+): TurnPlanningInput['units'] {
+  const specialUnitIds = new Set<number>([
+    ...(inspect.attack_options || []).map((a) => Number(a.parameters.unit_id)).filter(Number.isFinite),
+    ...(inspect.builder_tasks || []).map((b) => b.unit_id),
+  ])
+
+  const progressionIds = new Set([
+    ...(inspect.unit_upgrades || []).map((u) => u.unit_id),
+    ...(inspect.unit_promotions || []).map((u) => u.unit_id),
+  ])
+  return units.filter((u) => {
+    if (u.id === inspect.ready_unit || progressionIds.has(u.id)) return true
+    if (u.mp <= 0) return false
+    if (specialUnitIds.has(u.id)) return true
+    const raw = inspect.units?.[String(u.id)]
+    if (raw && typeof raw.activity === 'number' && !AWAKE_UNIT_ACTIVITIES.has(raw.activity)) {
+      return false
+    }
+    return true
+  })
+}
+
+export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promise<LocalModelTurnAdvice> {
+  const { inspect } = params
+
+  const retriever = params.knowledgeRetrieverFn || retrieveKnowledgeForTurn
+  let knowledgePack: RetrievedKnowledgePack | null = null
+  try {
+    knowledgePack = await retriever({
+      inspect,
+      units: params.units,
+      userInstruction: params.userInstruction,
+    })
+  } catch {
+    knowledgePack = null
+  }
+
+  const actionableUnits = filterActionableUnits(params.units, inspect)
+  const needsResearch =
+    !inspect.research &&
+    (inspect.available_research?.length ?? 0) > 0 &&
+    (inspect.blocker === 'ENDTURN_BLOCKING_RESEARCH' || params.cities.length > 0)
+  const needsCivic =
+    !inspect.civic &&
+    (inspect.available_civics?.length ?? 0) > 0 &&
+    (inspect.blocker === 'ENDTURN_BLOCKING_CIVIC' || params.cities.length > 0)
+  const idleProductionCityIds = Object.entries(inspect.cities || {})
+    .filter(([, c]) => c.production_hash === 0 || (c.turns_left != null && Number(c.turns_left) < 0))
+    .map(([cid]) => Number(cid))
+    .filter((cid) => Number.isFinite(cid))
+  const needsProduction =
+    (inspect.blocker === 'ENDTURN_BLOCKING_PRODUCTION' || idleProductionCityIds.length > 0) &&
+    (Object.keys(inspect.available_production || {}).length > 0 || (inspect.placement_candidates?.length ?? 0) > 0)
+  const emptyPolicySlots = Object.entries(inspect.available_policies || {}).filter(
+    ([, cands]) => Array.isArray(cands) && cands.length > 0
+  )
+  const needsPolicies = emptyPolicySlots.length > 0
+  const availGovs = inspect.available_governments || []
+  const needsGovernment =
+    availGovs.length > 0 &&
+    (inspect.blocker === 'ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE' ||
+      (inspect.economy?.government || '').includes('酋邦'))
+  const envoysAvail = inspect.economy?.envoys_available ?? 0
+  const metCityStates = (inspect.city_states || []).filter(
+    (c) => c.player_id !== 62 && c.name !== '自由城市' && !c.at_war
+  )
+  const needsEnvoys = envoysAvail > 0 && metCityStates.length > 0
+
+  const safetyWorld = resolveSafetyWorld(params)
+  const exposedBuilderIds = new Set<number>([
+    ...(params.learning?.memory.atRisk || []),
+    ...params.units.filter((u) => isBuilderUnit(u) && exposed(safetyWorld, u)).map((u) => u.id),
+  ])
+  const macroHints = buildMacroDecisionHints(
+    inspect,
+    params.config.victory_goal,
+    Boolean(params.learning?.memory.pantheonChosen),
+  )
+
+  const userPayload = {
+    turn: inspect.turn,
+    match_meta: inspect.match_meta || null,
+    leader_plan: leaderPlan(inspect, params.learning?.sites, [...exposedBuilderIds]),
+    my_identity: knowledgePack?.my_identity || null,
+    game_modes: inspect.game_modes || inspect.match_meta?.game_modes || [],
+    blocker: inspect.blocker,
+    can_end: inspect.can_end,
+    dialogue: inspect.dialogue || null,
+    needs_government: needsGovernment,
+    needs_policies: needsPolicies,
+    needs_research: needsResearch,
+    needs_civic: needsCivic,
+    needs_production: needsProduction,
+    idle_production_cities: idleProductionCityIds,
+    needs_envoys: needsEnvoys,
+    current_policies: inspect.policies || [],
+    available_policies: inspect.available_policies || {},
+    available_governments: availGovs,
+    available_research: inspect.available_research || [],
+    available_civics: inspect.available_civics || [],
+    available_production: inspect.available_production || {},
+    purchase_options: inspect.purchase_options || {},
+    placement_candidates: inspect.placement_candidates || [],
+    city_districts: inspect.city_districts || {},
+    built_wonders: inspect.built_wonders || [],
+    active_wonder_sites: inspect.active_wonder_sites || [],
+    ...(inspect.map_info ? { map_info: inspect.map_info } : {}),
+    natural_wonders: inspect.natural_wonders || [],
+    ready_unit: inspect.ready_unit,
+    ready_unit_actions: inspect.ready_unit_actions || [],
+    actionable_units: actionableUnits.map((u) => {
+      const avail =
+        inspect.unit_actions?.[String(u.id)] ??
+        (u.id === inspect.ready_unit ? inspect.ready_unit_actions : undefined)
+      return avail ? { ...u, available_inplace_actions: avail } : u
+    }),
+    ...(params.blockedActions?.length ? { blocked_actions_this_turn: params.blockedActions } : {}),
+    all_units: params.units,
+    learning: params.learning
+      ? {
+          memory: params.learning.memory,
+          lessons: params.learning.lessons,
+        }
+      : undefined,
+    decision_hints: {
+      exposed_builders_retreat_cities: [...exposedBuilderIds]
+        .map((bid) => {
+          const bu = params.units.find((u) => u.id === bid)
+          if (!bu) return null
+          const cityEntries = Object.entries(inspect.cities || {})
+            .filter(([, c]) => typeof c.x === 'number' && typeof c.y === 'number')
+            .map(([cid, c]) => {
+              const cx = c.x as number
+              const cy = c.y as number
+              return {
+                city_id: Number(cid),
+                name: c.name || `城市#${cid}`,
+                x: cx,
+                y: cy,
+                distance: hexDistance(bu, { x: cx, y: cy }, inspect.map_info?.wrap_x ? inspect.map_info.width : undefined),
+              }
+            })
+            .sort((a, b) => a.distance - b.distance)
+          return cityEntries[0]
+            ? { unit_id: bid, current: [bu.x, bu.y], nearest_safe_city: cityEntries[0] }
+            : null
+        })
+        .filter(Boolean),
+      idle_builders_with_tasks: (inspect.builder_tasks || [])
+        .filter((b) => (b.can_build_here?.length ?? 0) > 0 || (b.nearby_targets?.length ?? 0) > 0)
+        .map((b) => {
+          const bu = params.units.find((u) => u.id === b.unit_id)
+          const hereExposed = bu ? exposed(safetyWorld, bu) : false
+          const safeTargets = (b.nearby_targets || []).filter((t) => !exposed(safetyWorld, t))
+          const unsafeTargetsCount = (b.nearby_targets?.length ?? 0) - safeTargets.length
+          const hasSafeHere = (b.can_build_here?.length ?? 0) > 0 && (!hereExposed || (b.charges === 1 && b.can_build_here[0] !== 'REPAIR'))
+          return {
+            unit_id: b.unit_id,
+            charges: b.charges,
+            here_safe: !hereExposed,
+            here: b.can_build_here?.slice(0, 3) || [],
+            nearest_safe_target: safeTargets[0] || null,
+            unsafe_targets_count: unsafeTargetsCount,
+            ...(!hasSafeHere && safeTargets.length === 0
+              ? { recommendation: hereExposed ? 'retreat_to_safe_city' : 'stay_safe_skip_unit' }
+              : {}),
+          }
+        }),
+      free_ranged_shots: (inspect.attack_options || [])
+        .filter((a) => a.action === 'ranged_attack' || a.action === 'city_ranged_attack')
+        .slice(0, 5),
+      unused_envoys: envoysAvail > 0 && metCityStates.length > 0 ? envoysAvail : 0,
+      unused_governor_points: inspect.governors?.points_available ?? 0,
+      can_choose_pantheon: Boolean(inspect.religion?.can_choose_pantheon),
+      ...(macroHints.pantheon_window ? { pantheon_window: macroHints.pantheon_window } : {}),
+      ...(macroHints.district_opportunities.length > 0
+        ? { district_opportunities: macroHints.district_opportunities }
+        : {}),
+      ...(macroHints.unused_trade_routes > 0
+        ? { unused_trade_routes: macroHints.unused_trade_routes }
+        : {}),
+      ...(macroHints.pacing_gaps.length > 0 ? { pacing_gaps: macroHints.pacing_gaps } : {}),
+    },
+    risk_feedback: params.riskFeedback,
+    current_research: inspect.research,
+    current_civic: inspect.civic,
+    builder_tasks: inspect.builder_tasks || [],
+    settler_sites: inspect.settler_sites || [],
+    unit_upgrades: inspect.unit_upgrades || [],
+    unit_promotions: inspect.unit_promotions || [],
+    unit_progression: params.unitProgression,
+    attack_options: inspect.attack_options || [],
+    already_acted_units_count: params.units.length - actionableUnits.length,
+    cities: params.cities,
+    economy: inspect.economy || null,
+    strategic_resources: inspect.strategic_resources || {},
+    extra_luxuries: inspect.extra_luxuries || {},
+    city_states: metCityStates,
+    met_civs: inspect.met_civs || [],
+    diplomacy_details: inspect.diplomacy_details || [],
+    governors: inspect.governors || null,
+    great_people: (inspect.great_people || []).filter((g) => g.can_recruit || g.can_patronize_gold || g.can_patronize_faith),
+    dedications: inspect.dedications || null,
+    religion: inspect.religion || null,
+    trade: inspect.trade || null,
+    visible_hostiles: inspect.visible_hostiles || [],
+    civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
+    player_config: params.config,
+    ...(params.userInstruction ? { user_instruction: params.userInstruction } : {}),
+  }
+
+  const intensityProfile =
+    params.config.thinking_intensity === 'deep'
+      ? { maxTokens: 65536, reasoningEffort: 'xhigh' as const, reasoningBudgetTokens: 32768 }
+      : params.config.thinking_intensity === 'fast'
+      ? { maxTokens: 16384, reasoningEffort: 'low' as const, reasoningBudgetTokens: 8192 }
+      : { maxTokens: 32768, reasoningEffort: 'high' as const, reasoningBudgetTokens: 16384 }
+
+  const runCompletion = params.completionFn || streamLocalChatCompletion
+  const routed = !params.strategySelection && params.strategies.length
+    ? await chooseTurnStrategies(params.strategies, {
+        turn: userPayload.turn,
+        match_meta: userPayload.match_meta,
+        player_config: userPayload.player_config,
+        user_instruction: userPayload.user_instruction,
+        blocker: userPayload.blocker,
+        cities: userPayload.cities,
+        units: params.units.map(({ id, type, x, y, hp }) => ({ id, type, x, y, hp })),
+        current_research: userPayload.current_research,
+        economy: userPayload.economy,
+        strategic_resources: userPayload.strategic_resources,
+        extra_luxuries: userPayload.extra_luxuries,
+        diplomacy_details: userPayload.diplomacy_details,
+        visible_hostiles: userPayload.visible_hostiles,
+        available_production: userPayload.available_production,
+        city_districts: userPayload.city_districts,
+        district_opportunities: macroHints.district_opportunities,
+        pantheon_window: macroHints.pantheon_window,
+        trade: userPayload.trade,
+        religion: userPayload.religion,
+        unit_upgrades: userPayload.unit_upgrades,
+        goal: params.learning?.memory.goal,
+      }, runCompletion)
+    : undefined
+  const selection = params.strategySelection ?? routed?.selection
+  const byId = new Map(params.strategies.map((strategy) => [strategy.id, strategy]))
+  const activeStrategies = (selection?.ids ?? []).flatMap((id) => {
+    const strategy = byId.get(id)
+    return strategy ? [strategy] : []
+  })
+  const userContent = JSON.stringify({ ...userPayload, active_strategies: activeStrategies }, null, 2)
+  const streamed = await runCompletion({
+    messages: [
+      { role: 'system', content: TURN_SYSTEM_PROMPT },
+      { role: 'user', content: userContent },
+    ],
+    maxTokens: intensityProfile.maxTokens,
+    temperature: 0.95,
+    topP: 0.95,
+    topK: 20,
+    presencePenalty: 0.6,
+    reasoningEffort: intensityProfile.reasoningEffort,
+    reasoningBudgetTokens: intensityProfile.reasoningBudgetTokens,
+    onDelta: params.onDelta,
+  })
+
+  let advice = normalizeTurnAdviceFromModelStream(params, streamed)
+  let contextUsage = usageToTurnContext(streamed.usage)
+
+  // If the first attempt failed JSON parsing (e.g. reasoning loop or token truncation),
+  // automatically retry once with low effort, tighter thinking budget, and stronger anti-repetition penalty.
+  if (advice.parse_failed) {
+    const retryStreamed = await runCompletion({
+      messages: [
+        { role: 'system', content: TURN_SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content: `${userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
+        },
+      ],
+      maxTokens: 16384,
+      temperature: 0.8,
+      topP: 0.95,
+      topK: 20,
+      presencePenalty: 1.2,
+      reasoningEffort: 'low',
+      reasoningBudgetTokens: 4096,
+      onDelta: params.onDelta,
+    })
+    const retryAdvice = normalizeTurnAdviceFromModelStream(params, retryStreamed)
+    retryAdvice.elapsed_ms = streamed.elapsed_ms + retryStreamed.elapsed_ms
+    contextUsage = mergeTurnContextUsage(contextUsage, usageToTurnContext(retryStreamed.usage))
+    advice = retryAdvice
+  }
+
+  if (routed) {
+    advice.elapsed_ms += routed.elapsedMs
+    contextUsage = mergeTurnContextUsage(routed.usage, contextUsage)
+  }
+  if (selection) advice.strategy_selection = selection
+  if (contextUsage) {
+    advice.context_usage = contextUsage
+  }
+
+  if (knowledgePack && knowledgePack.total_matched > 0) {
+    advice.knowledge_retrieved = {
+      total_matched: knowledgePack.total_matched,
+      matched_titles: knowledgePack.matched_titles,
+    }
+  }
+  return advice
+}
+
+export function normalizeTurnAdviceFromModelStream(
+  params: TurnPlanningInput,
+  streamed: { content: string; reasoning: string; elapsed_ms: number }
+): LocalModelTurnAdvice {
+  const { inspect } = params
+
+  const actionableUnits = filterActionableUnits(params.units, inspect)
+  const needsResearch =
+    !inspect.research &&
+    (inspect.available_research?.length ?? 0) > 0 &&
+    (inspect.blocker === 'ENDTURN_BLOCKING_RESEARCH' || params.cities.length > 0)
+  const needsCivic =
+    !inspect.civic &&
+    (inspect.available_civics?.length ?? 0) > 0 &&
+    (inspect.blocker === 'ENDTURN_BLOCKING_CIVIC' || params.cities.length > 0)
+  const idleProductionCityIds = Object.entries(inspect.cities || {})
+    .filter(([, c]) => c.production_hash === 0 || (c.turns_left != null && Number(c.turns_left) < 0))
+    .map(([cid]) => Number(cid))
+    .filter((cid) => Number.isFinite(cid))
+  const needsProduction =
+    (inspect.blocker === 'ENDTURN_BLOCKING_PRODUCTION' || idleProductionCityIds.length > 0) &&
+    (Object.keys(inspect.available_production || {}).length > 0 || (inspect.placement_candidates?.length ?? 0) > 0)
+  const emptyPolicySlots = Object.entries(inspect.available_policies || {}).filter(
+    ([, cands]) => Array.isArray(cands) && cands.length > 0
+  )
+  const needsPolicies = emptyPolicySlots.length > 0
+  const availGovs = inspect.available_governments || []
+  const needsGovernment =
+    availGovs.length > 0 &&
+    (inspect.blocker === 'ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE' ||
+      (inspect.economy?.government || '').includes('酋邦'))
+  const envoysAvail = inspect.economy?.envoys_available ?? 0
+  const metCityStates = (inspect.city_states || []).filter(
+    (c) => c.player_id !== 62 && c.name !== '自由城市' && !c.at_war
+  )
+  const needsEnvoys = envoysAvail > 0 && metCityStates.length > 0
+  const plan = leaderPlan(inspect, params.learning?.sites, params.learning?.memory.atRisk)
+  const reserved = (id: number) => plan?.reserve_last_charge === id ||
+    plan?.active.some(a => a.send_builder === id) || plan?.rush_now.includes(id)
+  const builderTaskMap = new Map((inspect.builder_tasks || []).map((b) => [b.unit_id, b]))
+
+  const elapsed_ms = streamed.elapsed_ms
+  const content = streamed.content
+  const rawReasoning = streamed.reasoning
+  const parsed = extractJsonObject(content)
+
+  if (!parsed || (!Array.isArray(parsed.steps) && !Array.isArray(parsed.unit_final_actions))) {
+    const parseError = '模型输出 JSON 不完整或缺少 steps 数组，已停止自动生成兜底步骤，等待人工核对或重思'
+    const thoughtText =
+      rawReasoning.trim() ||
+      content.trim() ||
+      `第 ${inspect.turn} 回合模型输出未包含合法的 JSON 步骤结构。`
+    return {
+      thought_process: `${thoughtText}\n\n【解析失败】${parseError}`,
+      turn_summary: `T${inspect.turn} 模型输出解析失败，已暂停自动提交`,
+      unit_final_actions: [],
+      elapsed_ms,
+      raw_reasoning: rawReasoning || undefined,
+      parse_failed: true,
+      parse_error: parseError,
+    }
+  }
+
+  const safetyWorld = resolveSafetyWorld(params)
+  const actionableMap = new Map(actionableUnits.map((u) => [u.id, u]))
+  const rawSteps = Array.isArray(parsed?.steps)
+    ? parsed.steps
+    : Array.isArray(parsed?.unit_final_actions)
+    ? parsed.unit_final_actions
+    : []
+
+  const plannedDeparting = new Set<number>()
+  for (const item of rawSteps) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const code = String(obj.action_code || '').trim()
+    if (!['move_unit', 'explore', 'melee_attack'].includes(code)) continue
+    const rp =
+      obj.parameters && typeof obj.parameters === 'object'
+        ? (obj.parameters as Record<string, unknown>)
+        : {}
+    const uid = Number(obj.unit_id || rp.unit_id)
+    const u = actionableMap.get(uid)
+    if (!u) continue
+    if (code === 'move_unit') {
+      const tx = Number(rp.x)
+      const ty = Number(rp.y)
+      if (!Number.isInteger(tx) || !Number.isInteger(ty) || (tx === u.x && ty === u.y)) continue
+    }
+    plannedDeparting.add(uid)
+  }
+
+  const normalized: TurnActionStep[] = []
+  const availableLessonIds = new Set(params.learning?.lessons.map((lesson) => lesson.rule))
+  const seenKeys = new Set<string>()
+  const requestedDedications = new Set<string>()
+  const remainingPurchaseFunds = { gold: inspect.economy?.gold ?? 0, faith: inspect.economy?.faith ?? 0 }
+  const upgradesByUnit = new Map(inspect.unit_upgrades?.map((upgrade) => [upgrade.unit_id, upgrade]))
+  const promotionsByUnit = new Map(inspect.unit_promotions?.map((promotion) => [promotion.unit_id, promotion.available_promotions]))
+  const researchTargets = new Map<string, number>()
+  for (const unit of params.unitProgression || []) {
+    if (unit.upgrade?.tech_completed !== false) continue
+    for (const tech of unit.upgrade.research_options) {
+      researchTargets.set(tech, (researchTargets.get(tech) || 0) + 1)
+    }
+  }
+  const upgradeResearch = [...researchTargets].sort((a, b) => b[1] - a[1])[0]?.[0]
+
+  for (const item of rawSteps) {
+    if (!item || typeof item !== 'object') continue
+    const obj = item as Record<string, unknown>
+    const actionCode = String(obj.action_code || '').trim()
+    if (!actionCode) continue
+    const rawParams =
+      obj.parameters && typeof obj.parameters === 'object'
+        ? { ...(obj.parameters as Record<string, unknown>) }
+        : {}
+    const urgencyRaw = String(obj.urgency || 'medium')
+    const urgency = (['critical', 'high', 'medium', 'low'].includes(urgencyRaw)
+      ? urgencyRaw
+      : 'medium') as 'critical' | 'high' | 'medium' | 'low'
+
+    function addModelStep(step: TurnActionStep) {
+      if (actionCode !== 'end_turn' && Array.isArray(obj.lesson_ids) && step.action_code === actionCode) {
+        const requestedParams = { ...rawParams }
+        if (step.parameters.unit_id !== undefined && requestedParams.unit_id === undefined) {
+          requestedParams.unit_id = obj.unit_id
+        }
+        const asSent = sanitizeActionParameters(actionCode, requestedParams)
+        const fields = Object.keys(step.parameters)
+        if (Object.keys(asSent).length === fields.length && fields.every((key) => asSent[key] === step.parameters[key])) {
+          const ids = [...new Set(obj.lesson_ids.filter(
+            (id): id is string => typeof id === 'string' && availableLessonIds.has(id),
+          ))]
+          if (ids.length) step.lesson_ids = ids
+        }
+      }
+      normalized.push(step)
+    }
+
+    if (actionCode === 'change_government') {
+      if (!needsGovernment) continue
+      const chosen = String(rawParams.item || '')
+      const validGov = availGovs.includes(chosen) ? chosen : availGovs[0]
+      if (!validGov || seenKeys.has('government')) continue
+      seenKeys.add('government')
+      addModelStep({
+        unit_id: 0,
+        unit_name: '政体切换',
+        unit_type: '政体',
+        coords: `T${inspect.turn}`,
+        action_code: 'change_government',
+        action_label: String(obj.action_label || `切换政体 ${translateCode(validGov)}`),
+        parameters: { item: validGov },
+        target: translateCode(validGov),
+        urgency: 'critical',
+        reason: String(obj.reason || '已解锁更高级政体，切换以获取更多政策槽与政体加成'),
+      })
+      continue
+    }
+
+    if (actionCode === 'set_policy_slot') {
+      const slotNum = Number(rawParams.slot)
+      const cands = inspect.available_policies?.[String(slotNum)] || []
+      if (!Number.isInteger(slotNum) || cands.length === 0 || seenKeys.has(`policy:${slotNum}`)) {
+        continue
+      }
+      const chosen = String(rawParams.item || '')
+      const validPolicy = cands.includes(chosen) ? chosen : cands[0]
+      seenKeys.add(`policy:${slotNum}`)
+      addModelStep({
+        unit_id: slotNum,
+        unit_name: `政策槽 #${slotNum + 1}`,
+        unit_type: '政体政策',
+        coords: `槽位 ${slotNum}`,
+        action_code: 'set_policy_slot',
+        action_label: String(obj.action_label || `装配 ${translateCode(validPolicy)}`),
+        parameters: { slot: slotNum, item: validPolicy },
+        target: translateCode(validPolicy),
+        urgency: 'critical',
+        reason: String(obj.reason || '填满空置政策槽以激活当前阶段核心增益'),
+      })
+      continue
+    }
+
+    if (actionCode === 'send_envoy') {
+      if (!needsEnvoys || seenKeys.has('envoy')) continue
+      const targetId = Number(rawParams.target_player)
+      const cs = metCityStates.find((c) => c.player_id === targetId) || metCityStates[0]
+      if (!cs) continue
+      seenKeys.add('envoy')
+      addModelStep({
+        unit_id: cs.player_id,
+        unit_name: cs.name,
+        unit_type: '派遣使者',
+        coords: `可用 ${envoysAvail}`,
+        action_code: 'send_envoy',
+        action_label: String(obj.action_label || `向 ${cs.name} 派遣使者`),
+        parameters: { target_player: cs.player_id },
+        target: cs.name,
+        urgency: 'high',
+        reason: String(obj.reason || '及时派出可用使者获取城邦等级加成'),
+      })
+      continue
+    }
+
+    if (actionCode === 'research') {
+      if (!needsResearch) continue
+      const chosen = String(rawParams.item || '')
+      const validItem = (inspect.available_research || []).includes(chosen)
+        ? chosen
+        : upgradeResearch || (inspect.available_research || [])[0]
+      if (!validItem || seenKeys.has('research')) continue
+      seenKeys.add('research')
+      addModelStep({
+        unit_id: 0,
+        unit_name: '科技研究',
+        unit_type: '科研',
+        coords: `T${inspect.turn}`,
+        action_code: 'research',
+        action_label: String(obj.action_label || `研究 ${translateCode(validItem)}`),
+        parameters: { item: validItem },
+        target: translateCode(validItem),
+        urgency: 'critical',
+        reason: String(obj.reason || '解除当前回合科研阻塞并启动前期科技线'),
+      })
+      continue
+    }
+
+    if (actionCode === 'civic') {
+      if (!needsCivic) continue
+      const chosen = String(rawParams.item || '')
+      const validItem = (inspect.available_civics || []).includes(chosen)
+        ? chosen
+        : (inspect.available_civics || [])[0]
+      if (!validItem || seenKeys.has('civic')) continue
+      seenKeys.add('civic')
+      addModelStep({
+        unit_id: 0,
+        unit_name: '市政文化',
+        unit_type: '市政',
+        coords: `T${inspect.turn}`,
+        action_code: 'civic',
+        action_label: String(obj.action_label || `研究 ${translateCode(validItem)}`),
+        parameters: { item: validItem },
+        target: translateCode(validItem),
+        urgency: 'high',
+        reason: String(obj.reason || '解除当前回合市政阻塞'),
+      })
+      continue
+    }
+
+    if (actionCode === 'respond_to_dialogue') {
+      const dlg = inspect.dialogue
+      if (!dlg || !Array.isArray(dlg.choices) || dlg.choices.length === 0 || seenKeys.has('dialogue')) {
+        continue
+      }
+      const chosenChoice = String(rawParams.choice || '').trim()
+      const validChoice = dlg.choices.includes(chosenChoice) ? chosenChoice : dlg.choices[0]
+      seenKeys.add('dialogue')
+      addModelStep({
+        unit_id: dlg.other,
+        unit_name: `外交对话 #${dlg.id}`,
+        unit_type: '外交弹窗',
+        coords: `玩家 #${dlg.other}`,
+        action_code: 'respond_to_dialogue',
+        action_label: String(obj.action_label || `回应外交对话（${validChoice}）`),
+        parameters: {
+          dialogue_id: dlg.id,
+          statement_serial: dlg.serial,
+          choice: validChoice,
+        },
+        target: `${dlg.type} → ${validChoice}`,
+        urgency: 'critical',
+        reason: String(obj.reason || '及时处理当前外交交互弹窗以解除回合阻塞'),
+      })
+      continue
+    }
+
+    if (actionCode === 'open_diplomacy') {
+      const targetId = Number(rawParams.target_player)
+      const interaction = String(rawParams.interaction || '').trim()
+      const validInteractions = new Set([
+        'DIPLOMATIC_DELEGATION',
+        'DECLARE_FRIEND',
+        'RESIDENT_EMBASSY',
+        'DENOUNCE',
+        'DECLARE_SURPRISE_WAR',
+        'DECLARE_FORMAL_WAR',
+        'MAKE_PEACE',
+      ])
+      const metCiv = (inspect.met_civs || []).find((c) => c.player_id === targetId)
+      const dipDetail = (inspect.diplomacy_details || []).find((d) => d.player_id === targetId)
+      if (params.attemptedDiplomacy?.some((a) => a.target_player === targetId && a.interaction === interaction)) continue
+      if (!metCiv || !validInteractions.has(interaction) || seenKeys.has(`dip:${targetId}:${interaction}`)) {
+        continue
+      }
+      if (dipDetail && dipDetail.available_actions.length > 0 && !dipDetail.available_actions.includes(interaction)) {
+        continue
+      }
+      seenKeys.add(`dip:${targetId}:${interaction}`)
+      addModelStep({
+        unit_id: targetId,
+        unit_name: `${metCiv.name}${metCiv.leader ? ` · ${metCiv.leader}` : ''}`,
+        unit_type: '外交交互',
+        coords: `玩家 #${targetId}`,
+        action_code: 'open_diplomacy',
+        action_label: String(obj.action_label || `对 ${metCiv.name} 执行 ${interaction}`),
+        parameters: { target_player: targetId, interaction },
+        target: `${metCiv.name} (${interaction})`,
+        urgency,
+        reason: String(obj.reason || '按当前局势推进对外关系与外交布局'),
+      })
+      continue
+    }
+
+    if (actionCode === 'respond_to_deal') {
+      const targetId = Number(rawParams.target_player)
+      const metCiv = (inspect.met_civs || []).find((c) => c.player_id === targetId)
+      if (!metCiv || typeof rawParams.accept !== 'boolean' || seenKeys.has(`deal_resp:${targetId}`)) {
+        continue
+      }
+      seenKeys.add(`deal_resp:${targetId}`)
+      addModelStep({
+        unit_id: targetId,
+        unit_name: metCiv.name,
+        unit_type: '外交报价',
+        coords: `玩家 #${targetId}`,
+        action_code: 'respond_to_deal',
+        action_label: String(obj.action_label || `${rawParams.accept ? '接受' : '拒绝'} ${metCiv.name} 的交易报价`),
+        parameters: { target_player: targetId, accept: rawParams.accept },
+        target: metCiv.name,
+        urgency: 'high',
+        reason: String(obj.reason || '结合资源预留与外交策略回应交易报价'),
+      })
+      continue
+    }
+
+    if (actionCode === 'propose_exchange') {
+      const targetId = Number(rawParams.target_player)
+      const metCiv = (inspect.met_civs || []).find((c) => c.player_id === targetId && !c.at_war)
+      const offer = String(rawParams.offer || '').trim()
+      const request = String(rawParams.request || '').trim()
+      const offerAmount = Number(rawParams.offer_amount)
+      const requestAmount = Number(rawParams.request_amount)
+      if (
+        !metCiv ||
+        !offer ||
+        !request ||
+        !Number.isInteger(offerAmount) ||
+        offerAmount < 1 ||
+        !Number.isInteger(requestAmount) ||
+        requestAmount < 1 ||
+        seenKeys.has(`exchange:${targetId}:${offer}`)
+      ) {
+        continue
+      }
+      const exParams: Record<string, unknown> = {
+        target_player: targetId,
+        offer,
+        offer_amount: offerAmount,
+        request,
+        request_amount: requestAmount,
+      }
+      if (Number.isInteger(Number(rawParams.offer_duration)) && Number(rawParams.offer_duration) >= 0) {
+        exParams.offer_duration = Number(rawParams.offer_duration)
+      }
+      if (Number.isInteger(Number(rawParams.request_duration)) && Number(rawParams.request_duration) >= 0) {
+        exParams.request_duration = Number(rawParams.request_duration)
+      }
+      seenKeys.add(`exchange:${targetId}:${offer}`)
+      addModelStep({
+        unit_id: targetId,
+        unit_name: metCiv.name,
+        unit_type: '外交交易',
+        coords: `玩家 #${targetId}`,
+        action_code: 'propose_exchange',
+        action_label: String(
+          obj.action_label || `向 ${metCiv.name} 用 ${offerAmount} ${translateCode(offer)} 换取 ${requestAmount} ${translateCode(request)}`
+        ),
+        parameters: exParams,
+        target: `${metCiv.name} · ${translateCode(offer)} ↔ ${translateCode(request)}`,
+        urgency,
+        reason: String(obj.reason || '将多余资源变现或换取急需物资'),
+      })
+      continue
+    }
+
+    if (actionCode === 'appoint_governor') {
+      const govItem = String(rawParams.item || '').trim()
+      const govState = inspect.governors
+      if (
+        !govState ||
+        govState.points_available <= 0 ||
+        !govState.available_to_appoint.includes(govItem) ||
+        seenKeys.has(`gov_app:${govItem}`)
+      ) {
+        continue
+      }
+      seenKeys.add(`gov_app:${govItem}`)
+      addModelStep({
+        unit_id: 0,
+        unit_name: translateCode(govItem),
+        unit_type: '总督任命',
+        coords: `剩余头衔 ${govState.points_available}`,
+        action_code: 'appoint_governor',
+        action_label: String(obj.action_label || `任命总督 ${translateCode(govItem)}`),
+        parameters: { item: govItem },
+        target: translateCode(govItem),
+        urgency: 'high',
+        reason: String(obj.reason || '使用空闲总督头衔激活核心加成'),
+      })
+      continue
+    }
+
+    if (actionCode === 'assign_governor') {
+      const govItem = String(rawParams.item || '').trim()
+      const cid = Number(rawParams.city_id)
+      const govState = inspect.governors
+      const city = params.cities.find((c) => c.id === cid)
+      if (
+        !govState ||
+        !city ||
+        !govState.appointed.some((g) => g.governor_type === govItem) ||
+        seenKeys.has(`gov_assign:${govItem}`)
+      ) {
+        continue
+      }
+      seenKeys.add(`gov_assign:${govItem}`)
+      addModelStep({
+        unit_id: cid,
+        unit_name: `${translateCode(govItem)} → ${city.name}`,
+        unit_type: '总督调派',
+        coords: `城市 ID ${cid}`,
+        action_code: 'assign_governor',
+        action_label: String(obj.action_label || `派驻总督 ${translateCode(govItem)} 至 ${city.name}`),
+        parameters: { city_id: cid, item: govItem },
+        target: city.name,
+        urgency: 'high',
+        reason: String(obj.reason || '将总督派驻关键城市提供忠诚度与产出加成'),
+      })
+      continue
+    }
+
+    if (actionCode === 'promote_governor') {
+      const govItem = String(rawParams.item || '').trim()
+      const promo = String(rawParams.promotion || '').trim()
+      const govState = inspect.governors
+      const appointed = govState?.appointed.find((g) => g.governor_type === govItem)
+      if (
+        !govState ||
+        govState.points_available <= 0 ||
+        !appointed ||
+        !appointed.available_promotions.includes(promo) ||
+        seenKeys.has(`gov_promo:${govItem}:${promo}`)
+      ) {
+        continue
+      }
+      seenKeys.add(`gov_promo:${govItem}:${promo}`)
+      addModelStep({
+        unit_id: 0,
+        unit_name: translateCode(govItem),
+        unit_type: '总督晋升',
+        coords: promo,
+        action_code: 'promote_governor',
+        action_label: String(obj.action_label || `晋升总督 ${translateCode(govItem)}`),
+        parameters: { item: govItem, promotion: promo },
+        target: promo,
+        urgency: 'high',
+        reason: String(obj.reason || '解锁总督关键晋升能力'),
+      })
+      continue
+    }
+
+    if (
+      actionCode === 'recruit_great_person' ||
+      actionCode === 'reject_great_person' ||
+      actionCode === 'patronize_great_person'
+    ) {
+      const indId = Number(rawParams.individual_id)
+      const gp = (inspect.great_people || []).find((g) => g.individual_id === indId)
+      if (!gp || seenKeys.has(`gp:${indId}`)) continue
+      if (actionCode === 'recruit_great_person' && !gp.can_recruit) continue
+      if (actionCode === 'reject_great_person' && !gp.can_reject) continue
+      const gpParams: Record<string, unknown> = { individual_id: indId }
+      if (actionCode === 'patronize_great_person') {
+        const cur = String(rawParams.currency || '')
+        if (cur === 'gold' && !gp.can_patronize_gold) continue
+        if (cur === 'faith' && !gp.can_patronize_faith) continue
+        if (cur !== 'gold' && cur !== 'faith') continue
+        gpParams.currency = cur
+      }
+      seenKeys.add(`gp:${indId}`)
+      addModelStep({
+        unit_id: indId,
+        unit_name: translateCode(gp.individual_type),
+        unit_type: '伟人招募',
+        coords: gp.class_type,
+        action_code: actionCode,
+        action_label: String(
+          obj.action_label ||
+            `${ACTION_LABEL_ZH[actionCode] || actionCode} ${translateCode(gp.individual_type)}`
+        ),
+        parameters: gpParams,
+        target: translateCode(gp.individual_type),
+        urgency: 'high',
+        reason: String(obj.reason || '把握伟人招募窗口获取核心加成'),
+      })
+      continue
+    }
+
+    if (actionCode === 'choose_dedication') {
+      requestedDedications.add(String(rawParams.item ?? '').trim())
+      continue
+    }
+
+    if (actionCode === 'choose_pantheon') {
+      const rel = inspect.religion
+      const belief = String(rawParams.item || '').trim()
+      if (
+        !rel?.can_choose_pantheon ||
+        !rel.available_pantheons.length ||
+        seenKeys.has('pantheon')
+      ) {
+        continue
+      }
+      const validBelief = rel.available_pantheons.includes(belief) ? belief : rel.available_pantheons[0]
+      seenKeys.add('pantheon')
+      addModelStep({
+        unit_id: 0,
+        unit_name: '万神殿',
+        unit_type: '宗教信仰',
+        coords: `T${inspect.turn}`,
+        action_code: 'choose_pantheon',
+        action_label: String(obj.action_label || `创立万神殿 ${translateCode(validBelief)}`),
+        parameters: { item: validBelief },
+        target: translateCode(validBelief),
+        urgency: 'critical',
+        reason: String(obj.reason || '尽早锁定与周边地形最契合的万神殿加成'),
+      })
+      continue
+    }
+
+    if (actionCode === 'city_ranged_attack') {
+      const cid = Number(rawParams.city_id)
+      const tx = Number(rawParams.x)
+      const ty = Number(rawParams.y)
+      const matchedOpt = (inspect.attack_options || []).find(
+        (opt) =>
+          opt.action === 'city_ranged_attack' &&
+          Number(opt.parameters.city_id) === cid &&
+          Number(opt.parameters.x) === tx &&
+          Number(opt.parameters.y) === ty
+      )
+      if (!matchedOpt || seenKeys.has(`city_atk:${cid}`)) continue
+      seenKeys.add(`city_atk:${cid}`)
+      const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
+      addModelStep({
+        unit_id: cid,
+        unit_name: cityName,
+        unit_type: '城防齐射',
+        coords: `(${tx}, ${ty})`,
+        action_code: 'city_ranged_attack',
+        action_label: String(obj.action_label || `${cityName} 城防射击 (${tx}, ${ty})`),
+        parameters: { city_id: cid, x: tx, y: ty },
+        target: `坐标 (${tx}, ${ty})`,
+        urgency: 'critical',
+        reason: String(obj.reason || '利用免费城市远程防御火力削弱逼近敌军'),
+      })
+      continue
+    }
+
+    if (actionCode === 'purchase_item') {
+      const cityId = rawParams.city_id
+      const item = rawParams.item
+      const currency = rawParams.currency
+      if (typeof cityId !== 'number' || !Number.isSafeInteger(cityId) ||
+          typeof item !== 'string' || (currency !== 'gold' && currency !== 'faith')) continue
+      const city = inspect.cities?.[String(cityId)]
+      const option = inspect.purchase_options?.[String(cityId)]?.find((candidate) =>
+        candidate.item === item && candidate.currency === currency
+      )
+      const key = `purchase:${cityId}:${item}`
+      if (!city || !option || !Number.isFinite(option.cost) || option.cost <= 0 ||
+          option.cost > remainingPurchaseFunds[currency] || seenKeys.has(key)) continue
+      if (params.blockedActions?.some((blocked) =>
+        blocked.action_code === actionCode && blocked.city_id === cityId && blocked.item === item &&
+        (blocked.currency === undefined || blocked.currency === currency)
+      )) continue
+
+      remainingPurchaseFunds[currency] -= option.cost
+      seenKeys.add(key)
+      addModelStep({
+        unit_id: cityId,
+        unit_name: city.name || params.cities.find((candidate) => candidate.id === cityId)?.name || `城市 ${cityId}`,
+        unit_type: '城市购买',
+        coords: `ID ${cityId}`,
+        action_code: actionCode,
+        action_label: `花费 ${option.cost} ${currency === 'gold' ? '金币' : '信仰'}购买 ${translateCode(item)}`,
+        parameters: { city_id: cityId, item, currency },
+        target: translateCode(item),
+        urgency,
+        reason: String(obj.reason || '立即获得所需单位或建筑'),
+      })
+      continue
+    }
+
+    if (actionCode === 'set_production') {
+      const cid = Number(rawParams.city_id || params.cities[0]?.id || 0)
+      if (!cid || seenKeys.has(`prod:${cid}`)) continue
+      const avail = inspect.available_production?.[String(cid)] || []
+      const placementCity = (inspect.placement_candidates || []).find((p) => p.city_id === cid)
+      const chosen = String(rawParams.item || '').trim()
+      const matchedPlacement = placementCity?.items.find((p) => p.item === chosen)
+
+      const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
+      if (matchedPlacement && matchedPlacement.valid_tiles.length > 0) {
+        const reqX = Number(rawParams.x)
+        const reqY = Number(rawParams.y)
+        const tile =
+          matchedPlacement.valid_tiles.find((t) => t.x === reqX && t.y === reqY) ||
+          matchedPlacement.valid_tiles[0]
+        seenKeys.add(`prod:${cid}`)
+        const kindLabel = matchedPlacement.kind === 'WONDER' ? '世界奇观' : '专业区域'
+        addModelStep({
+          unit_id: cid,
+          unit_name: cityName,
+          unit_type: kindLabel,
+          coords: `(${tile.x}, ${tile.y})`,
+          action_code: 'set_production',
+          action_label: String(
+            obj.action_label || `在 (${tile.x}, ${tile.y}) 建造${kindLabel} ${translateCode(matchedPlacement.item)}`
+          ),
+          parameters: { city_id: cid, item: matchedPlacement.item, x: tile.x, y: tile.y },
+          target: `${translateCode(matchedPlacement.item)} @ (${tile.x}, ${tile.y})`,
+          urgency: 'high',
+          reason: String(obj.reason || `按合法选址建造${kindLabel}${translateCode(matchedPlacement.item)}`),
+        })
+        continue
+      }
+
+      const validItem = avail.includes(chosen) ? chosen : avail[0]
+      if (!validItem) continue
+      seenKeys.add(`prod:${cid}`)
+      addModelStep({
+        unit_id: cid,
+        unit_name: cityName,
+        unit_type: '城市生产',
+        coords: `ID ${cid}`,
+        action_code: 'set_production',
+        action_label: String(obj.action_label || `生产 ${translateCode(validItem)}`),
+        parameters: { city_id: cid, item: validItem },
+        target: translateCode(validItem),
+        urgency: 'high',
+        reason: String(obj.reason || '安排城市早期关键产出队列'),
+      })
+      continue
+    }
+
+    if (actionCode === 'end_turn') {
+      if (seenKeys.has('end_turn')) continue
+      seenKeys.add('end_turn')
+      addModelStep({
+        unit_id: -1,
+        unit_name: '回合推进',
+        unit_type: '系统',
+        coords: `T${inspect.turn} → T${inspect.turn + 1}`,
+        action_code: 'end_turn',
+        action_label: String(obj.action_label || `结束第 ${inspect.turn} 回合`),
+        parameters: {},
+        target: `推进至第 ${inspect.turn + 1} 回合`,
+        urgency: 'low',
+        reason: String(obj.reason || '本回合待操作步骤完成后自动进入下一回合'),
+      })
+      continue
+    }
+
+    const uid = Number(obj.unit_id || rawParams.unit_id)
+    const unit = actionableMap.get(uid)
+    if (!unit) continue
+    if (seenKeys.has(`unit:${uid}`)) continue
+    if (actionCode === 'explore' && params.unsuccessfulExploreUnits?.includes(uid)) continue
+    if (isCivilianUnit(unit)) {
+      if (CIVILIAN_FORBIDDEN_COMBAT_ACTIONS.has(actionCode)) continue
+      if (CIVILIAN_STAY_PUT_ALIASES.has(actionCode)) {
+        if (isSettlerUnit(unit) && (inspect.settler_sites || []).some((s) => s.unit_id === uid)) {
+          continue
+        }
+        seenKeys.add(`unit:${uid}`)
+        addModelStep({
+          unit_id: uid,
+          unit_name: unit.name,
+          unit_type: unit.type,
+          coords: `(${unit.x}, ${unit.y})`,
+          action_code: 'skip_unit',
+          action_label: '原地待命',
+          parameters: { unit_id: uid },
+          target: String(obj.target || `坐标 (${unit.x}, ${unit.y})`),
+          urgency,
+          reason: String(obj.reason || '平民单位原地待命'),
+        })
+        continue
+      }
+    }
+    const isBlockedThisTurn = (code: string) =>
+      Boolean(
+        params.blockedActions?.some(
+          (b) =>
+            b.action_code === code &&
+            (b.unit_id === undefined || b.unit_id === uid) &&
+            (b.item === undefined || b.item === String(rawParams.item || '')),
+        ),
+      )
+
+    if (actionCode === 'upgrade_unit' && !upgradesByUnit.has(uid)) continue
+    if (actionCode === 'promote_unit' && !promotionsByUnit.get(uid)?.includes(String(rawParams.item || ''))) continue
+    if (unit.mp <= 0 && actionCode !== 'upgrade_unit' && actionCode !== 'promote_unit') continue
+
+    const unitAvail =
+      inspect.unit_actions?.[String(uid)] ??
+      (uid === inspect.ready_unit && Array.isArray(inspect.ready_unit_actions) && inspect.ready_unit_actions.length > 0
+        ? inspect.ready_unit_actions
+        : undefined)
+    const GUARDED_UNIT_OPS = [
+      'skip_unit',
+      'explore',
+      'fortify_unit',
+      'alert_unit',
+      'heal_unit',
+      'sleep_unit',
+      'found_city',
+      'rush_wonder',
+      'rush_district',
+    ]
+    const DEFENSIVE_POSTURES = new Set(['alert_unit', 'fortify_unit', 'heal_unit', 'sleep_unit'])
+
+    if (
+      (actionCode === 'rush_wonder' && !unitAvail?.includes(actionCode)) ||
+      (unitAvail && GUARDED_UNIT_OPS.includes(actionCode) && !unitAvail.includes(actionCode)) ||
+      isBlockedThisTurn(actionCode)
+    ) {
+      if (DEFENSIVE_POSTURES.has(actionCode)) {
+        const candidates = ['fortify_unit', 'alert_unit', 'heal_unit', 'sleep_unit', 'skip_unit']
+        const fallback = candidates.find(
+          (c) => (!unitAvail || unitAvail.includes(c)) && !isBlockedThisTurn(c),
+        )
+        if (fallback) {
+          seenKeys.add(`unit:${uid}`)
+          addModelStep({
+            unit_id: uid,
+            unit_name: unit.name,
+            unit_type: unit.type,
+            coords: `(${unit.x}, ${unit.y})`,
+            action_code: fallback,
+            action_label: ACTION_LABEL_ZH[fallback] || fallback,
+            parameters: { unit_id: uid },
+            target: String(obj.target || `坐标 (${unit.x}, ${unit.y})`),
+            urgency,
+            reason: String(obj.reason || '按游戏允许的防御姿态调整'),
+          })
+        }
+      }
+      continue
+    }
+    if (isSettlerUnit(unit)) {
+      if (actionCode === 'explore') continue
+      const safeSettlerSites = (inspect.settler_sites || []).filter(
+        (s) => s.unit_id === uid && !exposed(safetyWorld, s, plannedDeparting),
+      )
+      if (
+        actionCode === 'skip_unit' &&
+        !params.userInstruction &&
+        !params.riskFeedback?.length &&
+        safeSettlerSites.length > 0
+      ) {
+        continue
+      }
+      if (actionCode === 'move_unit' && !(inspect.settler_sites || []).some((s) => s.unit_id === uid && s.x === Number(rawParams.x) && s.y === Number(rawParams.y))) continue
+      if (actionCode === 'found_city' && uid === inspect.ready_unit &&
+          !(inspect.ready_unit_actions || []).includes('found_city')) continue
+    }
+
+    if (isBuilderUnit(unit)) {
+      const bt = builderTaskMap.get(uid)
+      if (actionCode === 'explore') continue
+      const builderExposedNow = exposed(safetyWorld, unit, plannedDeparting)
+      const safeNearbyTargets = (bt?.nearby_targets || []).filter(
+        (t) => !exposed(safetyWorld, t, plannedDeparting),
+      )
+      const canSafelyBuildHere = Boolean(
+        bt &&
+          bt.can_build_here.length > 0 &&
+          (!builderExposedNow || (bt.charges === 1 && bt.can_build_here[0] !== 'REPAIR')),
+      )
+      if (actionCode === 'skip_unit' && !params.userInstruction) {
+        if (builderExposedNow) {
+          const maxDist = Math.max(1, Math.floor(unit.mp))
+          const hasRetreat =
+            Boolean(findSafeRetreatCity(safetyWorld, unit, maxDist, uid)) ||
+            Boolean(findSafeRetreatEscort(safetyWorld, unit, maxDist, plannedDeparting, uid))
+          if (hasRetreat) continue
+        } else if (
+          !params.riskFeedback?.length &&
+          !reserved(uid) && (canSafelyBuildHere || safeNearbyTargets.length > 0)
+        ) {
+          continue
+        }
+      }
+      if (actionCode === 'build_improvement') {
+        const buildable = (bt?.can_build_here || []).filter((x) => x !== 'REPAIR')
+        if (buildable.length === 0) continue
+        const chosenImp = String(rawParams.item || '')
+        const validImp = buildable.includes(chosenImp) ? chosenImp : buildable[0]
+        seenKeys.add(`unit:${uid}`)
+        addModelStep({
+          unit_id: uid,
+          unit_name: unit.name,
+          unit_type: unit.type,
+          coords: `(${unit.x}, ${unit.y})`,
+          action_code: 'build_improvement',
+          action_label: String(obj.action_label || `修建 ${translateCode(validImp)}`),
+          parameters: { unit_id: uid, item: validImp },
+          target: String(obj.target || `${translateCode(validImp)} (${unit.x}, ${unit.y})`),
+          urgency: 'high',
+          reason: String(obj.reason || `当前地块可直接修建${translateCode(validImp)}提升城市产出`),
+        })
+        continue
+      }
+      if (actionCode === 'repair_improvement') {
+        if (!bt?.can_build_here.includes('REPAIR')) continue
+        seenKeys.add(`unit:${uid}`)
+        addModelStep({
+          unit_id: uid,
+          unit_name: unit.name,
+          unit_type: unit.type,
+          coords: `(${unit.x}, ${unit.y})`,
+          action_code: 'repair_improvement',
+          action_label: String(obj.action_label || '修复被掠夺改良设施'),
+          parameters: { unit_id: uid },
+          target: `坐标 (${unit.x}, ${unit.y})`,
+          urgency: 'high',
+          reason: String(obj.reason || '免费修复被掠夺的改良设施以恢复地块产出'),
+        })
+        continue
+      }
+      if (actionCode === 'move_unit') {
+        const tx = Number(rawParams.x)
+        const ty = Number(rawParams.y)
+        if (!Number.isInteger(tx) || !Number.isInteger(ty) || (tx === unit.x && ty === unit.y)) {
+          continue
+        }
+        const isActiveWonderSite = Boolean(
+          plan?.active.some((a) => a.site && a.site.x === tx && a.site.y === ty) ||
+          (inspect.active_wonder_sites || []).some((s) => s.x === tx && s.y === ty)
+        )
+        if (
+          !params.userInstruction &&
+          !params.riskFeedback?.length &&
+          canSafelyBuildHere &&
+          !isOwnCityTile(safetyWorld, { x: tx, y: ty }) &&
+          !isActiveWonderSite
+        ) {
+          continue
+        }
+        seenKeys.add(`unit:${uid}`)
+        addModelStep({
+          unit_id: uid,
+          unit_name: unit.name,
+          unit_type: unit.type,
+          coords: `(${unit.x}, ${unit.y})`,
+          action_code: 'move_unit',
+          action_label: String(
+            obj.action_label || (isActiveWonderSite ? `前往 (${tx}, ${ty}) 加速奇观` : `前往 (${tx}, ${ty}) 改良地块`)
+          ),
+          parameters: { unit_id: uid, x: tx, y: ty },
+          target: String(obj.target || `坐标 (${tx}, ${ty})`),
+          urgency: 'high',
+          reason: String(
+            obj.reason || (isActiveWonderSite ? '前往已开工奇观施工格消耗劳力加速建造' : '前往己方未改良高收益地块准备修建改良设施')
+          ),
+        })
+        continue
+      }
+    }
+
+    seenKeys.add(`unit:${uid}`)
+    addModelStep({
+      unit_id: uid,
+      unit_name: unit.name,
+      unit_type: unit.type,
+      coords: `(${unit.x}, ${unit.y})`,
+      action_code: actionCode,
+      action_label: String(obj.action_label || ACTION_LABEL_ZH[actionCode] || actionCode),
+      parameters: sanitizeActionParameters(actionCode, { ...rawParams, unit_id: uid }),
+      target: String(obj.target || `坐标 (${unit.x}, ${unit.y})`),
+      urgency,
+      reason: String(obj.reason || '结合当前视野与发育节奏给出'),
+    })
+  }
+
+  if (needsGovernment && !seenKeys.has('government')) {
+    const preferredGov =
+      availGovs.find((g) => g === 'GOVERNMENT_CLASSICAL_REPUBLIC') ||
+      availGovs.find((g) => g === 'GOVERNMENT_OLIGARCHY') ||
+      availGovs[0]
+    if (preferredGov) {
+      normalized.unshift({
+        unit_id: 0,
+        unit_name: '政体切换',
+        unit_type: '政体',
+        coords: `T${inspect.turn}`,
+        action_code: 'change_government',
+        action_label: `切换政体 ${translateCode(preferredGov)}`,
+        parameters: { item: preferredGov },
+        target: translateCode(preferredGov),
+        urgency: 'critical',
+        reason: '已解锁高级政体，切换可获得更多政策槽位与政体加成',
+      })
+      seenKeys.add('government')
+    }
+  }
+
+  if (needsPolicies) {
+    const wantsGodKing =
+      !params.learning?.memory.pantheonChosen &&
+      !inspect.religion?.can_choose_pantheon &&
+      typeof inspect.economy?.faith === 'number' &&
+      typeof inspect.economy?.faith_per_turn === 'number' &&
+      inspect.economy.faith < 25 &&
+      inspect.economy.faith_per_turn <= 0 &&
+      inspect.turn <= 45
+    const policyPriority = wantsGodKing
+      ? ['POLICY_GOD_KING', 'POLICY_URBAN_PLANNING', 'POLICY_DISCIPLINE', 'POLICY_COLONIZATION', 'POLICY_ILKUM']
+      : ['POLICY_URBAN_PLANNING', 'POLICY_DISCIPLINE', 'POLICY_COLONIZATION', 'POLICY_ILKUM', 'POLICY_GOD_KING']
+    for (const [slotKey, cands] of emptyPolicySlots) {
+      const slotNum = Number(slotKey)
+      if (!seenKeys.has(`policy:${slotNum}`) && cands.length > 0) {
+        const preferredPolicy = policyPriority.find((p) => cands.includes(p)) || cands[0]
+        normalized.unshift({
+          unit_id: slotNum,
+          unit_name: `政策槽 #${slotNum + 1}`,
+          unit_type: '政体政策',
+          coords: `槽位 ${slotNum}`,
+          action_code: 'set_policy_slot',
+          action_label: `装配 ${translateCode(preferredPolicy)}`,
+          parameters: { slot: slotNum, item: preferredPolicy },
+          target: translateCode(preferredPolicy),
+          urgency: 'critical',
+          reason: '政策槽空置，自动装配当前阶段高收益政策卡',
+        })
+        seenKeys.add(`policy:${slotNum}`)
+      }
+    }
+  }
+
+  if (needsEnvoys && !seenKeys.has('envoy')) {
+    const bestCs =
+      metCityStates.find((c) => c.category === 'scientific') ||
+      metCityStates.find((c) => c.category === 'trade') ||
+      metCityStates[0]
+    if (bestCs) {
+      normalized.push({
+        unit_id: bestCs.player_id,
+        unit_name: bestCs.name,
+        unit_type: '派遣使者',
+        coords: `可用 ${envoysAvail}`,
+        action_code: 'send_envoy',
+        action_label: `向 ${bestCs.name} 派遣使者`,
+        parameters: { target_player: bestCs.player_id },
+        target: bestCs.name,
+        urgency: 'high',
+        reason: '已有可用使者，优先投入高收益城邦解锁加成',
+      })
+      seenKeys.add('envoy')
+    }
+  }
+
+  if (needsResearch && !seenKeys.has('research')) {
+    const preferred = upgradeResearch ||
+      (inspect.available_research || []).find((t) =>
+        ['TECH_ANIMAL_HUSBANDRY', 'TECH_MINING', 'TECH_POTTERY'].includes(t)
+      ) || (inspect.available_research || [])[0]
+    if (preferred) {
+      normalized.unshift({
+        unit_id: 0,
+        unit_name: '科技研究',
+        unit_type: '科研',
+        coords: `T${inspect.turn}`,
+        action_code: 'research',
+        action_label: `选择研发 ${translateCode(preferred)}`,
+        parameters: { item: preferred },
+        target: translateCode(preferred),
+        urgency: 'critical',
+        reason: preferred === upgradeResearch
+          ? '优先研究现有部队换代所需的可用科技或其前置科技'
+          : '当前回合阻塞项为选择科技，优先开启基础资源与前期防线科技',
+      })
+      seenKeys.add('research')
+    }
+  }
+
+  if (needsCivic && !seenKeys.has('civic')) {
+    const preferred = (inspect.available_civics || [])[0]
+    if (preferred) {
+      normalized.unshift({
+        unit_id: 0,
+        unit_name: '市政文化',
+        unit_type: '市政',
+        coords: `T${inspect.turn}`,
+        action_code: 'civic',
+        action_label: `选择市政 ${translateCode(preferred)}`,
+        parameters: { item: preferred },
+        target: translateCode(preferred),
+        urgency: 'high',
+        reason: '当前回合需要选定市政研发目标',
+      })
+      seenKeys.add('civic')
+    }
+  }
+
+  if (needsProduction) {
+    for (const [cidStr, avail] of Object.entries(inspect.available_production || {})) {
+      const cid = Number(cidStr)
+      if (!seenKeys.has(`prod:${cid}`) && avail.length > 0) {
+        const chosen =
+          avail.find((x) => ['UNIT_SCOUT', 'UNIT_SLINGER', 'BUILDING_MONUMENT', 'UNIT_BUILDER'].includes(x)) ||
+          avail[0]
+        const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
+        normalized.push({
+          unit_id: cid,
+          unit_name: cityName,
+          unit_type: '城市生产',
+          coords: `ID ${cid}`,
+          action_code: 'set_production',
+          action_label: `建造 ${translateCode(chosen)}`,
+          parameters: { city_id: cid, item: chosen },
+          target: translateCode(chosen),
+          urgency: 'high',
+          reason: '当前城市生产空闲，安排前期开图或发育项目',
+        })
+        seenKeys.add(`prod:${cid}`)
+      }
+    }
+  }
+
+  if (!params.userInstruction && !params.config.hard_constraints.length) {
+    let remainingGold = inspect.economy?.gold ?? 0
+    const remainingResources = new Map(Object.entries(inspect.strategic_resources || {})
+      .map(([resource, stockpile]) => [resource, stockpile.amount]))
+    const progressionByUnit = new Map(params.unitProgression?.map((unit) => [unit.unit_id, unit]))
+    const resourceCosts = (uid: number) => Object.entries(progressionByUnit.get(uid)?.upgrade?.strategic_cost || {})
+    for (const step of normalized) {
+      if (step.action_code !== 'upgrade_unit') continue
+      remainingGold -= upgradesByUnit.get(step.unit_id)?.gold_cost ?? 0
+      for (const [resource, cost] of resourceCosts(step.unit_id)) {
+        remainingResources.set(resource, (remainingResources.get(resource) ?? 0) - cost)
+      }
+    }
+
+    for (const unit of actionableUnits) {
+      const blocked = (code: string, promotion?: string) => params.blockedActions?.some((action) =>
+        action.action_code === code && (action.unit_id === undefined || action.unit_id === unit.id) &&
+        (action.item === undefined || action.item === promotion)
+      )
+      const promotion = promotionsByUnit.get(unit.id)?.find((item) => !blocked('promote_unit', item))
+      const key = `unit:${unit.id}`
+      const existingIndex = normalized.findIndex((step) => step.parameters.unit_id === unit.id)
+      const canReplace = existingIndex >= 0 &&
+        ['skip_unit', 'explore', 'sleep_unit'].includes(normalized[existingIndex].action_code)
+      if (seenKeys.has(key) && (!promotion || !canReplace)) continue
+
+      const upgrade = upgradesByUnit.get(unit.id)
+      const costs = resourceCosts(unit.id)
+      const canPay = upgrade && upgrade.gold_cost <= remainingGold &&
+        costs.every(([resource, cost]) => cost <= (remainingResources.get(resource) ?? 0))
+      const useUpgrade = !promotion && upgrade && progressionByUnit.get(unit.id)?.upgrade?.strategic_cost != null &&
+        canPay && !blocked('upgrade_unit')
+      if (!promotion && !useUpgrade) continue
+
+      const target = translateCode(promotion ?? upgrade?.to_type ?? '')
+      const step: TurnActionStep = {
+        unit_id: unit.id,
+        unit_name: unit.name,
+        unit_type: unit.type,
+        coords: `(${unit.x}, ${unit.y})`,
+        action_code: promotion ? 'promote_unit' : 'upgrade_unit',
+        action_label: promotion ? `晋升：${target}` : `升级为${target}`,
+        parameters: promotion ? { unit_id: unit.id, item: promotion } : { unit_id: unit.id },
+        target,
+        urgency: 'high',
+        reason: promotion ? '游戏已确认该经验晋升可用' : '游戏已确认能换代，且剩余预算足够',
+      }
+      if (existingIndex >= 0) normalized[existingIndex] = step
+      else normalized.push(step)
+      seenKeys.add(key)
+      if (useUpgrade) {
+        remainingGold -= upgrade.gold_cost
+        for (const [resource, cost] of costs) {
+          remainingResources.set(resource, (remainingResources.get(resource) ?? 0) - cost)
+        }
+      }
+    }
+  }
+
+  const fallbackUnitIds = new Set<number>()
+  for (const u of actionableUnits) {
+    if (!seenKeys.has(`unit:${u.id}`) && (u.mp > 0 || u.id === inspect.ready_unit)) {
+      fallbackUnitIds.add(u.id)
+      const activeDeparting = departingUnits(normalized)
+      const isSettler = isSettlerUnit(u)
+      const isBuilder = isBuilderUnit(u)
+      if (isBuilder) {
+        const builderExposedNow = exposed(safetyWorld, u, activeDeparting)
+        if (builderExposedNow) {
+          const maxDist = Math.max(1, Math.floor(u.mp))
+          const reachableCity = findSafeRetreatCity(safetyWorld, u, maxDist, u.id)
+          if (reachableCity) {
+            normalized.push({
+              unit_id: u.id,
+              unit_name: u.name,
+              unit_type: u.type,
+              coords: `(${u.x}, ${u.y})`,
+              action_code: 'move_unit',
+              action_label: `撤回${reachableCity.name} (${reachableCity.x}, ${reachableCity.y}) 避险`,
+              parameters: { unit_id: u.id, x: reachableCity.x, y: reachableCity.y },
+              target: `${reachableCity.name} (${reachableCity.x}, ${reachableCity.y})`,
+              urgency: 'critical',
+              reason: '建造者处于敌方 2 格威胁范围内，优先撤回可达己方城市避险',
+            })
+            seenKeys.add(`unit:${u.id}`)
+            continue
+          }
+          const reachableEscort = findSafeRetreatEscort(safetyWorld, u, maxDist, activeDeparting, u.id)
+          if (reachableEscort) {
+            normalized.push({
+              unit_id: u.id,
+              unit_name: u.name,
+              unit_type: u.type,
+              coords: `(${u.x}, ${u.y})`,
+              action_code: 'move_unit',
+              action_label: `前往护卫${reachableEscort.name} (${reachableEscort.x}, ${reachableEscort.y}) 格避险`,
+              parameters: { unit_id: u.id, x: reachableEscort.x, y: reachableEscort.y },
+              target: `护卫 ${reachableEscort.name} (${reachableEscort.x}, ${reachableEscort.y})`,
+              urgency: 'critical',
+              reason: '建造者处于敌方威胁范围内，优先向静止己方战斗单位靠拢获得同格保护',
+            })
+            seenKeys.add(`unit:${u.id}`)
+            continue
+          }
+          normalized.push({
+            unit_id: u.id,
+            unit_name: u.name,
+            unit_type: u.type,
+            coords: '(' + u.x + ', ' + u.y + ')',
+            action_code: 'skip_unit',
+            action_label: '待复核建造者安全',
+            parameters: { unit_id: u.id },
+            target: u.name,
+            urgency: 'critical',
+            reason: '暂无安全撤回路径，需重新评估',
+          })
+          seenKeys.add(`unit:${u.id}`)
+          continue
+        }
+        if (reserved(u.id) && !params.userInstruction) {
+          normalized.push({
+            unit_id: u.id, unit_name: u.name, unit_type: u.type, coords: '(' + u.x + ', ' + u.y + ')',
+            action_code: 'skip_unit',
+            action_label: '为奇观保留劳动力',
+            parameters: { unit_id: u.id }, target: u.name, urgency: 'low',
+            reason: '下回合复核选址、施工进度与工人任务',
+          })
+          seenKeys.add(`unit:${u.id}`)
+          continue
+        }
+        const bt = builderTaskMap.get(u.id)
+        const safeNearbyTargets = (bt?.nearby_targets || []).filter(
+          (t) => !exposed(safetyWorld, t, activeDeparting),
+        )
+        if (bt && bt.can_build_here.length > 0) {
+          const first = bt.can_build_here[0]
+          if (first === 'REPAIR') {
+            normalized.push({
+              unit_id: u.id,
+              unit_name: u.name,
+              unit_type: u.type,
+              coords: `(${u.x}, ${u.y})`,
+              action_code: 'repair_improvement',
+              action_label: '修复当前地块改良设施',
+              parameters: { unit_id: u.id },
+              target: `坐标 (${u.x}, ${u.y})`,
+              urgency: 'high',
+              reason: '当前地块存在被掠夺的改良设施，立即免费修复恢复产出',
+            })
+          } else {
+            const impName = translateCode(first)
+            normalized.push({
+              unit_id: u.id,
+              unit_name: u.name,
+              unit_type: u.type,
+              coords: `(${u.x}, ${u.y})`,
+              action_code: 'build_improvement',
+              action_label: `修建 ${impName}`,
+              parameters: { unit_id: u.id, item: first },
+              target: `${impName} (${u.x}, ${u.y})`,
+              urgency: 'high',
+              reason: `当前地块可直接修建${impName}（剩余 ${bt.charges} 次改良），立即改良提升产出`,
+            })
+          }
+        } else if (safeNearbyTargets.length > 0) {
+          const best = safeNearbyTargets[0]
+          const impName = translateCode(best.improvement)
+          const resLabel = best.resource_name ? `${best.resource_name}（${impName}）` : impName
+          normalized.push({
+            unit_id: u.id,
+            unit_name: u.name,
+            unit_type: u.type,
+            coords: `(${u.x}, ${u.y})`,
+            action_code: 'move_unit',
+            action_label: `前往 (${best.x}, ${best.y}) 修建${impName}`,
+            parameters: { unit_id: u.id, x: best.x, y: best.y },
+            target: `${resLabel} (${best.x}, ${best.y})`,
+            urgency: 'high',
+            reason: best.resource_name
+              ? `距目标 ${best.distance} 格，优先前往安全地块开发${best.resource_name}修建${impName}`
+              : `距目标 ${best.distance} 格，前往安全空地修建${impName}提升城市产出`,
+          })
+        } else {
+          const blockedByThreat = (bt?.nearby_targets?.length ?? 0) > 0
+          normalized.push({
+            unit_id: u.id,
+            unit_name: u.name,
+            unit_type: u.type,
+            coords: `(${u.x}, ${u.y})`,
+            action_code: 'skip_unit',
+            action_label: blockedByThreat
+              ? '建造者安全待命（周边目标处于威胁范围）'
+              : '建造者原地待命（暂无可改良地块）',
+            parameters: { unit_id: u.id },
+            target: `坐标 (${u.x}, ${u.y})`,
+            urgency: 'low',
+            reason: blockedByThreat
+              ? '当前位置安全，但附近可改良地块均处于敌方 2 格威胁范围内，暂留原地避险'
+              : '当前城圈内暂无已解锁科技可改良的己方空地，等待扩边或科技解锁',
+          })
+        }
+        seenKeys.add(`unit:${u.id}`)
+        continue
+      }
+      const unitBlocked = (code: string) =>
+        Boolean(params.blockedActions?.some((b) => b.action_code === code && (b.unit_id === undefined || b.unit_id === u.id)))
+      const rawAvail =
+        inspect.unit_actions?.[String(u.id)] ??
+        (u.id === inspect.ready_unit ? inspect.ready_unit_actions || [] : [])
+      const readyActions = rawAvail.filter((a) => !unitBlocked(a))
+      const settlerSite = isSettler && !readyActions.includes('found_city')
+        ? (inspect.settler_sites || []).find(
+            (s) => s.unit_id === u.id && !exposed(safetyWorld, s, activeDeparting),
+          )
+        : undefined
+      if (settlerSite) {
+        normalized.push({
+          unit_id: u.id, unit_name: u.name, unit_type: u.type, coords: `(${u.x}, ${u.y})`,
+          action_code: 'move_unit', action_label: '前往建城候选地',
+          parameters: { unit_id: u.id, x: settlerSite.x, y: settlerSite.y },
+          target: `(${settlerSite.x}, ${settlerSite.y})`, urgency: 'high',
+          reason: '前往已探索且可移动的安全建城候选地，到达后重新检查建城条件',
+        })
+        seenKeys.add(`unit:${u.id}`)
+        continue
+      }
+      const mustHoldDefense =
+        Boolean(params.learning?.memory.recentlyThreatened) &&
+        (isSoleDefender(safetyWorld, u.id) || readyActions.includes('fortify_unit'))
+      const defensiveHoldFallback = ['fortify_unit', 'alert_unit', 'heal_unit', 'skip_unit'].find(
+        (c) => (rawAvail.length === 0 || readyActions.includes(c)) && !unitBlocked(c),
+      )
+      const defaultAction = isSettler
+        ? readyActions.includes('found_city') ? 'found_city' : 'skip_unit'
+        : params.unsuccessfulExploreUnits?.includes(u.id) && readyActions.includes('skip_unit')
+          ? 'skip_unit'
+        : mustHoldDefense && defensiveHoldFallback
+          ? defensiveHoldFallback
+          : readyActions.length > 0 && !readyActions.includes('explore')
+            ? readyActions[0]
+            : !unitBlocked('explore')
+              ? 'explore'
+              : defensiveHoldFallback || 'skip_unit'
+      normalized.push({
+        unit_id: u.id,
+        unit_name: u.name,
+        unit_type: u.type,
+        coords: `(${u.x}, ${u.y})`,
+        action_code: defaultAction,
+        action_label:
+          defaultAction === 'found_city'
+            ? '原地建立首都'
+            : isSettler && defaultAction === 'skip_unit'
+            ? '等待安全可确认的建城地点'
+            : defaultAction === 'explore'
+            ? '探索周边未知地块'
+            : ACTION_LABEL_ZH[defaultAction] || defaultAction,
+        parameters: { unit_id: u.id },
+        target: defaultAction === 'found_city' ? `坐标 (${u.x}, ${u.y})` : '当前可执行动作',
+        urgency: defaultAction === 'found_city' ? 'critical' : 'high',
+        reason:
+          defaultAction === 'found_city'
+            ? '尽快建城开启帝国产能与科研'
+            : isSettler && defaultAction === 'skip_unit'
+            ? '当前地块无法确认可建城或周边存在威胁，暂留原地等待安全窗口'
+            : defaultAction === 'explore'
+            ? '利用剩余移动力开图获取视野与村庄收益'
+            : mustHoldDefense
+            ? '近期存在近城威胁，守军优先维持防线避免空城探索'
+            : '按游戏当前允许的就绪动作处理该单位',
+      })
+      seenKeys.add(`unit:${u.id}`)
+    }
+  }
+
+  // Post-normalization safety guard: fallback-synthesized steps must never introduce avoidable high risks.
+  if (params.learning?.memory && fallbackUnitIds.size > 0) {
+    const highFlags = risks(safetyWorld, normalized, params.learning.memory).filter((r) => r.high)
+    for (const flag of highFlags) {
+      if (flag.unit == null || !fallbackUnitIds.has(flag.unit)) continue
+      const idx = normalized.findIndex(
+        (s) => Number(s.parameters?.unit_id ?? s.unit_id) === flag.unit,
+      )
+      if (idx < 0) continue
+      const u = actionableMap.get(flag.unit)
+      if (!u) continue
+      if (flag.rule === 'abandon' || flag.rule === 'fragile') {
+        const unitBlocked = (code: string) =>
+          Boolean(params.blockedActions?.some((b) => b.action_code === code && (b.unit_id === undefined || b.unit_id === u.id)))
+        const rawAvail =
+          inspect.unit_actions?.[String(u.id)] ??
+          (u.id === inspect.ready_unit ? inspect.ready_unit_actions || [] : [])
+        const readyActions = rawAvail.filter((a) => !unitBlocked(a))
+        const safeHold =
+          ['fortify_unit', 'alert_unit', 'heal_unit', 'skip_unit'].find(
+            (c) => (rawAvail.length === 0 || readyActions.includes(c)) && !unitBlocked(c),
+          ) || 'skip_unit'
+        normalized[idx] = {
+          ...normalized[idx],
+          action_code: safeHold,
+          action_label: ACTION_LABEL_ZH[safeHold] || safeHold,
+          parameters: { unit_id: u.id },
+          target: `坐标 (${u.x}, ${u.y})`,
+          reason: '风控守卫拦截高危兜底动作，降级为原地防守待命',
+        }
+      } else if (flag.rule === 'exposed') {
+        const otherDeparting = departingUnits(normalized.filter((_, i) => i !== idx))
+        if (!exposed(safetyWorld, u, otherDeparting)) {
+          normalized[idx] = {
+            ...normalized[idx],
+            action_code: 'skip_unit',
+            action_label: '建造者安全待命（避免进入威胁范围）',
+            parameters: { unit_id: u.id },
+            target: `坐标 (${u.x}, ${u.y})`,
+            urgency: 'low',
+            reason: '风控守卫拦截前往威胁区的兜底移动，暂留安全格待命',
+          }
+        }
+      }
+    }
+  }
+
+  const dialogue = inspect.dialogue
+  if (dialogue?.choices?.length) {
+    const existing = normalized.find((s) => s.action_code === 'respond_to_dialogue')
+    normalized.length = 0
+    normalized.push(existing || {
+      unit_id: dialogue.other, unit_name: `外交对话 #${dialogue.id}`, unit_type: '外交弹窗',
+      coords: `玩家 #${dialogue.other}`, action_code: 'respond_to_dialogue', action_label: '回应外交对话',
+      parameters: { dialogue_id: dialogue.id, statement_serial: dialogue.serial, choice: dialogue.choices[0] },
+      target: dialogue.type, urgency: 'critical', reason: '先处理当前外交对话',
+    })
+  }
+
+  // Aliases and fallback steps can add a skip after the initial action checks.
+  const executableSteps = normalized.flatMap((step) => {
+    if (step.action_code !== 'skip_unit') return [step]
+    const available = inspect.unit_actions?.[String(step.unit_id)] ??
+      (step.unit_id === inspect.ready_unit ? inspect.ready_unit_actions : undefined)
+    const wasBlocked = (code: string) =>
+      params.blockedActions?.some((blocked) =>
+        blocked.action_code === code &&
+        (blocked.unit_id === undefined || blocked.unit_id === step.unit_id),
+      )
+    if ((available === undefined || available.includes('skip_unit')) && !wasBlocked('skip_unit')) {
+      return [step]
+    }
+    if (step.unit_id === inspect.ready_unit && available?.includes('sleep_unit') && !wasBlocked('sleep_unit')) {
+      return [{
+        ...step,
+        lesson_ids: undefined,
+        action_code: 'sleep_unit',
+        action_label: ACTION_LABEL_ZH.sleep_unit || '休眠',
+        reason: '当前待处理单位无法跳过，改用游戏确认可用的休眠指令',
+      }]
+    }
+    return []
+  })
+
+  const hasDeferredSameTurnAction = executableSteps.some((s) => {
+    if (
+      s.action_code === 'found_city' ||
+      s.action_code === 'change_government' ||
+      s.action_code === 'respond_to_dialogue' ||
+      s.action_code === 'open_diplomacy' ||
+      s.action_code === 'choose_pantheon' ||
+      s.action_code === 'appoint_governor'
+    ) {
+      return true
+    }
+    if (s.action_code === 'move_unit' && isSettlerUnit({ type: s.unit_type, raw_type: actionableMap.get(s.unit_id)?.raw_type })) return true
+    if (s.action_code === 'move_unit' && isBuilderUnit({ type: s.unit_type, raw_type: actionableMap.get(s.unit_id)?.raw_type })) {
+      const bt = builderTaskMap.get(s.unit_id)
+      const tx = Number(s.parameters.x)
+      const ty = Number(s.parameters.y)
+      const matched = bt?.nearby_targets.find((t) => t.x === tx && t.y === ty)
+      const unitObj = actionableMap.get(s.unit_id)
+      const wrapWidth = inspect.map_info?.wrap_x ? inspect.map_info.width : undefined
+      const movingToActiveWonder = Boolean(
+        unitObj &&
+        (unitObj.mp ?? 0) >= 2 &&
+        (plan?.active.some((a) => a.site && a.site.x === tx && a.site.y === ty) ||
+          (inspect.active_wonder_sites || []).some((ws) => ws.x === tx && ws.y === ty)) &&
+        hexDistance(unitObj, { x: tx, y: ty }, wrapWidth) <= 1
+      )
+      if (movingToActiveWonder) return true
+      if (
+        matched &&
+        matched.distance === 1 &&
+        (unitObj?.mp ?? 0) >= 2 &&
+        !(matched.terrain || '').includes('_HILLS') &&
+        !['FEATURE_FOREST', 'FEATURE_JUNGLE', 'FEATURE_MARSH'].includes(matched.feature || '')
+      ) {
+        return true
+      }
+    }
+    return false
+  })
+
+  const nonEndSteps = executableSteps.filter((s) => s.action_code !== 'end_turn')
+  const existingEnd = executableSteps.find((s) => s.action_code === 'end_turn')
+  const dedications = inspect.dedications
+  const dedicationChoices = dedications?.choices ?? []
+  const ranked = [
+    ...[...requestedDedications].flatMap((item) => dedicationChoices.filter((choice) => choice.item === item)),
+    ...dedicationChoices.filter((choice) => !requestedDedications.has(choice.item)),
+  ]
+  const dedicationSteps: TurnActionStep[] = ranked.slice(0, dedications?.remaining ?? 0).map(({ item, name }) => ({
+    unit_id: 0,
+    unit_name: '时代着力点',
+    unit_type: '时代',
+    coords: `T${inspect.turn}`,
+    action_code: 'choose_dedication',
+    action_label: `选择时代着力点：${name}`,
+    parameters: { item },
+    target: name,
+    urgency: 'critical',
+    reason: '完成新时代的着力点选择',
+  }))
+  const finalOrdered: TurnActionStep[] = [...dedicationSteps, ...nonEndSteps]
+  if (!hasDeferredSameTurnAction && dedicationSteps.length >= (dedications?.remaining ?? 0)) {
+    finalOrdered.push(
+      existingEnd || {
+        unit_id: -1,
+        unit_name: '回合推进',
+        unit_type: '系统',
+        coords: `T${inspect.turn} → T${inspect.turn + 1}`,
+        action_code: 'end_turn',
+        action_label: `结束第 ${inspect.turn} 回合`,
+        parameters: {},
+        target: `推进至第 ${inspect.turn + 1} 回合`,
+        urgency: 'low',
+        reason: '所有待办步骤执行完成后自动推进至下一回合',
+      }
+    )
+  }
+
+  const thoughtProcess =
+    (typeof parsed?.thought_process === 'string' && parsed.thought_process.trim()) ||
+    rawReasoning.trim() ||
+    content.trim() ||
+    `已完成第 ${inspect.turn} 回合局势评估。`
+
+  const combinedThought =
+    rawReasoning.trim() &&
+    typeof parsed?.thought_process === 'string' &&
+    parsed.thought_process.trim() &&
+    !parsed.thought_process.includes(rawReasoning.trim().slice(0, 30))
+      ? `${rawReasoning.trim()}\n\n【推演总结】\n${parsed.thought_process.trim()}`
+      : thoughtProcess
+
+  const turnSummary =
+    (typeof parsed?.turn_summary === 'string' && parsed.turn_summary.trim()) ||
+    `T${inspect.turn} 待执行 ${finalOrdered.length} 步：${finalOrdered.map((s) => s.action_label).join(' → ')}`
+
+  return {
+    thought_process: combinedThought,
+    turn_summary: turnSummary,
+    unit_final_actions: finalOrdered,
+    elapsed_ms,
+    raw_reasoning: rawReasoning || undefined,
+    parse_failed: false,
+  }
+}
+
+export async function invokeLocalModelForQuestion(params: {
+  question: string
+  unitProgression?: { source: 'live' | 'saved_turn_only'; units?: ReturnType<typeof describeUnitProgression> }
+  turnNumber: number
+  matchInfo?: {
+    civilization: string
+    leader: string
+    leader_type?: string | null
+    ruleset: string
+    difficulty: string
+    game_speed: string
+    map_type: string
+    game_modes: unknown
+  }
+  resources: unknown
+  units: unknown
+  cities: unknown
+  factions: unknown
+  plans: unknown
+  pendingSteps: unknown
+  activeWonderSites?: LiveInspectResult['active_wonder_sites']
+  builderTasks?: LiveInspectResult['builder_tasks']
+  unitActions?: LiveInspectResult['unit_actions']
+  leaderPlan?: ReturnType<typeof leaderPlan>
+  mapInfo?: LiveInspectResult['map_info']
+  recentMessages: Array<{ role: string; content: string }>
+  onDelta?: (ev: StreamDeltaEvent) => void
+  completionFn?: typeof streamLocalChatCompletion
+  identityRetrieverFn?: typeof retrievePlayerIdentity
+  knowledgeQuestionFn?: typeof retrieveKnowledgeForQuestion
+}): Promise<{
+  answer: string
+  reasoning: string
+  elapsed_ms: number
+  knowledge_titles?: string[]
+  context_usage?: TurnContextUsage
+}> {
+  const systemPrompt = `你是《文明 VI》助手「小文」。请基于当前回合的实机快照、对局设置与已开启游戏模式、我方文明与领袖特色能力（my_identity）、自动检索到的官方《风云变幻》百科数据（civ6_knowledge）、己方单位/城市/资源/势力/奇观施工格/建造者状态数据与已规划步骤，用简洁、准确、条理清晰的中文直接回答玩家的问题。不要捏造未观测到的地图信息或错误数值。回答规则与单位能力问题时，必须优先核对 my_identity 中的我方领袖与文明特色能力（例如秦始皇天命者可用建造者消耗劳力加速远古/古典奇观 15%、阿兹特克建造者可加速区域等）以及 supported_builder_actions（含 rush_wonder / rush_district），严禁仅凭通用单位词条否定领袖特色能力或小文已具备的操作能力。回答建造者为何未加速奇观等实机问题时，请核对建造者坐标、奇观实际施工格（active_wonder_sites / leader_plan.active）、地图卷绕距离与 unit_actions 中是否含 rush_wonder，如实指出实际原因（如建造者不在施工格上、尚未移动到位、或当前已排定其他步骤）。玩家说“从0到1级”“点天赋”“攒经验升级”是在问经验晋升。结合语境区分经验晋升（promotion_choices）和换兵种（upgrade）。当前能否执行以实机选项为准，若经验足够但没有合法选项，说明未确认限制原因。时代分及黄金时代门槛、使者、总督头衔与单位晋升或兵种换代无关。unit_progression.source 为 saved_turn_only 时，请明确只能确认已保存回合的状态。请保持思考精炼，尽快输出最终中文回答。`
+
+  const retrieveQuestion = params.knowledgeQuestionFn || retrieveKnowledgeForQuestion
+  const retrieveIdentity = params.identityRetrieverFn || retrievePlayerIdentity
+  let retrievedDocs: Array<{ code: string; title: string; summary: string; details: string }> = []
+  let identityHit: { identity: PlayerIdentityKnowledge; title: string; code: string } | null = null
+  try {
+    const [docs, idRes] = await Promise.all([
+      retrieveQuestion(params.question),
+      retrieveIdentity({
+        leaderCode: params.matchInfo?.leader_type,
+        leaderName: params.matchInfo?.leader,
+        civilizationName: params.matchInfo?.civilization,
+      }),
+    ])
+    retrievedDocs = docs
+    identityHit = idRes
+  } catch {
+    retrievedDocs = []
+    identityHit = null
+  }
+
+  const contextBlock = JSON.stringify(
+    {
+      turn: params.turnNumber,
+      match_info: params.matchInfo || undefined,
+      my_identity: identityHit?.identity || undefined,
+      supported_builder_actions: ['build_improvement', 'repair_improvement', 'remove_feature', 'rush_wonder', 'rush_district'],
+      leader_plan: params.leaderPlan || undefined,
+      active_wonder_sites: params.activeWonderSites?.length ? params.activeWonderSites : undefined,
+      builder_tasks: params.builderTasks?.length ? params.builderTasks : undefined,
+      unit_actions: params.unitActions && Object.keys(params.unitActions).length > 0 ? params.unitActions : undefined,
+      map_info: params.mapInfo || undefined,
+      resources: params.resources,
+      units: params.units,
+      unit_progression: params.unitProgression,
+      cities: params.cities,
+      factions: params.factions,
+      plans: params.plans,
+      current_planned_steps: params.pendingSteps,
+      civ6_knowledge: retrievedDocs.length > 0 ? retrievedDocs : undefined,
+    },
+    null,
+    2
+  )
+
+  const historyMsgs: Array<{ role: 'user' | 'assistant'; content: string }> =
+    params.recentMessages.slice(-6).map((m) => ({
+      role: m.role === 'user' ? 'user' : 'assistant',
+      content: m.content,
+    }))
+
+  const runCompletion = params.completionFn || streamLocalChatCompletion
+  const streamed = await runCompletion({
+    messages: [
+      { role: 'system', content: systemPrompt },
+      { role: 'user', content: `当前回合局势上下文：\n${contextBlock}` },
+      ...historyMsgs,
+      { role: 'user', content: params.question },
+    ],
+    maxTokens: 16384,
+    temperature: 0.85,
+    topP: 0.95,
+    topK: 20,
+    presencePenalty: 0.6,
+    reasoningEffort: 'low',
+    reasoningBudgetTokens: 8192,
+    onDelta: params.onDelta,
+  })
+
+  const elapsed_ms = streamed.elapsed_ms
+  const rawContent = streamed.content
+  const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/)
+  const reasoning = (streamed.reasoning || thinkMatch?.[1] || '').trim()
+  const cleanedContent = rawContent.replace(/<think>[\s\S]*?<\/think>/g, '').trim()
+  const answer =
+    cleanedContent ||
+    (reasoning
+      ? `（推理篇幅较长未单独输出正文，以下为小文分析要点）\n\n${reasoning.slice(-600)}`
+      : '暂未生成回答，请重试。')
+
+  const contextUsage = usageToTurnContext(streamed.usage)
+  const knowledgeTitles = Array.from(
+    new Set([
+      ...(identityHit?.title ? [identityHit.title] : []),
+      ...retrievedDocs.map((d) => d.title),
+    ])
+  )
+  return {
+    answer,
+    reasoning,
+    elapsed_ms,
+    knowledge_titles: knowledgeTitles,
+    ...(contextUsage ? { context_usage: contextUsage } : {}),
+  }
+}

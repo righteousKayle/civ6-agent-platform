@@ -1,0 +1,15 @@
+[Unit]
+Description=Civ VI Xiaowen console and LangGraph assistant server
+After=network.target civ6-advisor-mcp.service
+
+[Service]
+# Replace %h/civ6-agent-platform with your actual repository path if different.
+WorkingDirectory=%h/civ6-agent-platform/xiaowen/server
+EnvironmentFile=-%h/civ6-agent-platform/.env
+EnvironmentFile=-%h/civ6-agent-platform/.civ6-ai/advisor.env
+ExecStart=/usr/bin/env node dist/index.js
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

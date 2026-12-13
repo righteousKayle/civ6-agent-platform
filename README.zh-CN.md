@@ -1,0 +1,238 @@
+![CIV6-AI · Mod / MCP / Agent · 跨局自迭代：对局、复盘、调整](./assets/readme/cover.webp)
+
+# civ6-agent-platform · 《文明 VI》AI 智能体平台
+
+**在《文明 VI》（文明 6 / Civ 6）单人实机对局中使用 AI 智能体。** 游戏模组和 MCP 服务连接本地模型或云端 API。你可以让内置 Agent「小文」规划回合，在 Web 控制台介入并调整行动，查看游戏实机回读，再把经过验证的经验用于后续对局。
+
+**9 个 MCP 工具 · 50 种原生动作 · 1,488 个代码映射 · 跨局学习**
+
+仓库自带[游戏代码词典](./xiaowen/server/src/domain/civ6Catalog.generated.json)和[策略示例](./fixtures/strategies)。你可以[从自己的游戏文件导入百科](#导入百科与积累经验)。接入对局后，平台会记录每回合的决策与结果，通过复盘和验证逐步建立你的跨局经验库。
+
+[English](./README.md) · [平台架构](#平台架构) · [策略与经验](#策略与经验) · [实机回合](#实机回合) · [数据覆盖](#数据覆盖) · [路线图](#路线图) · [硬件与模型](#硬件与模型) · [快速开始](#快速开始)
+
+## 平台架构
+
+![游戏端与 Agent 通过 MCP 交换局势和动作，回合结果经评分、复盘、验证进入跨局经验库，再供 Agent 检索](./assets/readme/platform.svg)
+
+| 层 | 数据如何流动 |
+| --- | --- |
+| [游戏端 · Mod](./mod/Civ6AdvisorProbe) | Civ6AdvisorProbe v5 在 Windows 端写出回合事件和快照，保存对局标识。FireTuner 提供即时查询和游戏操作。 |
+| [游戏桥 · MCP](./civ6_advisor/mcp) | [采集器](./civ6_advisor/collector) 经 SSH 增量读取 `Lua.log`，[状态层](./civ6_advisor/state) 在 SQLite 缓存事件，检查序号缺口。外部客户端可通过 Streamable HTTP 独立访问。 |
+| [决策与执行 · 小文](./xiaowen/server/src/agentGraph.ts) | LangGraph 从观测进入规划，按模式等待确认或自动执行。[执行器](./xiaowen/server/src/execution/executor.ts) 用会话、回合和请求 ID 约束写入，预检后提交，再读回结果。 |
+| [控制台](./xiaowen/web/src)与[评测](./xiaowen/server/src/learning) | React 通过 REST 和 SSE 展示地图、实时进度与执行记录。PostgreSQL 保存策略、经验、回合评分和多轮对照数据。 |
+
+[自己写 Agent，只接 MCP](#单独接入-mcp) · [运行完整平台](#完整控制台) · [查看部署拓扑与端口](./docs/architecture.md)
+
+## 策略与经验
+
+**策略定义在什么条件下采用一种打法，经验记录它在什么情况下值得复用。** 当前迭代发生在策略检索、经验库和决策上下文中，模型权重保持不变。
+
+### 每回合如何选策略
+
+例如「尽早规划学院」可以把已解锁写作、有合法候选格设为触发条件，把城市面临紧急威胁设为暂停条件。模型先读候选 ID、标题和触发条件，再展开相关正文。选取失败时按优先级回退。策略支持按类别启停、导入和导出。[查看策略示例](./fixtures/strategies) · [选择逻辑](./xiaowen/server/src/agent/strategySelection.ts)
+
+[![策略库，展示铺城、学院和其他策略的触发条件与优先级](./assets/readme/gallery/strategies.webp)](./assets/readme/strategies.png)
+
+### 一条经验如何进入下一局
+
+![自动复盘候选需经盲评，玩家纠偏和阶段审计可直接试用，再根据效果晋升或淘汰](./assets/readme/learning.svg)
+
+#### 在 Agent 对话中介入决策
+
+**第 43 回合**，小文的初版计划写着「商人外派建商路」。玩家选择「重新思考决策」，输入「前期优先拉内商，粮食锤子」。小文在第二版计划中改走国内商路，派商人前往邯郸。回合结束后，系统从这条反馈中提炼出两条跨局经验，进入试用。
+
+[![第 43 回合的 Agent 对话，展示原计划、玩家指令、重算后的计划、经验归纳和人工介入入口](./assets/readme/gallery/intervention.webp)](./assets/readme/intervention.png)
+
+想了解理由，可以点**「提问信息」**，保留当前计划。想调整本回合的行动，点**「重新思考决策」**。上图节选了关键对话，点击可查看包含检索、工具调用和游戏回读的完整面板。
+
+#### 经验如何验证和生效
+
+1. **匹配与引用。** 默认每回合最多展开 20 条策略、提供 20 条经验。系统分别记录提供和引用的经验。只有模型引用了本轮提供的 ID，且相关动作通过规划校验，才计入经验应用。
+2. **评分与归纳。** 按执行健康、战术止损、经济效率和中长期节奏评分，在 T+5、T+15 回看后效。低分或事故触发复盘，标准速度下每 15 回合审计发展节奏。玩家纠偏会去掉具体坐标和单位 ID，提炼成可复用条件。
+3. **离线盲评。** 自动复盘产生的候选经验在历史局面上重做计划，打乱顺序与原方案比较。至少改善一个问题样本，且无解析失败、新增高风险或基准样本退步，才进入试用。证据不足保留待检。玩家纠偏和阶段审计产生的经验可直接试用。
+4. **实机验证。** 试用经验至少结算 3 次、改善至少 2 次、退步至多 1 次且置信度达到 0.65，才转为正式生效。试用期退步 2 次或置信度低于 0.35 会淘汰。人工可锁定或停用。[盲评代码](./xiaowen/server/src/learning/autoGate.ts) · [晋升与淘汰规则](./xiaowen/server/src/learning/lifecycle.ts)
+
+[![全局经验库的正式、试用、待评与停用统计，以及建造者经验的触发条件和结算记录](./assets/readme/gallery/lessons.webp)](./assets/readme/lessons.png)
+
+在「复盘与学习 → 全局经验库」里，点开一条经验，查看触发条件、来源回合和结算结果。例如，截图中的建造者经验会先检查目标地块是否可改良、路径是否可达。可以追踪这条经验被采用后，后续回合的评分是改善还是退步。截图中的数量来自测试对局。
+
+## 实机回合
+
+### 西安附近出现敌军，科研和生产还能照常推进吗？
+
+秦始皇，第 38 回合。地图已探明 **235 格**，其中 **29 格**在当前视野内。选中投石兵，右侧显示所在学院、地块产出、移动力和关联指令。右侧的目标坐标对应下图第 3 步。
+
+[![第 38 回合西安周边的战略地图，投石兵在 (11,11)，关联目标在 (11,10)](./assets/readme/gallery/board.webp)](./assets/readme/board.png)
+
+这回合小文安排了 **6 个不同动作，6 个均已核验**。开始研究箭术、西安开建图书馆、投石兵行动、勇士驻防、建造者暂时待命，最后从 T38 推进到 T39。每张卡都保留了建议理由与游戏回读证据。
+
+[![第 38 回合六步执行记录，含科技、城市生产、三个单位和回合推进](./assets/readme/gallery/plan.webp)](./assets/readme/plan.png)
+
+以箭术为例，`inspect_game` 读取当前科技候选，`execute_game_action` 先以 `check_only` 预检，再提交 `research`。回读发现当前研究变为 `TECH_ARCHERY`，因此确认的是**已开始研究**。研究完成需要后续回合的证据。
+
+<details>
+<summary><strong>再看一局 8 步回合，为什么有 2 步仍未核验？</strong></summary>
+
+另一局 T28 有 7 个己方单位。8 步中 6 步获确认，第 5、7 步的探索请求已提交。即使观察到勇士移动了一格，也不足以证明它已进入自动探索状态。平台保留未核验标记，方便复盘。
+
+[![第 28 回合八步记录，其中两次自动探索显示已提交未核验](./assets/readme/gallery/eight.webp)](./assets/readme/eight.png)
+
+</details>
+
+| 控制台模式 | 谁来操作 | 适合什么时候用 |
+| --- | --- | --- |
+| 仅提示 · `advise_only` | 你操作，小文执行器拦截写入 | 首次连接，先核对地图、单位和推荐动作 |
+| 手动 · `manual` | 你审核，点「下一步」后小文按序执行整组计划 | 希望保留战略决策，交给小文处理微操 |
+| 自动 · `auto` | 小文连续规划和执行，遇到无法处理的阻塞或设定的暂停点交还控制权 | 重跑同一个开局，观察模型如何应对局势变化 |
+
+> [!IMPORTANT]
+> 仅用于 Windows 单人离线对局。写入绑定会话、回合和请求 ID。读档或手动改选后，请先同步实机回合。**仅提示模式只约束小文执行器**，独立 MCP 客户端仍能调用写工具。请将服务保留在本机或可信的 SSH 隧道内。
+
+## 数据覆盖
+
+平台同时处理**规则知识、实时局势和执行证据**。比如规划学院时，百科提供区域规则，实机探针查询当前城市的合法地块，执行器再核对城市实际开始生产的项目。
+
+| 数据来源 | 覆盖范围 |
+| --- | --- |
+| [游戏代码词典](./xiaowen/server/src/domain/civ6Catalog.generated.json) | 仓库内含 **1,488** 个不同代码，其中 **144** 个单位带名称与分类，另有 **1,344** 个科技、市政、建筑等代码对应中文名称。 |
+| [百科提取器](./civ6_advisor/knowledge) | 从《文明 VI》的 SQLite 数据库与 XML 文件提取规则和翻译，结合项目整理的玩法指南，在控制台按 **11 个主题**浏览。 |
+| [局势探针](./civ6_advisor/actions/inspect.lua) | 城市与生产队列、研究与市政、政策与政体、经济与贸易、外交和城邦、总督、伟人、宗教、时代、单位可用动作、建造任务与回合阻塞。 |
+| [地图探针](./civ6_advisor/actions/map.lua) | 六边形坐标、已探明区域与当前视野、地形、河流、边界、资源、改良、城市和可见单位。 |
+| [9 个工具](./civ6_advisor/mcp/tools.py)与[50 种动作](./civ6_advisor/actions/catalog.py) | 工具支持快照、增量事件读取与等待、实时探查与动作调用。按代码分类，单位 **25**、玩家 **18**、外交 **4**、城市 **3**。 |
+| 对局与评测记录 | 接入实机后，平台将资源、动作状态、耗时、模型用量和策略命中情况写入 PostgreSQL。可按回合查看，或重开同一存档做多轮对照。 |
+
+[![实机知识库分类统计，覆盖科技市政、单位、资源、奇观、政体等 11 类](./assets/readme/gallery/knowledge.webp)](./assets/readme/knowledge.png)
+
+图中展示的是一次导入示例。条目数量取决于已安装的游戏内容和可用缓存，详见[导入百科与积累经验](#导入百科与积累经验)。
+
+## 多轮复盘
+
+**同一开局，换一轮打法会怎样？** 图中只保留使用 Qwen4-35B-A3B-Compact 的三轮记录。到 T51，第 3 轮的国力综合分比第 1 轮低 **5.2 分**。在回合号和结算进度都相同的 36 个回合中，决策均分却高了 **0.8 分**。复盘时可以检查哪些局部决策得分提高了，但没有转化为长期收益。
+
+[![三轮 Qwen4 国力曲线，以及第 1 轮和第 3 轮在 T51 的指标差异](./assets/readme/gallery/compare.webp)](./assets/readme/compare.png)
+
+- **查单回合** · 从执行健康、战术止损、经济效率和中长期节奏四个维度看评分，回到当时的计划与执行记录排查原因。
+- **看长期趋势** · 标准速度下每 15 回合做阶段审计，也可以切换到科研、文化、城市数或产能曲线。
+- **复用经验** · 候选经验可通过离线盲评验证后参与后续规划。各轮共享全局经验库，做模型对照时应记录启用的经验和策略。详见[复盘与学习机制](./docs/xiaowen-learning.md)。
+
+## 路线图
+
+| 阶段 | 模型分工 | 如何评估 |
+| --- | --- | --- |
+| **当前 · 本地模型或 API 决策** | 主模型负责逐回合规划，结合规则检索、实机预检和经验库。已支持独立教练模型做复盘、阶段审计和离线盲评。 | 在相同开局比较动作核验、事故、发展节奏和推理成本。 |
+| **下一阶段 · 大模型监督** | 计划由小模型处理常规回合，大模型重点复核高风险决策、长期目标偏差和多次重算失败的局面，记录纠正方案及依据。 | 对比监督前后的错误率、额外耗时和调用成本。 |
+| **后续 · 数据集与微调** | 计划整理局势快照、合法候选、纠正前后方案和执行证据，筛选监督微调样本与偏好对，训练本地模型。 | 按存档划分训练与留出集，在未参与训练的开局回放，再用实机多轮对照验证。 |
+
+[长期架构和评测设计](./docs/xiaowen-vision.md) · [现有学习机制](./docs/xiaowen-learning.md)
+
+## 硬件与模型
+
+**本地模型和托管 API 都能驱动小文。** 端点需支持 OpenAI 兼容的流式 Chat Completions。使用远程 API 时，推理由服务商完成。想在本地复现我们的测试，推荐参考下面这一套实机配置。
+
+| 测试项 | 本地实测环境 |
+| --- | --- |
+| 推理主机 | Intel Core i9-14900K · 32 GB 内存 · NVIDIA GeForce RTX 5070 Ti（16 GB 显存） |
+| 系统与推理引擎 | Ubuntu 22.04 · Strata Q4 Lite · CUDA · MTP · 单并发 |
+| 测试模型 | Qwen4-35B-A3B-Compact（`qwen4-35b-a3b-compact`） |
+| 上下文 | 实测服务配置 **256K**（262,144 tokens）。常规规划建议从 **64K** 起步，为输入和输出都留足空间。 |
+
+**实机规划速度如何？** 只统计模型标识为 `qwen4-35b-a3b-compact` 的 **7 局、354 个回合**，输出吞吐中位数为 **100.8 tokens/s**，中间 50% 的回合落在 **91.2–106.8 tokens/s**。规划耗时中位数为 **38.3 秒**，90% 的计划在 **68.1 秒**内生成。
+
+每回合取最后一版计划，用模型报告的输出 token 数（含推理）除以该版计划的模型请求总耗时。耗时包含输入处理，以及实际发生的策略选择和重试。游戏执行与回合结算另计。
+
+**实际用了多少上下文？** 每版计划最后一次模型调用的输入与输出合计中位数为 **16,014 tokens**，最大 **32,501 tokens**。深度模式可请求最多 65,536 个输出 tokens，还需要额外的输入空间。
+
+## 快速开始
+
+### 连接游戏与 Python 桥
+
+1. Windows 主机安装《文明 VI》（推荐《风云变幻》），开启 OpenSSH Server。确保运行服务的 Linux、WSL 或 macOS 环境能用 SSH 密钥登录该主机。
+2. 将整个 [Civ6AdvisorProbe](./mod/Civ6AdvisorProbe) 文件夹复制到 Windows 的 `Documents\My Games\Sid Meier's Civilization VI\Mods`。在「额外内容 → 模组」启用 **Civ VI Advisor Probe**，开启调谐器（`AppOptions.txt` 中的 `EnableTuner 1`），进入单人对局。
+3. 服务端准备 Python 3.10+。以下命令均从仓库根目录运行。首次配置时复制模板，已有 `.env` 则直接编辑。
+
+```sh
+cp -n .env.example .env
+```
+
+将 `CIV6_ADVISOR_WINDOWS_HOST` 改为 SSH 别名或 `user@host`。在第一个终端启动桥接服务并保持运行。
+
+```sh
+python3 -u -m civ6_advisor.mcp
+```
+
+在另一个终端验证连接。
+
+```sh
+curl -fsS http://127.0.0.1:8766/health
+```
+
+确认 `connection` 为 `connected`，并核对 `turn` 与游戏一致。之后任选一种接入方式。
+
+### 单独接入 MCP
+
+在支持 Streamable HTTP 的 MCP 客户端中添加服务，地址填 `http://127.0.0.1:8766/mcp`。连接后应能发现 9 个工具。游戏桥可独立运行，无需启动小文或 PostgreSQL。
+
+第一次可以用这条只读指令测试。
+
+> 只调用 get_game_state、inspect_game 和 inspect_map。告诉我当前回合、各城市的生产和建造者能做的改良，列出建议，等我自己操作。
+
+[查看全部工具](./docs/architecture.md#3-mcp-桥接工具清单9-个) · [查看动作定义](./civ6_advisor/actions/catalog.py)
+
+### 完整控制台
+
+另需 Node.js 20+、Docker Compose 和一个 OpenAI 兼容模型。编辑根目录 `.env`，把示例地址和模型名换成实际值。云端模型请使用供应商的 HTTPS 地址和 API Key，对局上下文会发往该端点。
+
+```dotenv
+XIAOWEN_MODEL_BASE_URL=http://127.0.0.1:8080/v1
+XIAOWEN_MODEL_NAME=qwen4-35b-a3b-compact
+XIAOWEN_MODEL_API_KEY=
+XIAOWEN_MODEL_MAX_CONCURRENCY=1
+XIAOWEN_MODEL_EXTENDED_PARAMS=false
+```
+
+本地示例假设推理服务监听 8080 端口。用 Ollama 时可设为 `http://127.0.0.1:11434/v1`，模型名填本机已加载的 ID。以上示例关闭非标准采样参数以兼容不同后端。独立教练可另配 `XIAOWEN_COACH_BASE_URL`、`XIAOWEN_COACH_MODEL` 和 `XIAOWEN_COACH_API_KEY`，外部教练会收到复盘上下文。
+
+```sh
+docker compose --env-file .env -f deploy/postgres/compose.yaml up -d --wait
+npm --prefix xiaowen/web ci
+npm --prefix xiaowen/server ci
+npm --prefix xiaowen run build
+npm --prefix xiaowen start
+```
+
+打开 [小文控制台](http://127.0.0.1:8768)，点击「接入实机开始新对局」，建议先选「仅提示不操作」。检查回合和城市后，再按需切换到手动或自动。
+
+### 导入百科与积累经验
+
+1. **导入百科。** 启动控制台后，确认根目录 `.env` 中的 `CIV6_ADVISOR_WINDOWS_HOST` 和 `CIV6_INSTALL_DIR` 分别指向游戏主机和 Windows 游戏安装目录。另开终端，在仓库根目录运行以下命令。
+
+   ```sh
+   npm --prefix xiaowen/server run fetch-wiki -- --pull-remote
+   ```
+
+   脚本通过 SSH 拉取游戏数据库和翻译文件，将词条写入 PostgreSQL，同时更新[游戏代码词典](./xiaowen/server/src/domain/civ6Catalog.generated.json)。检查输出中的 `live_note` 和 `official_count`，确认数据来源和提取数量。远端读取失败时，脚本可能改用已有缓存或内置指南。
+2. **积累回合记录。** 接入实机并推进几个回合，在「对局记录 → 回合查看」中检查每回合选中的策略、实际动作和游戏回读结果。
+3. **跟踪跨局经验。** 保持 `XIAOWEN_AUTO_LEARN=true`，在「复盘与学习 → 全局经验库」查看候选经验和试用结果。后续对局满足触发条件时，Agent 可以再次检索这些经验。详见[策略与经验](#策略与经验)。
+
+<details>
+<summary>可选配置与常见问题</summary>
+
+- **桥在线但回合不更新** · 检查 SSH 登录、Mod 是否启用和 `Lua.log` 路径。可用 `CIV6_ADVISOR_LUA_LOG_PATH` 覆盖自动探测。
+- **能读日志但无法实机探查** · 用 `get_game_control_status` 检查 FireTuner 和当前存档，再核对 Windows 端口（默认 4318）。
+- **更换模型或独立复盘教练** · 参阅 [.env.example](./.env.example) 中的 `XIAOWEN_MODEL_*` 和 `XIAOWEN_COACH_*`。请勿提交含密钥的 `.env`。
+
+</details>
+
+## 开发与文档
+
+```sh
+python3 -m unittest discover -s tests -v
+npm --prefix xiaowen/server test
+npm --prefix xiaowen run build
+```
+
+开发时在两个终端分别运行 `npm --prefix xiaowen run dev:server` 和 `npm --prefix xiaowen run dev:web`，默认端口为 8768 和 5173。
+
+[架构、端口与 systemd 部署](./docs/architecture.md) · [执行可靠性](./docs/xiaowen-architecture.md) · [外交弹窗排障案例](./docs/development-log-diplomacy-blocker.md) · [演进路线](./docs/xiaowen-vision.md)
+
+代码采用 [MIT 许可](./LICENSE)。另见[字体授权说明](./xiaowen/ASSETS.md)。七张实机截图取自小文控制台，标题栏标注了对应的回合或统计数据。点击截图可查看无标题栏的高清 PNG。

@@ -1,0 +1,16 @@
+[Unit]
+Description=Civ VI game bridge (embedded Lua.log collector + MCP server)
+After=network.target
+
+[Service]
+# Replace %h/civ6-agent-platform with your actual repository path if different.
+WorkingDirectory=%h/civ6-agent-platform
+EnvironmentFile=-%h/civ6-agent-platform/.env
+EnvironmentFile=-%h/civ6-agent-platform/.civ6-ai/advisor.env
+ExecStart=/usr/bin/env python3 -u -m civ6_advisor.mcp
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+
+[Install]
+WantedBy=default.target

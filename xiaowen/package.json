@@ -1,0 +1,12 @@
+{
+  "name": "xiaowen-workspace",
+  "private": true,
+  "scripts": {
+    "build": "npm --prefix web run build && npm --prefix server run build",
+    "dev:server": "npm --prefix server run dev",
+    "dev:web": "npm --prefix web run dev",
+    "seed": "npm --prefix server run seed",
+    "fetch-wiki": "npm --prefix server run fetch-wiki",
+    "start": "npm --prefix server run start"
+  }
+}

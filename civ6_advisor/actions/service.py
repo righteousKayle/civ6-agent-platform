@@ -1,0 +1,670 @@
+"""Validate, bind and submit game requests through the Windows bridge."""
+
+import re
+import threading
+import time
+from pathlib import Path
+
+from civ6_advisor.actions.catalog import ACTIONS, validate
+from civ6_advisor.actions.tuner import TunerScriptError
+from civ6_advisor.collector.recovery import request_snapshot
+
+
+SOURCE = Path(__file__).resolve().parent
+GUARD = (SOURCE / "guard.lua").read_text(encoding="utf-8")
+OBSERVER = (SOURCE / "observe.lua").read_text(encoding="utf-8")
+DEDICATION = (SOURCE / "dedication.lua").read_text(encoding="utf-8")
+PROMOTION = (SOURCE / "promotion.lua").read_text(encoding="utf-8")
+PURCHASE = (SOURCE / "purchase.lua").read_text(encoding="utf-8")
+INSPECT = (SOURCE / "inspect.lua").read_text(encoding="utf-8")
+MAP_INSPECT = (SOURCE / "map.lua").read_text(encoding="utf-8")
+COMBAT = (SOURCE / "combat.lua").read_text(encoding="utf-8")
+HANDLERS = {
+    family: (SOURCE / f"{family}.lua").read_text(encoding="utf-8")
+    for family in {action.family for action in ACTIONS.values()}
+}
+END_TURN_SETTLEMENT = """
+local ledger = Civ6AdvisorControlLedger
+if not ledger or ledger.token ~= expectedToken or ledger.submitted[requestId] ~= "end_turn" then
+    respond("blocked|End turn was not submitted with this request ID")
+elseif player:IsTurnActive() then
+    respond("blocked|The local player is still active")
+else
+    respond("ready")
+end
+"""
+
+
+def lua_literal(value):
+    if value is None:
+        return "nil"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, str) and value.isascii():
+        # Decimal escapes are accepted by the game's Lua parser.
+        value = value.replace("\\", "\\\\").replace('"', '\\"')
+        value = re.sub(r"[\x00-\x1f\x7f]", lambda found: f"\\{ord(found[0]):03d}", value)
+        return f'"{value}"'
+    if isinstance(value, dict):
+        return "{" + ",".join(f"[{lua_literal(key)}]={lua_literal(item)}" for key, item in value.items()) + "}"
+    if isinstance(value, list):
+        return "{" + ",".join(map(lua_literal, value)) + "}"
+    raise ValueError("Unsupported value for a game request")
+
+
+def game_script(action, parameters, game, request_id, check_only, *, settle_only=False):
+    options = {"allow_inactive": True} if settle_only else action.options
+    values = {
+        "args": parameters, "options": options,
+        "expectedPlayer": game["player"], "expectedTurn": game["turn"],
+        "expectedToken": game["control_token"], "requestId": request_id, "checkOnly": check_only,
+        "probe": False,
+    }
+    declarations = "\n".join(f"local {name} = {lua_literal(value)}" for name, value in values.items())
+    if settle_only:
+        return "\n".join((declarations, GUARD, END_TURN_SETTLEMENT))
+    return "\n".join((declarations, GUARD, OBSERVER, DEDICATION, PROMOTION, PURCHASE if action.family == "city" else "", HANDLERS[action.family], """
+local ok, outcome = pcall(action)
+if ok then respond(outcome)
+else respond("unknown|The game API raised an error: " .. tostring(outcome)) end
+"""))
+
+
+class ActionService:
+    def __init__(self, tuner, get_state):
+        self.tuner = tuner
+        self.get_state = get_state
+        self.lock = threading.Lock()
+
+    def close(self):
+        with self.lock:
+            self.tuner.close()
+
+    def request_snapshot(self, reason="recovery"):
+        with self.lock:
+            return request_snapshot(self.tuner, reason)
+
+    def inspect(self, game):
+        values = {"expectedPlayer": game["player"], "expectedTurn": game["turn"],
+                  "expectedToken": game["control_token"], "options": {"allow_inactive": True}}
+        declarations = "\n".join(f"local {name} = {lua_literal(value)}" for name, value in values.items())
+        with self.lock:
+            outcome = self.tuner.run("\n".join((declarations, GUARD, OBSERVER, COMBAT, DEDICATION, PROMOTION, PURCHASE, INSPECT)))
+        status, _, payload = outcome.partition("|")
+        if status != "observed":
+            return {"error": payload or status,
+                    "transition": outcome == "blocked|The loaded game or turn changed"}
+        parts = payload.split("|")
+        (active, blocker, can_end, finished, tech, civic, techs, civics, units, cities, policies,
+         dialogue, ready_unit, production, available_policies, ready_actions, combat, hostiles, attacks) = parts[:19]
+        extra = parts[19:]
+        result = {"active": active == "true", "blocker": blocker, "can_end": can_end == "true",
+                  "finished": finished == "true", "research": tech or None, "civic": civic or None,
+                  "available_research": techs.split(",") if techs else [],
+                  "available_civics": civics.split(",") if civics else [],
+                  "policies": policies.split(",") if policies else [], "units": {}, "cities": {}}
+        result["ready_unit"] = int(ready_unit) if ready_unit else None
+        result["ready_unit_actions"] = ready_actions.split(",") if ready_actions else []
+        result["combat_observed"] = combat == "observed"
+        if not result["combat_observed"]:
+            result["combat_error"] = combat
+        result["visible_hostiles"] = []
+        for row in filter(None, hostiles.split(";")):
+            owner, target, kind, x, y, damage, walls, distance = row.split(",")
+            result["visible_hostiles"].append({
+                "owner": int(owner), "id": int(target), "type": kind, "x": int(x), "y": int(y),
+                "damage": int(damage), "wall_damage": int(walls), "distance_to_own_city": int(distance),
+            })
+        result["attack_options"] = []
+        for row in filter(None, attacks.split(";")):
+            action, source, x, y = row.split(",")
+            actor = "city_id" if action == "city_ranged_attack" else "unit_id"
+            result["attack_options"].append({"action": action, "parameters": {
+                actor: int(source), "x": int(x), "y": int(y),
+            }})
+        for key, rows in (("available_production", production), ("available_policies", available_policies)):
+            result[key] = {}
+            for row in filter(None, rows.split(";")):
+                identifier, *items = row.split(",")
+                result[key][identifier] = items
+        for row in filter(None, units.split(";")):
+            unit, kind, x, y, moves, damage, activity = row.split(",")
+            result["units"][unit] = dict(zip(("x", "y", "moves", "damage", "activity"),
+                                             map(int, (x, y, moves, damage, activity))), type=kind)
+        for row in filter(None, cities.split(";")):
+            city, x, y, population, production_hash, production_type = row.split(",")
+            result["cities"][city] = {
+                "x": int(x), "y": int(y), "population": int(population),
+                "production_hash": int(production_hash), "production_type": production_type,
+            }
+        if len(extra) >= 1 and extra[0]:
+            eco = extra[0].split(",")
+            if len(eco) >= 13:
+                result["economy"] = {
+                    "gold": float(eco[0]), "gold_per_turn": float(eco[1]),
+                    "science_per_turn": float(eco[2]), "culture_per_turn": float(eco[3]),
+                    "faith": float(eco[4]), "faith_per_turn": float(eco[5]),
+                    "iron": float(eco[6]), "iron_per_turn": float(eco[7]),
+                    "horses": float(eco[8]), "horses_per_turn": float(eco[9]),
+                    "envoys_available": int(float(eco[10])),
+                    "government": eco[11],
+                    "era_score": None if eco[12] == "-" else float(eco[12]),
+                    "golden_age_threshold": float(eco[13]) if len(eco) > 13 and eco[13] != "-" else None,
+                }
+        result["city_states"] = []
+        if len(extra) >= 2 and extra[1]:
+            for row in filter(None, extra[1].split(";")):
+                cs_parts = row.split(",")
+                if len(cs_parts) >= 6:
+                    cs_entry = {
+                        "player_id": int(cs_parts[0]), "name": cs_parts[1], "category": cs_parts[2],
+                        "envoys_sent": int(float(cs_parts[3])), "is_suzerain": cs_parts[4] == "1",
+                        "at_war": cs_parts[5] == "1",
+                    }
+                    if len(cs_parts) >= 7 and cs_parts[6]:
+                        cs_entry["civ_type"] = cs_parts[6]
+                    result["city_states"].append(cs_entry)
+        result["met_civs"] = []
+        if len(extra) >= 3 and extra[2]:
+            for row in filter(None, extra[2].split(";")):
+                cv_parts = row.split(",")
+                if len(cv_parts) >= 5:
+                    cv_entry = {
+                        "player_id": int(cv_parts[0]), "name": cv_parts[1], "leader": cv_parts[2],
+                        "at_war": cv_parts[3] == "1", "relationship": int(float(cv_parts[4])),
+                    }
+                    if len(cv_parts) >= 6 and cv_parts[5]:
+                        cv_entry["civ_type"] = cv_parts[5]
+                    if len(cv_parts) >= 7 and cv_parts[6]:
+                        cv_entry["leader_type"] = cv_parts[6]
+                    result["met_civs"].append(cv_entry)
+        if len(extra) >= 4 and extra[3]:
+            for row in filter(None, extra[3].split(";")):
+                cm = row.split(",")
+                if len(cm) >= 9 and cm[0] in result["cities"]:
+                    result["cities"][cm[0]].update({
+                        "name": cm[1], "turns_left": int(float(cm[2])),
+                        "food": float(cm[3]), "production": float(cm[4]),
+                        "science": float(cm[5]), "gold": float(cm[6]),
+                        "defense": int(float(cm[7])), "loyalty": float(cm[8]),
+                    })
+        result["available_governments"] = extra[4].split(",") if len(extra) >= 5 and extra[4] else []
+        result["builder_tasks"] = []
+        if len(extra) >= 6 and extra[5]:
+            for row in filter(None, extra[5].split(";")):
+                bt = row.split(",", 5)
+                if len(bt) >= 6:
+                    can_here = [x for x in bt[4].split("/") if x]
+                    targets = []
+                    for t_raw in filter(None, bt[5].split("/")):
+                        tp = t_raw.split(":")
+                        if len(tp) >= 9:
+                            targets.append({
+                                "x": int(tp[0]),
+                                "y": int(tp[1]),
+                                "improvement": tp[2],
+                                "resource": tp[3] or None,
+                                "resource_name": tp[4] or None,
+                                "terrain": tp[5] or None,
+                                "feature": tp[6] or None,
+                                "distance": int(tp[7]),
+                                "priority": int(tp[8]),
+                            })
+                    result["builder_tasks"].append({
+                        "unit_id": int(bt[0]),
+                        "x": int(bt[1]),
+                        "y": int(bt[2]),
+                        "charges": int(float(bt[3])),
+                        "can_build_here": can_here,
+                        "nearby_targets": targets,
+                    })
+        # Extra[6]: Placement candidates (Wonders & Districts with verified legal coordinates)
+        result["placement_candidates"] = []
+        if len(extra) >= 7 and extra[6]:
+            for row in filter(None, extra[6].split(";")):
+                parts_c = row.split(",")
+                if len(parts_c) >= 2:
+                    cid = int(parts_c[0])
+                    items = []
+                    for item_raw in parts_c[1:]:
+                        ip = item_raw.split(":")
+                        if len(ip) >= 4:
+                            tiles = []
+                            for pair in filter(None, ip[3].split("/")):
+                                xy = pair.split("_")
+                                if len(xy) == 2:
+                                    tiles.append({"x": int(xy[0]), "y": int(xy[1])})
+                            if tiles:
+                                items.append({
+                                    "item": ip[0],
+                                    "kind": ip[1],
+                                    "turns": int(float(ip[2])) if ip[2] else 0,
+                                    "valid_tiles": tiles,
+                                })
+                    if items:
+                        result["placement_candidates"].append({"city_id": cid, "items": items})
+
+        # Extra[7]: Own districts, built world wonders, revealed natural wonders
+        result["city_districts"] = {}
+        result["built_wonders"] = []
+        result["natural_wonders"] = []
+        if len(extra) >= 8 and extra[7]:
+            sec = extra[7].split("~")
+            if len(sec) >= 1 and sec[0]:
+                for item in filter(None, sec[0].split(",")):
+                    cid_s, _, dists_s = item.partition(":")
+                    if cid_s and dists_s:
+                        result["city_districts"][cid_s] = [d for d in dists_s.split("/") if d]
+            if len(sec) >= 2 and sec[1]:
+                for item in filter(None, sec[1].split(",")):
+                    w_code, _, owner_s = item.partition(":")
+                    if w_code:
+                        result["built_wonders"].append({
+                            "wonder": w_code,
+                            "owner_player": int(owner_s) if owner_s.isdigit() else -1,
+                        })
+            if len(sec) >= 3 and sec[2]:
+                for item in filter(None, sec[2].split(",")):
+                    np_parts = item.split(":")
+                    if len(np_parts) == 3:
+                        result["natural_wonders"].append({
+                            "feature": np_parts[0],
+                            "x": int(np_parts[1]),
+                            "y": int(np_parts[2]),
+                        })
+
+        # Extra[8]: Deep diplomacy details, extra luxuries, all 7 strategic resources
+        result["diplomacy_details"] = []
+        result["extra_luxuries"] = {}
+        result["strategic_resources"] = {}
+        if len(extra) >= 9 and extra[8]:
+            dsec = extra[8].split("~")
+            if len(dsec) >= 1 and dsec[0]:
+                for row in filter(None, dsec[0].split(";")):
+                    dp = row.split(":", 9)
+                    if len(dp) >= 10:
+                        result["diplomacy_details"].append({
+                            "player_id": int(dp[0]),
+                            "civ_type": dp[1],
+                            "leader_type": dp[2],
+                            "available_actions": [a for a in dp[3].split("/") if a],
+                            "is_friend": dp[4] == "1",
+                            "has_delegation": dp[5] == "1",
+                            "has_embassy": dp[6] == "1",
+                            "gold": float(dp[7]) if dp[7] else 0.0,
+                            "gold_per_turn": float(dp[8]) if dp[8] else 0.0,
+                            "incoming_deal": dp[9] or None,
+                        })
+            if len(dsec) >= 2 and dsec[1]:
+                for item in filter(None, dsec[1].split(",")):
+                    rc, _, amt = item.partition("=")
+                    if rc and amt:
+                        result["extra_luxuries"][rc] = int(float(amt))
+            if len(dsec) >= 3 and dsec[2]:
+                for item in filter(None, dsec[2].split(",")):
+                    rc, _, vals = item.partition("=")
+                    if rc and vals:
+                        amt_s, _, per_s = vals.partition("_")
+                        result["strategic_resources"][rc] = {
+                            "amount": int(float(amt_s)) if amt_s else 0,
+                            "per_turn": float(per_s) if per_s else 0.0,
+                        }
+
+        # Extra[9]: Governors state
+        if len(extra) >= 10 and extra[9]:
+            gsec = extra[9].split("~")
+            pts = int(float(gsec[0])) if len(gsec) >= 1 and gsec[0] else 0
+            avail_app = [x for x in gsec[1].split(",") if x] if len(gsec) >= 2 and gsec[1] else []
+            appointed = []
+            if len(gsec) >= 3 and gsec[2]:
+                for row in filter(None, gsec[2].split(";")):
+                    gp = row.split(":")
+                    if len(gp) >= 5:
+                        appointed.append({
+                            "governor_type": gp[0],
+                            "city_id": int(gp[1]),
+                            "established": gp[2] == "1",
+                            "owned_promotions": [x for x in gp[3].split("/") if x],
+                            "available_promotions": [x for x in gp[4].split("/") if x],
+                        })
+            result["governors"] = {
+                "points_available": pts,
+                "available_to_appoint": avail_app,
+                "appointed": appointed,
+            }
+
+        # Extra[10]: Great People timeline & eligibility
+        result["great_people"] = []
+        if len(extra) >= 11 and extra[10]:
+            for row in filter(None, extra[10].split(";")):
+                gp_p = row.split(",")
+                if len(gp_p) >= 9:
+                    result["great_people"].append({
+                        "individual_id": int(gp_p[0]),
+                        "individual_type": gp_p[1],
+                        "class_type": gp_p[2],
+                        "can_recruit": gp_p[3] == "1",
+                        "can_reject": gp_p[4] == "1",
+                        "can_patronize_gold": gp_p[5] == "1",
+                        "gold_cost": int(float(gp_p[6])) if gp_p[6] else 0,
+                        "can_patronize_faith": gp_p[7] == "1",
+                        "faith_cost": int(float(gp_p[8])) if gp_p[8] else 0,
+                    })
+
+        # Extra[11]: Religion pantheon, Unit upgrades & promotions, Trade routes
+        result["unit_upgrades"] = []
+        result["unit_promotions"] = []
+        result["unit_experience"] = {}
+        if len(extra) >= 12 and extra[11]:
+            rsec = extra[11].split("~")
+            if len(rsec) >= 1 and rsec[0]:
+                can_p, _, pantheons_s = rsec[0].partition(":")
+                result["religion"] = {
+                    "can_choose_pantheon": can_p == "1",
+                    "available_pantheons": [x for x in pantheons_s.split("/") if x],
+                }
+            if len(rsec) >= 2 and rsec[1]:
+                for row in filter(None, rsec[1].split(";")):
+                    up = row.split(":")
+                    if len(up) >= 5:
+                        uid = int(up[0])
+                        if up[1] == "1" and up[2]:
+                            result["unit_upgrades"].append({
+                                "unit_id": uid,
+                                "to_type": up[2],
+                                "gold_cost": int(float(up[3])) if up[3] else 0,
+                            })
+                        experience = {
+                            field: int(float(value))
+                            for field, value in zip(("xp", "next_level_xp", "level"), up[5:8])
+                            if value
+                        }
+                        if experience:
+                            result["unit_experience"][str(uid)] = experience
+                        promos = [x for x in up[4].split("/") if x]
+                        if promos:
+                            result["unit_promotions"].append({
+                                "unit_id": uid,
+                                "available_promotions": promos,
+                            })
+            if len(rsec) >= 3 and rsec[2]:
+                tp = rsec[2].split(":", 2)
+                if len(tp) >= 2:
+                    targets = []
+                    if len(tp) >= 3 and tp[2]:
+                        for t_raw in filter(None, tp[2].split("/")):
+                            t_parts = t_raw.split("_")
+                            if len(t_parts) == 4:
+                                targets.append({
+                                    "city_id": int(t_parts[0]),
+                                    "x": int(t_parts[1]),
+                                    "y": int(t_parts[2]),
+                                    "owner": int(t_parts[3]),
+                                })
+                    result["trade"] = {
+                        "used": int(float(tp[0])) if tp[0] else 0,
+                        "capacity": int(float(tp[1])) if tp[1] else 0,
+                        "targets": targets,
+                    }
+        result["settler_sites"] = []
+        if len(extra) >= 13 and extra[12]:
+            for row in filter(None, extra[12].split(";")):
+                fields = row.split(",")
+                if len(fields) == 6:
+                    result["settler_sites"].append({"unit_id": int(fields[0]), "x": int(fields[1]),
+                        "y": int(fields[2]), "distance": int(fields[3]), "score": int(fields[4]),
+                        "fresh_water": fields[5] == "true"})
+        if len(extra) >= 14 and extra[13]:
+            mp = extra[13].split("~")
+            if len(mp) >= 14:
+                modes = []
+                for entry in filter(None, mp[13].split(";")):
+                    mid, _, mname = entry.partition(":")
+                    if mid:
+                        modes.append({"id": mid, "name": mname or mid})
+                result["match_meta"] = {
+                    "ruleset": mp[0] or None,
+                    "civilization_type": mp[1] or None,
+                    "civilization_name": mp[2] or None,
+                    "leader_type": mp[3] or None,
+                    "leader_name": mp[4] or None,
+                    "difficulty_type": mp[5] or None,
+                    "difficulty_name": mp[6] or None,
+                    "game_speed_type": mp[7] or None,
+                    "game_speed_name": mp[8] or None,
+                    "map_script": mp[9] or None,
+                    "map_name": mp[10] or None,
+                    "map_size_type": mp[11] or None,
+                    "map_size_name": mp[12] or None,
+                    "game_modes": modes,
+                }
+                if mp[0]:
+                    result["ruleset"] = mp[0]
+                result["game_modes"] = modes
+        result["unit_actions"] = {}
+        if len(extra) >= 15 and extra[14]:
+            for row in filter(None, extra[14].split(";")):
+                uid_s, _, acts_s = row.partition(":")
+                if uid_s:
+                    result["unit_actions"][uid_s] = [a for a in acts_s.split(",") if a]
+        elif result["ready_unit"] is not None:
+            result["unit_actions"][str(result["ready_unit"])] = list(result["ready_unit_actions"])
+        if len(extra) >= 18:
+            result["dedications"] = {
+                "remaining": int(extra[15]),
+                "choices": [dict(zip(("item", "name"), row.split("~", 1)))
+                            for row in filter(None, extra[16].split(";"))],
+                "active": list(filter(None, extra[17].split(","))),
+            }
+        if len(extra) >= 19 and extra[18]:
+            prerequisites = result["tech_prerequisites"] = {}
+            for row in extra[18].split(";"):
+                tech, prereq = row.split(":", 1)
+                prerequisites.setdefault(tech, []).append(prereq)
+        if dialogue:
+            sid, other, kind, subtype, serial, choices = dialogue.split(",", 5)
+            result["dialogue"] = {"id": int(sid), "other": int(other), "type": kind, "phase": subtype,
+                                  "serial": int(serial), "choices": choices.split(",") if choices else []}
+        if len(extra) >= 21:
+            result["purchase_options"] = {}
+            for row in filter(None, extra[19].split(";")):
+                city, item, currency, cost = row.split(",")
+                result["purchase_options"].setdefault(city, []).append({
+                    "item": item, "currency": currency, "cost": float(cost),
+                })
+            if extra[20]:
+                result["city_buildings"] = {}
+                for row in extra[20].split(";"):
+                    city, *items = row.split(",")
+                    result["city_buildings"][city] = items
+        result["active_wonder_sites"] = []
+        if len(extra) >= 22 and extra[21]:
+            for row in filter(None, extra[21].split(";")):
+                wp = row.split(":")
+                if len(wp) == 4:
+                    result["active_wonder_sites"].append({
+                        "city_id": int(wp[0]), "item": wp[1], "x": int(wp[2]), "y": int(wp[3]),
+                    })
+        if len(extra) >= 23 and extra[22]:
+            mi = extra[22].split(",")
+            if len(mi) >= 3:
+                result["map_info"] = {
+                    "width": int(mi[0]), "height": int(mi[1]), "wrap_x": mi[2] == "1",
+                }
+        return result
+
+    def inspect_map(self, game):
+        values = {"expectedPlayer": game["player"], "expectedTurn": game["turn"],
+                  "expectedToken": game["control_token"], "options": {"allow_inactive": True}}
+        declarations = "\n".join(f"local {name} = {lua_literal(value)}" for name, value in values.items())
+        with self.lock:
+            outcome = self.tuner.run("\n".join((declarations, GUARD, MAP_INSPECT)), timeout=12.0)
+        status, _, payload = outcome.partition("|")
+        if status != "map":
+            return {"error": payload or status,
+                    "transition": outcome == "blocked|The loaded game or turn changed"}
+        parts = payload.split("|")
+        if len(parts) < 8:
+            return {"error": "Malformed map snapshot payload"}
+        width_s, height_s, wrap_s, player_s, players_s, tiles_s, cities_s, units_s = parts[:8]
+
+        players = []
+        for row in filter(None, players_s.split(";")):
+            fields = row.split(",", 7)
+            if len(fields) >= 8:
+                players.append({
+                    "id": int(fields[0]),
+                    "kind": fields[1],
+                    "relation": fields[2],
+                    "category": fields[3] or None,
+                    "name": fields[4],
+                    "leader": fields[5] or None,
+                    "primary_color": fields[6] or None,
+                    "secondary_color": fields[7] or None,
+                })
+
+        tiles = []
+        for row in filter(None, tiles_s.split(";")):
+            fields = row.split(",", 13)
+            if len(fields) < 4:
+                continue
+            while len(fields) < 14:
+                fields.append("")
+            tile = {
+                "x": int(fields[0]),
+                "y": int(fields[1]),
+                "v": int(fields[2]),
+                "t": fields[3],
+            }
+            if fields[4]:
+                tile["f"] = fields[4]
+            if fields[5]:
+                tile["rv"] = int(fields[5])
+            if fields[6]:
+                tile["ow"] = int(fields[6])
+            if fields[7]:
+                res_code, _, res_cls = fields[7].partition(":")
+                tile["rs"] = res_code
+                if res_cls:
+                    tile["rc"] = res_cls
+            if fields[8]:
+                if fields[8].endswith("!"):
+                    tile["im"] = fields[8][:-1]
+                    tile["ip"] = True
+                else:
+                    tile["im"] = fields[8]
+            if fields[9]:
+                tile["di"] = fields[9]
+            if fields[10]:
+                tile["wo"] = fields[10]
+            if fields[11]:
+                tile["rd"] = int(fields[11])
+            if fields[12] == "1":
+                tile["fw"] = True
+            if fields[13]:
+                yp = fields[13].split(".")
+                if len(yp) == 6:
+                    tile["ylds"] = [int(v) for v in yp]
+            tiles.append(tile)
+
+        cities = []
+        for row in filter(None, cities_s.split(";")):
+            fields = row.split(",", 9)
+            if len(fields) >= 10:
+                cities.append({
+                    "owner": int(fields[0]),
+                    "id": int(fields[1]),
+                    "name": fields[2],
+                    "x": int(fields[3]),
+                    "y": int(fields[4]),
+                    "population": int(fields[5]),
+                    "is_capital": fields[6] == "1",
+                    "defense": int(fields[7]),
+                    "hp_pct": int(fields[8]),
+                    "walls_pct": int(fields[9]),
+                })
+
+        units = []
+        for row in filter(None, units_s.split(";")):
+            fields = row.split(",", 8)
+            if len(fields) >= 9:
+                units.append({
+                    "owner": int(fields[0]),
+                    "id": int(fields[1]),
+                    "type": fields[2],
+                    "name": fields[3],
+                    "x": int(fields[4]),
+                    "y": int(fields[5]),
+                    "hp": int(fields[6]),
+                    "moves": int(fields[7]),
+                    "formation": fields[8],
+                })
+
+        return {
+            "width": int(width_s),
+            "height": int(height_s),
+            "wrap_x": wrap_s == "1",
+            "player": int(player_s),
+            "players": players,
+            "tiles": tiles,
+            "cities": cities,
+            "units": units,
+        }
+
+    def status(self):
+        with self.lock:
+            status = self.get_state()
+            game = status.get("game") or {}
+            result = {"ready": False, "session": game.get("session"), "turn": game.get("turn")}
+            try:
+                outcome = self.tuner.run("local probe = true\n" + GUARD)
+            except (OSError, TunerScriptError) as error:
+                return {**result, "detail": str(error)}
+        state, _, rest = outcome.partition("|")
+        if state != "ready":
+            return {**result, "detail": rest}
+        live_turn, live_player, token = rest.split("|", 2)
+        ready = (status.get("connection") == "connected" and bool(token)
+                 and game.get("control_token") == token and str(game.get("turn")) == live_turn
+                 and str(game.get("player")) == live_player)
+        return {**result, "ready": ready,
+                "detail": "Game is ready" if ready else "Waiting for a current mod snapshot with a control token"}
+
+    def execute(self, name, parameters, session, turn, request_id, check_only, *, settle_only=False):
+        action = ACTIONS.get(name)
+        if action is None:
+            raise ValueError("Unknown action; see list_game_actions")
+        if settle_only and (name != "end_turn" or check_only):
+            raise ValueError("settle_only requires an already submitted end_turn request")
+        validate(action, parameters)
+        with self.lock:
+            state = self.get_state()
+            game = state.get("game") or {}
+            if (state.get("connection") != "connected" or not game.get("control_token")
+                    or session != game.get("session") or turn != game.get("turn")):
+                return {"status": "blocked", "detail": "The requested session and turn need a current mod snapshot",
+                        "request_id": request_id}
+            try:
+                if settle_only:
+                    guard = game_script(action, parameters, game, request_id, check_only, settle_only=True)
+                    status, _, detail = self.tuner.run(guard).partition("|")
+                    if status != "ready":
+                        return {"status": status, "detail": detail or None, "request_id": request_id}
+                    return {"status": "settling", "request_id": request_id,
+                            "dismissed_popups": self.tuner.dismiss_info_popups()}
+                dismissed = []
+                if name == "end_turn" and not check_only and hasattr(self.tuner, "dismiss_info_popups"):
+                    dismissed = self.tuner.dismiss_info_popups()
+                    if dismissed:
+                        time.sleep(0.25)
+                outcome = self.tuner.run(game_script(action, parameters, game, request_id, check_only))
+            except (OSError, TunerScriptError) as error:
+                return {"status": "unknown", "detail": f"{error}. Read state before retrying; reuse request_id.",
+                        "request_id": request_id}
+            status, _, detail = outcome.partition("|")
+            if (name == "end_turn" and dismissed and status == "blocked"
+                    and detail in ("The local player's turn is not active", "The loaded game or turn changed")):
+                return {"status": "submitted", "detail": None, "request_id": request_id}
+            return {"status": status, "detail": detail or None, "request_id": request_id}

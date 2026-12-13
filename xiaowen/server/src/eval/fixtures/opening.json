@@ -1,0 +1,696 @@
+[
+  {
+    "turn": 14,
+    "units": [
+      {
+        "id": 131073,
+        "x": 9,
+        "y": 28,
+        "damage": 0,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 196608,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 27,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      },
+      {
+        "id": 1966108,
+        "x": 11,
+        "y": 28,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 196608
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 15,
+    "units": [
+      {
+        "id": 131073,
+        "x": 9,
+        "y": 28,
+        "damage": 14,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 196608,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 1966108,
+        "x": 10,
+        "y": 28,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 45,
+        "distance_to_own_city": 3
+      },
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 27,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "melee_attack",
+        "parameters": {
+          "x": 10,
+          "y": 28,
+          "unit_id": 131073
+        }
+      },
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 196608
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 16,
+    "units": [
+      {
+        "id": 131073,
+        "x": 9,
+        "y": 28,
+        "damage": 53,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 196608,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 27,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      },
+      {
+        "id": 2162719,
+        "x": 11,
+        "y": 28,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "fortify_unit",
+        "parameters": {
+          "unit_id": 131073
+        }
+      },
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 196608
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 17,
+    "units": [
+      {
+        "id": 131073,
+        "x": 9,
+        "y": 28,
+        "damage": 67,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 196608,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 2162719,
+        "x": 10,
+        "y": 28,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 38,
+        "distance_to_own_city": 3
+      },
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 27,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "melee_attack",
+        "parameters": {
+          "x": 10,
+          "y": 28,
+          "unit_id": 131073
+        }
+      },
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 196608
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 18,
+    "units": [
+      {
+        "id": 196608,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      },
+      {
+        "id": 262145,
+        "x": 8,
+        "y": 31,
+        "damage": 0,
+        "type": "UNIT_WARRIOR"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 2162719,
+        "x": 9,
+        "y": 28,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 97,
+        "distance_to_own_city": 3
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "set_production",
+        "parameters": {
+          "item": "BUILDING_MONUMENT",
+          "city_id": 65536
+        }
+      },
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 196608
+        }
+      },
+      {
+        "action_code": "fortify_unit",
+        "parameters": {
+          "unit_id": 262145
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 19,
+    "units": [
+      {
+        "id": 262145,
+        "x": 8,
+        "y": 31,
+        "damage": 0,
+        "type": "UNIT_WARRIOR"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 2162719,
+        "x": 9,
+        "y": 30,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 97,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 3014699,
+        "x": 9,
+        "y": 30,
+        "type": "UNIT_BUILDER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "melee_attack",
+        "parameters": {
+          "x": 9,
+          "y": 30,
+          "unit_id": 262145
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 20,
+    "units": [
+      {
+        "id": 262145,
+        "x": 9,
+        "y": 30,
+        "damage": 21,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 327680,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [],
+    "steps": [
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 327680
+        }
+      },
+      {
+        "action_code": "explore",
+        "parameters": {
+          "unit_id": 262145
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 21,
+    "units": [
+      {
+        "id": 262145,
+        "x": 9,
+        "y": 28,
+        "damage": 40,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 327680,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 3080236,
+        "x": 10,
+        "y": 28,
+        "type": "UNIT_SLINGER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 3
+      },
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 27,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "melee_attack",
+        "parameters": {
+          "x": 10,
+          "y": 28,
+          "unit_id": 262145
+        }
+      },
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 327680
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 22,
+    "units": [
+      {
+        "id": 262145,
+        "x": 9,
+        "y": 28,
+        "damage": 77,
+        "type": "UNIT_WARRIOR"
+      },
+      {
+        "id": 327680,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 3080236,
+        "x": 10,
+        "y": 28,
+        "type": "UNIT_SLINGER",
+        "owner": 63,
+        "damage": 47,
+        "distance_to_own_city": 3
+      },
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 27,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      },
+      {
+        "id": 3276833,
+        "x": 11,
+        "y": 28,
+        "type": "UNIT_WARRIOR",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 4
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "melee_attack",
+        "parameters": {
+          "x": 10,
+          "y": 28,
+          "unit_id": 262145
+        }
+      },
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 327680
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 23,
+    "units": [
+      {
+        "id": 327680,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 327684,
+        "x": 10,
+        "y": 28,
+        "type": "UNIT_SPEARMAN",
+        "owner": 63,
+        "damage": 27,
+        "distance_to_own_city": 3
+      },
+      {
+        "id": 2555940,
+        "x": 8,
+        "y": 34,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 3
+      },
+      {
+        "id": 3145771,
+        "x": 7,
+        "y": 34,
+        "type": "UNIT_BARBARIAN_HORSE_ARCHER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 3
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 327680
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 24,
+    "units": [
+      {
+        "id": 327680,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 2555940,
+        "x": 8,
+        "y": 32,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 3145771,
+        "x": 7,
+        "y": 31,
+        "type": "UNIT_BARBARIAN_HORSE_ARCHER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 2883625,
+        "x": 9,
+        "y": 33,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 80,
+        "distance_to_own_city": 2
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 327680
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 25,
+    "units": [
+      {
+        "id": 327680,
+        "x": 9,
+        "y": 30,
+        "damage": 0,
+        "type": "UNIT_BUILDER"
+      }
+    ],
+    "enemies": [
+      {
+        "id": 2555940,
+        "x": 8,
+        "y": 30,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 3145771,
+        "x": 7,
+        "y": 31,
+        "type": "UNIT_BARBARIAN_HORSE_ARCHER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 2883625,
+        "x": 9,
+        "y": 33,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 80,
+        "distance_to_own_city": 2
+      }
+    ],
+    "steps": [
+      {
+        "action_code": "skip_unit",
+        "parameters": {
+          "unit_id": 327680
+        }
+      },
+      {
+        "action_code": "end_turn",
+        "parameters": {}
+      }
+    ]
+  },
+  {
+    "turn": 26,
+    "units": [],
+    "enemies": [
+      {
+        "id": 2555940,
+        "x": 9,
+        "y": 30,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 3145771,
+        "x": 7,
+        "y": 31,
+        "type": "UNIT_BARBARIAN_HORSE_ARCHER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 3932162,
+        "x": 9,
+        "y": 30,
+        "type": "UNIT_BUILDER",
+        "owner": 63,
+        "damage": 0,
+        "distance_to_own_city": 1
+      },
+      {
+        "id": 2883625,
+        "x": 9,
+        "y": 33,
+        "type": "UNIT_BARBARIAN_HORSEMAN",
+        "owner": 63,
+        "damage": 80,
+        "distance_to_own_city": 2
+      }
+    ],
+    "steps": []
+  }
+]

@@ -1,0 +1,1073 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import {
+  ArrowRight,
+  BookOpen,
+  Bot,
+  Brain,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Clock,
+  Layers,
+  Loader2,
+  MapPin,
+  MessageSquare,
+  RefreshCw,
+  Send,
+  Sparkles,
+  Terminal,
+  User,
+  Wrench,
+  Zap,
+} from 'lucide-react'
+import { BRAND, EXECUTION_STATUS_LABEL } from '../../content'
+import { formatContextPct, formatDurationMs, formatTokenCount } from '../../lib/chart'
+import type { LiveStreamSnapshot, ThinkingStep, TurnContextUsage, UnitFinalAction } from '../../types'
+
+interface ThinkingChainPanelProps {
+  turnNumber: number
+  thinkingDurationMs: number
+  modelPreset?: string
+  contextUsage?: TurnContextUsage | Record<string, never>
+  steps: ThinkingStep[]
+  unitFinalActions: UnitFinalAction[]
+  showToolPayloadsByDefault: boolean
+  liveStream?: LiveStreamSnapshot | null
+  runningNextStep?: boolean
+  chatSubmitting?: 'ask' | 'rethink' | null
+  onRunNextStep?: () => Promise<void>
+  onChatTurn?: (message: string, mode: 'ask' | 'rethink') => Promise<void>
+}
+
+const RISK_KEYWORDS = [
+  '解析失败',
+  '未核验',
+  '高威胁',
+  '严禁',
+  '禁止',
+  '阻塞',
+  '受阻',
+  '警告',
+  '拦截',
+  '失败',
+  '被掠夺',
+  '突袭战争',
+  '宣战',
+  '敌对',
+  '反叛',
+  '溢出浪费',
+]
+
+const CORE_DOMAIN_KEYWORDS = [
+  '世界奇观',
+  '自然奇观',
+  '专业区域',
+  '相邻加成',
+  '市政广场',
+  '商业中心',
+  '剧院广场',
+  '工业区',
+  '宇航中心',
+  '学院',
+  '圣地',
+  '港口',
+  '尤里卡',
+  '鼓舞',
+  '代表团',
+  '宣布友谊',
+  '开放边界',
+  '外交报价',
+  '外交弹窗',
+  '大使馆',
+  '宗主国',
+  '城邦',
+  '万神殿',
+  '总督',
+  '伟人',
+  '招募',
+  '晋升',
+  '升级',
+  '开拓者',
+  '建造者',
+  '剑客',
+  '弓箭手',
+  '科技胜利',
+  '文化胜利',
+  '征服胜利',
+  '外交胜利',
+  '宗教胜利',
+  '黄金时代',
+  '黑暗时代',
+]
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function buildHighlightMatcher(dynamicTerms: string[]): {
+  regex: RegExp
+  riskSet: Set<string>
+  dynamicSet: Set<string>
+} {
+  const cleanedDynamic = Array.from(
+    new Set(
+      dynamicTerms
+        .map((t) => t.split('（')[0].split(' · ').pop()?.trim() || t.trim())
+        .filter((t) => t.length >= 2 && t.length <= 16)
+    )
+  )
+  const riskSet = new Set(RISK_KEYWORDS)
+  const dynamicSet = new Set(cleanedDynamic)
+
+  const wordList = Array.from(
+    new Set([...RISK_KEYWORDS, ...cleanedDynamic, ...CORE_DOMAIN_KEYWORDS])
+  ).sort((a, b) => b.length - a.length)
+
+  const wordsPattern = wordList.map(escapeRegExp).join('|')
+  const pattern = [
+    // 1. Markdown bold **...**
+    '\\*\\*[^*\\n]{1,48}\\*\\*',
+    // 2. Section header 【...】
+    '【[^】\\n]{1,28}】',
+    // 3. Coordinates (x, y)
+    '\\(\\d{1,3}\\s*,\\s*\\d{1,3}\\)',
+    // 4. Native Civ6 enum tokens (UNIT_*, TECH_*, BUILDING_*, etc.)
+    '\\b(?:UNIT|TECH|CIVIC|BUILDING|DISTRICT|POLICY|GOVERNMENT|IMPROVEMENT|RESOURCE|GOVERNOR|BELIEF|GREAT_PERSON|FEATURE)_[A-Z0-9_]+\\b',
+    // 5. Turn & metric values (T42, +15%, -40%, 110 金币, 20 铁, 战力 36)
+    '(?:\\bT\\d{1,3}\\b|[+\\-]\\d+(?:\\.\\d+)?%|\\d+(?:\\.\\d+)?\\s*(?:金币|金|铁|马|硝石|煤|石油|铝|铀|锤|生产力|科技值|文化值|信仰值|战力|战斗力|回合|使者|人口|住房|宜居度))',
+    // 6. Risk, dynamic wiki entities, and core domain terms
+    ...(wordsPattern ? [wordsPattern] : []),
+  ].join('|')
+
+  return {
+    regex: new RegExp(`(${pattern})`, 'g'),
+    riskSet,
+    dynamicSet,
+  }
+}
+
+function extractKeyTagsFromText(text: string, dynamicTerms: string[]): Array<{ label: string; tone: 'lime' | 'amber' | 'sky' }> {
+  const { regex, riskSet, dynamicSet } = buildHighlightMatcher(dynamicTerms)
+  const seen = new Set<string>()
+  const tags: Array<{ label: string; tone: 'lime' | 'amber' | 'sky' }> = []
+  let match: RegExpExecArray | null
+  while ((match = regex.exec(text)) !== null) {
+    const raw = match[0]
+    const clean = raw.replace(/^\*\*|\*\*$/g, '').replace(/^【|】$/g, '').trim()
+    if (!clean || seen.has(clean)) continue
+    seen.add(clean)
+    if (riskSet.has(clean)) {
+      tags.push({ label: clean, tone: 'amber' })
+    } else if (/^\(\d/.test(clean) || /^T\d/.test(clean) || /[+\-]\d/.test(clean)) {
+      tags.push({ label: clean, tone: 'lime' })
+    } else if (dynamicSet.has(clean) || CORE_DOMAIN_KEYWORDS.includes(clean)) {
+      tags.push({ label: clean, tone: 'sky' })
+    }
+    if (tags.length >= 6) break
+  }
+  return tags
+}
+
+function HighlightedThoughtText({
+  text,
+  dynamicTerms,
+}: {
+  text: string
+  dynamicTerms: string[]
+}) {
+  const matcher = useMemo(() => buildHighlightMatcher(dynamicTerms), [dynamicTerms])
+  const parts = useMemo(() => text.split(matcher.regex), [text, matcher])
+
+  return (
+    <>
+      {parts.map((part, idx) => {
+        if (!part) return null
+        // Even indices are plain text when split by a single capturing group
+        if (idx % 2 === 0) {
+          return <span key={idx}>{part}</span>
+        }
+        if (part.startsWith('**') && part.endsWith('**')) {
+          return (
+            <strong key={idx} className="font-semibold text-text">
+              {part.slice(2, -2)}
+            </strong>
+          )
+        }
+        if (part.startsWith('【') && part.endsWith('】')) {
+          return (
+            <span
+              key={idx}
+              className="mx-0.5 inline-block rounded-[5px] bg-[rgba(198,255,61,0.14)] px-1.5 py-0.5 text-[12px] font-semibold text-lime"
+            >
+              {part}
+            </span>
+          )
+        }
+        if (matcher.riskSet.has(part)) {
+          return (
+            <span
+              key={idx}
+              className="mx-0.5 inline-block rounded-[4px] bg-[rgba(255,181,71,0.16)] px-1 text-[12px] font-semibold text-amber"
+            >
+              {part}
+            </span>
+          )
+        }
+        if (/^\(\d/.test(part) || /^(?:UNIT|TECH|CIVIC|BUILDING|DISTRICT|POLICY|GOVERNMENT|IMPROVEMENT|RESOURCE|GOVERNOR|BELIEF|GREAT_PERSON|FEATURE)_/.test(part)) {
+          return (
+            <span
+              key={idx}
+              className="mx-0.5 inline-block rounded-[4px] border border-[rgba(198,255,61,0.28)] bg-[rgba(198,255,61,0.08)] px-1 font-mono text-[11.5px] font-medium text-lime"
+            >
+              {part}
+            </span>
+          )
+        }
+        if (/^T\d/.test(part) || /^[+\-]?\d/.test(part)) {
+          return (
+            <span
+              key={idx}
+              className="font-mono font-semibold text-lime"
+            >
+              {part}
+            </span>
+          )
+        }
+        if (matcher.dynamicSet.has(part)) {
+          return (
+            <span
+              key={idx}
+              className="mx-0.5 inline-block rounded-[4px] bg-[rgba(125,211,252,0.14)] px-1 font-medium text-sky-300"
+            >
+              {part}
+            </span>
+          )
+        }
+        return (
+          <span
+            key={idx}
+            className="font-medium text-lime/95 underline decoration-lime/35 underline-offset-2"
+          >
+            {part}
+          </span>
+        )
+      })}
+    </>
+  )
+}
+
+function ThoughtStepCard({
+  step,
+  dynamicTerms,
+  defaultOpen = false,
+}: {
+  step: ThinkingStep
+  dynamicTerms: string[]
+  defaultOpen?: boolean
+}) {
+  const [open, setOpen] = useState(defaultOpen)
+  const keyTags = useMemo(
+    () => (step.content ? extractKeyTagsFromText(step.content, dynamicTerms) : []),
+    [step.content, dynamicTerms]
+  )
+
+  return (
+    <div className="rounded-[12px] border border-line bg-ink/80">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+      >
+        <div className="min-w-0 flex-1">
+          <div className="flex items-center gap-2">
+            <Brain className="h-4 w-4 shrink-0 text-lime" strokeWidth={1.75} />
+            <span className="truncate text-[13px] font-medium text-text/90">
+              {step.title || `Thought for ${formatDurationMs(step.duration_ms || 0)}`}
+            </span>
+          </div>
+          {!open && keyTags.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1 pl-6">
+              {keyTags.map((tag) => (
+                <span
+                  key={tag.label}
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                    tag.tone === 'amber'
+                      ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                      : tag.tone === 'sky'
+                      ? 'bg-[rgba(125,211,252,0.14)] text-sky-300'
+                      : 'bg-[rgba(198,255,61,0.12)] text-lime'
+                  }`}
+                >
+                  {tag.label}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+        {open ? (
+          <ChevronDown className="h-4 w-4 shrink-0 text-faint" />
+        ) : (
+          <ChevronRight className="h-4 w-4 shrink-0 text-faint" />
+        )}
+      </button>
+      {open && step.content && (
+        <div className="border-t border-line px-3.5 py-3 text-[13px] leading-relaxed text-text/90 whitespace-pre-line">
+          <HighlightedThoughtText text={step.content} dynamicTerms={dynamicTerms} />
+        </div>
+      )}
+    </div>
+  )
+}
+
+interface MatchedStrategyRef {
+  id: string
+  title: string
+}
+
+interface MatchedLessonRef {
+  id: string
+  title: string
+  category?: string
+  status?: string
+  applied?: boolean
+}
+
+function extractMatchedRefs(
+  step: ThinkingStep,
+  allSteps: ThinkingStep[],
+  stepIndex: number
+): { strategies: MatchedStrategyRef[]; lessons: MatchedLessonRef[] } {
+  const payload = step.payload || {}
+  let strategies: MatchedStrategyRef[] = Array.isArray(payload.matched_strategies)
+    ? (payload.matched_strategies as Array<Record<string, unknown>>)
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => {
+          const id = String(item.id || '')
+          return { id, title: String(item.title || id) }
+        })
+        .filter((item) => item.id || item.title)
+    : []
+  let lessons: MatchedLessonRef[] = Array.isArray(payload.matched_lessons)
+    ? (payload.matched_lessons as Array<Record<string, unknown>>)
+        .filter((item) => item && typeof item === 'object')
+        .map((item) => {
+          const id = String(item.id || item.rule || '')
+          return {
+            id,
+            title: String(item.title || id),
+            category: item.category ? String(item.category) : undefined,
+            status: item.status ? String(item.status) : undefined,
+            applied: Boolean(item.applied),
+          }
+        })
+        .filter((item) => item.id || item.title)
+    : []
+
+  const hasExplicitStrategies = Array.isArray(payload.matched_strategies)
+  const hasExplicitLessons = Array.isArray(payload.matched_lessons)
+
+  if (!hasExplicitStrategies || !hasExplicitLessons) {
+    for (let i = stepIndex - 1; i >= 0; i--) {
+      const s = allSteps[i]
+      const p = (s.payload || {}) as Record<string, unknown>
+      if (!hasExplicitStrategies && strategies.length === 0 && s.tool_name === 'select_turn_strategies') {
+        const ids = Array.isArray(p.ids) ? p.ids.map(String) : []
+        const titles = Array.isArray(p.titles) ? p.titles.map(String) : []
+        strategies = ids.map((id, idx) => ({ id, title: titles[idx] || id }))
+      }
+      if (!hasExplicitLessons && lessons.length === 0 && s.tool_name === 'review_turn_memory') {
+        const appliedIds = new Set(Array.isArray(p.appliedLessons) ? p.appliedLessons.map(String) : [])
+        const rawLessons = Array.isArray(p.lessons) ? p.lessons : []
+        lessons = rawLessons
+          .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
+          .map((item) => {
+            const id = String(item.rule || item.id || '')
+            return {
+              id,
+              title: String(item.title || id),
+              category: item.category ? String(item.category) : undefined,
+              status: item.status ? String(item.status) : undefined,
+              applied: appliedIds.has(id),
+            }
+          })
+      }
+      if ((hasExplicitStrategies || strategies.length > 0) && (hasExplicitLessons || lessons.length > 0)) {
+        break
+      }
+    }
+  }
+
+  return { strategies, lessons }
+}
+
+function MatchedRefsBlock({
+  strategies,
+  lessons,
+}: {
+  strategies: MatchedStrategyRef[]
+  lessons: MatchedLessonRef[]
+}) {
+  if (strategies.length === 0 && lessons.length === 0) return null
+  const appliedCount = lessons.filter((l) => l.applied).length
+  return (
+    <div className="mt-2.5 space-y-1.5 border-t border-line/70 pt-2.5">
+      {strategies.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-faint">命中策略（{strategies.length}）：</span>
+          {strategies.map((s) => (
+            <span
+              key={s.id}
+              title={s.id}
+              className="rounded-md border border-[rgba(198,255,61,0.28)] bg-[rgba(198,255,61,0.08)] px-2 py-0.5 text-[11px] text-lime"
+            >
+              {s.title}
+            </span>
+          ))}
+        </div>
+      )}
+      {lessons.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-[11px] font-medium text-faint">
+            命中经验（{lessons.length}
+            {appliedCount > 0 ? ` · 引用 ${appliedCount}` : ''}）：
+          </span>
+          {lessons.map((l) => (
+            <span
+              key={l.id}
+              title={`${l.title}${l.applied ? '（已被行动步骤引用）' : '（本回合参考）'}`}
+              className={
+                l.applied
+                  ? 'rounded-md border border-[rgba(255,181,71,0.42)] bg-[rgba(255,181,71,0.12)] px-2 py-0.5 text-[11px] font-medium text-amber'
+                  : 'rounded-md border border-[rgba(125,211,252,0.28)] bg-[rgba(125,211,252,0.08)] px-2 py-0.5 text-[11px] text-sky-300'
+              }
+            >
+              {l.title}
+              {l.applied ? ' · 已引用' : ''}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function ToolCallStepCard({
+  step,
+  defaultExpanded,
+}: {
+  step: ThinkingStep
+  defaultExpanded: boolean
+}) {
+  const [expanded, setExpanded] = useState(defaultExpanded)
+  const isWarning = step.status === 'warning'
+  const isWikiTool = step.tool_name === 'retrieve_civ6_knowledge'
+  const matchedTitles = Array.isArray(step.payload?.matched_titles)
+    ? (step.payload?.matched_titles as string[])
+    : []
+
+  return (
+    <div
+      className={`rounded-[12px] border p-3.5 ${
+        isWarning
+          ? 'border-[rgba(255,181,71,0.35)] bg-[rgba(255,181,71,0.05)]'
+          : isWikiTool
+          ? 'border-[rgba(125,211,252,0.32)] bg-[rgba(125,211,252,0.05)]'
+          : 'border-line bg-raised/50'
+      }`}
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <div
+            className={`flex h-6 w-6 items-center justify-center rounded-[7px] ${
+              isWarning
+                ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                : isWikiTool
+                ? 'bg-[rgba(125,211,252,0.16)] text-sky-300'
+                : 'bg-panel text-lime'
+            }`}
+          >
+            {isWikiTool ? (
+              <BookOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+            ) : (
+              <Wrench className="h-3.5 w-3.5" strokeWidth={1.75} />
+            )}
+          </div>
+          <span className="font-mono text-[12px] font-medium text-text">
+            {isWikiTool ? '官方百科自动检索' : step.tool_name || 'tool_call'}
+          </span>
+          <span
+            className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+              isWarning
+                ? 'bg-[rgba(255,181,71,0.15)] text-amber'
+                : isWikiTool
+                ? 'bg-[rgba(125,211,252,0.15)] text-sky-300'
+                : 'bg-[rgba(198,255,61,0.12)] text-lime'
+            }`}
+          >
+            {isWikiTool ? `命中 ${matchedTitles.length} 条` : step.status || 'ok'}
+          </span>
+        </div>
+
+        {step.payload && (
+          <button
+            type="button"
+            onClick={() => setExpanded((v) => !v)}
+            className="text-[11px] text-muted hover:text-lime"
+          >
+            {expanded ? '收起载荷' : '查看载荷 JSON'}
+          </button>
+        )}
+      </div>
+
+      {step.summary && <p className="mt-2 text-[12px] text-muted">{step.summary}</p>}
+
+      {isWikiTool && matchedTitles.length > 0 && (
+        <div className="mt-2 flex flex-wrap gap-1.5">
+          {matchedTitles.slice(0, 12).map((title) => (
+            <span
+              key={title}
+              className="rounded-md border border-[rgba(125,211,252,0.28)] bg-ink/80 px-2 py-0.5 text-[11px] text-sky-300"
+            >
+              {title}
+            </span>
+          ))}
+          {matchedTitles.length > 12 && (
+            <span className="rounded-md border border-line bg-ink/80 px-2 py-0.5 font-mono text-[10px] text-faint">
+              +{matchedTitles.length - 12} 条
+            </span>
+          )}
+        </div>
+      )}
+
+      {expanded && step.payload && (
+        <pre className="mt-2.5 overflow-x-auto rounded-[8px] border border-line bg-ink p-2.5 font-mono text-[11px] text-muted">
+          {JSON.stringify(step.payload, null, 2)}
+        </pre>
+      )}
+    </div>
+  )
+}
+
+export function ThinkingChainPanel({
+  turnNumber,
+  thinkingDurationMs,
+  modelPreset,
+  contextUsage,
+  steps,
+  unitFinalActions,
+  showToolPayloadsByDefault,
+  liveStream = null,
+  runningNextStep = false,
+  chatSubmitting = null,
+  onRunNextStep,
+  onChatTurn,
+}: ThinkingChainPanelProps) {
+  const [inputText, setInputText] = useState('')
+  const [liveExpanded, setLiveExpanded] = useState(true)
+  const liveScrollRef = useRef<HTMLDivElement | null>(null)
+  const pendingCount = unitFinalActions.filter((a) => a.execution_status === 'awaiting_confirm').length
+
+  const isStreamingHere = Boolean(liveStream?.active && liveStream.turnNumber === turnNumber)
+
+  // Collect dynamically retrieved official wiki entity titles from this turn's tool calls
+  const dynamicHighlightTerms = useMemo(() => {
+    const terms: string[] = []
+    for (const st of steps) {
+      if (st.role === 'tool_call' && st.tool_name === 'retrieve_civ6_knowledge') {
+        const titles = st.payload?.matched_titles
+        if (Array.isArray(titles)) {
+          for (const t of titles) {
+            if (typeof t === 'string') terms.push(t)
+          }
+        }
+      }
+    }
+    return terms
+  }, [steps])
+
+  const lastThoughtIdx = useMemo(() => {
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if (steps[i].role === 'thought') return i
+    }
+    return -1
+  }, [steps])
+
+  useEffect(() => {
+    if (isStreamingHere && liveScrollRef.current) {
+      liveScrollRef.current.scrollTop = liveScrollRef.current.scrollHeight
+    }
+  }, [isStreamingHere, liveStream?.reasoning, liveStream?.content])
+
+  const submitChat = async (mode: 'ask' | 'rethink') => {
+    const trimmed = inputText.trim()
+    if (!trimmed || !onChatTurn || chatSubmitting) return
+    setInputText('')
+    await onChatTurn(trimmed, mode)
+  }
+
+  return (
+    <div className="space-y-5">
+      {/* 1. COMPACT MULTI-COLUMN TURN ACTION STEPS + SINGLE "下一步" BUTTON */}
+      <section
+        className="rounded-[16px] border border-[rgba(198,255,61,0.4)] bg-panel p-5"
+        style={{
+          backgroundImage:
+            'radial-gradient(640px circle at 15% 0%, rgba(198,255,61,0.11), transparent 65%)',
+        }}
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-lime text-ink">
+              <Zap className="h-4 w-4" strokeWidth={2.2} />
+            </div>
+            <div>
+              <h3 className="font-display text-[16px] font-semibold text-text">
+                本回合待执行步骤（T{turnNumber}）
+              </h3>
+              <p className="text-[12px] text-muted">
+                按序并排展示 · 核对后点击「下一步」一次执行
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2.5">
+            <span className="rounded-full bg-[rgba(198,255,61,0.14)] px-3 py-1 font-mono text-[11px] font-semibold text-lime num">
+              共 {unitFinalActions.length} 步
+            </span>
+            {onRunNextStep && pendingCount > 0 && (
+              <button
+                type="button"
+                disabled={runningNextStep || Boolean(chatSubmitting)}
+                onClick={() => onRunNextStep()}
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] bg-lime px-4 text-[13px] font-semibold text-ink shadow-[0_0_20px_rgba(198,255,61,0.28)] transition-opacity hover:opacity-90 disabled:opacity-50"
+              >
+                <span>{runningNextStep ? '正在执行...' : '下一步'}</span>
+                <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="mt-4">
+          {unitFinalActions.length === 0 ? (
+            <div className="rounded-[12px] border border-line bg-ink/70 px-4 py-4 text-center text-[13px] text-muted">
+              当前暂无待执行步骤，点击右上角「重新思考」或在下方输入框下达指令。
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+              {unitFinalActions.map((act, index) => {
+                const isCritical = act.urgency === 'critical'
+                const isHigh = act.urgency === 'high'
+                const borderAccent = isCritical
+                  ? 'border-t-2 border-t-amber border-[rgba(255,181,71,0.4)]'
+                  : 'border-t-2 border-t-lime border-[rgba(198,255,61,0.3)]'
+                const statusClass =
+                  act.execution_status === 'confirmed'
+                    ? 'bg-[rgba(198,255,61,0.14)] text-lime'
+                    : act.execution_status === 'waiting' || act.execution_status === 'submitted' || act.execution_status === 'submitting'
+                    ? 'bg-[rgba(125,211,252,0.16)] text-sky-300'
+                    : act.execution_status === 'awaiting_confirm' || act.execution_status === 'unverified'
+                    ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                    : act.execution_status === 'blocked' ||
+                      act.execution_status === 'failed' ||
+                      act.execution_status === 'unresolved' ||
+                      act.execution_status === 'overridden_by_player'
+                    ? 'bg-[rgba(255,181,71,0.22)] text-amber'
+                    : 'bg-raised text-muted'
+
+                return (
+                  <div
+                    key={act.step_id || `${index}-${act.unit_id}-${act.action_code}`}
+                    title={`${act.unit_name}（${act.action_code}）：${act.verification_summary || act.reason}`}
+                    className={`flex flex-col justify-between rounded-[12px] border bg-ink/90 p-3 shadow-[0_4px_16px_rgba(0,0,0,0.28)] ${borderAccent}`}
+                  >
+                    <div>
+                      <div className="flex items-center justify-between gap-1.5">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-raised font-mono text-[10px] font-semibold text-lime num">
+                            {index + 1}
+                          </span>
+                          <span className="truncate font-display text-[13px] font-semibold text-text">
+                            {act.unit_name}
+                          </span>
+                        </div>
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 font-mono text-[10px] ${statusClass}`}
+                        >
+                          <CheckCircle2 className="h-2.5 w-2.5" />
+                          {EXECUTION_STATUS_LABEL[act.execution_status] || act.execution_status}
+                        </span>
+                      </div>
+
+                      <div className="mt-2">
+                        <span
+                          className={`inline-flex items-center rounded-[7px] px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                            isCritical
+                              ? 'bg-amber text-ink'
+                              : isHigh
+                              ? 'bg-lime text-ink'
+                              : 'bg-raised text-lime border border-lime/35'
+                          }`}
+                        >
+                          {act.action_label}
+                        </span>
+                      </div>
+
+                      <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted">
+                        <HighlightedThoughtText text={act.reason} dynamicTerms={dynamicHighlightTerms} />
+                      </p>
+
+                      {act.verification_summary && (
+                        <p className="mt-1.5 rounded-[7px] border border-line bg-raised/70 px-2 py-1 text-[10.5px] leading-snug text-text/85">
+                          核验：{act.verification_summary}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2 font-mono text-[10px] text-faint">
+                      <span className="inline-flex items-center gap-1 truncate">
+                        <MapPin className="h-2.5 w-2.5 shrink-0 text-lime" />
+                        {act.coords}
+                      </span>
+                      <span className="truncate text-muted">{act.target}</span>
+                    </div>
+                  </div>
+                )
+              })}
+            </div>
+          )}
+        </div>
+      </section>
+
+      {/* 2. Agent Conversation & Highlighted Thinking Chain + Interactive Input */}
+      <section className="rounded-[16px] border border-line bg-panel p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-raised text-lime">
+              <Bot className="h-4 w-4" strokeWidth={1.75} />
+            </div>
+            <div>
+              <h3 className="font-display text-[15px] font-semibold text-text">
+                小文 Agent 思考链路与对话
+              </h3>
+              <p className="text-[12px] text-muted">
+                已开启关键点高亮（坐标/数值、百科实体、风险阻塞）· 可随时提问或下达重思指令
+              </p>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {(() => {
+              const usage = contextUsage as Partial<TurnContextUsage> | undefined
+              if (!usage || !usage.total_tokens || usage.total_tokens <= 0) return null
+              const peak = usage.last_total_tokens || usage.total_tokens
+              const pct = usage.context_window ? formatContextPct(peak, usage.context_window) : ''
+              const title = [
+                usage.model ? `模型：${usage.model}` : '',
+                `调用次数：${usage.calls || 1}`,
+                `累计输入：${usage.prompt_tokens?.toLocaleString() ?? 0} tokens${usage.cached_tokens ? `（缓存 ${usage.cached_tokens.toLocaleString()}）` : ''}`,
+                `累计输出：${usage.completion_tokens?.toLocaleString() ?? 0} tokens${usage.reasoning_tokens ? `（推理 ${usage.reasoning_tokens.toLocaleString()}）` : ''}`,
+                `累计总量：${usage.total_tokens.toLocaleString()} tokens`,
+                usage.context_window
+                  ? `最近单次上下文：${peak.toLocaleString()} / ${usage.context_window.toLocaleString()} (${pct})`
+                  : '',
+              ]
+                .filter(Boolean)
+                .join('\n')
+              const isHigh = usage.context_window ? peak / usage.context_window >= 0.7 : false
+              return (
+                <span
+                  title={title}
+                  className={`inline-flex items-center gap-1.5 rounded-full border bg-ink px-3 py-1 font-mono text-[11px] num ${
+                    isHigh ? 'border-amber/50 text-amber' : 'border-line text-muted'
+                  }`}
+                >
+                  <Layers className={`h-3.5 w-3.5 ${isHigh ? 'text-amber' : 'text-lime'}`} />
+                  上下文 {formatTokenCount(peak)}
+                  {usage.context_window ? ` / ${formatTokenCount(usage.context_window)}` : ''}
+                  {pct ? ` (${pct})` : ''}
+                </span>
+              )
+            })()}
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-ink px-3 py-1 font-mono text-[11px] text-muted num">
+              <Clock className="h-3.5 w-3.5 text-lime" />
+              推演耗时 {formatDurationMs(thinkingDurationMs)}
+            </span>
+          </div>
+        </div>
+
+        <div className="mt-4 space-y-3">
+          {steps.map((step, idx) => {
+            if (step.role === 'system') {
+              return (
+                <div
+                  key={step.id || idx}
+                  className="flex items-start gap-3 rounded-[12px] border border-line bg-raised/40 p-3.5"
+                >
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-line-strong bg-ink text-muted">
+                    <Terminal className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[13px] font-semibold text-text">{step.title}</span>
+                      {step.timestamp && (
+                        <span className="font-mono text-[11px] text-faint">{step.timestamp}</span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[12px] text-muted">{step.content}</p>
+                  </div>
+                </div>
+              )
+            }
+
+            if (step.role === 'user') {
+              return (
+                <div
+                  key={step.id || idx}
+                  className="flex items-start gap-3 rounded-[12px] border border-line-strong bg-raised p-3.5"
+                >
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-panel border border-line-strong text-lime">
+                    <User className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold text-lime">
+                        {step.title || '玩家消息'}
+                      </span>
+                      {step.timestamp && (
+                        <span className="font-mono text-[11px] text-faint">{step.timestamp}</span>
+                      )}
+                    </div>
+                    <p className="mt-1 text-[13px] leading-relaxed text-text whitespace-pre-wrap">
+                      {step.content}
+                    </p>
+                  </div>
+                </div>
+              )
+            }
+
+            if (step.role === 'assistant') {
+              const matchedRefs = extractMatchedRefs(step, steps, idx)
+              return (
+                <div
+                  key={step.id || idx}
+                  className="flex items-start gap-3 rounded-[12px] border border-[rgba(198,255,61,0.25)] bg-ink/80 p-3.5"
+                >
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime text-ink">
+                    <MessageSquare className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold text-text">
+                        {step.title || '小文回复'}
+                      </span>
+                      {step.timestamp && (
+                        <span className="font-mono text-[11px] text-faint">{step.timestamp}</span>
+                      )}
+                    </div>
+                    <p className="mt-1.5 text-[13px] leading-relaxed text-text/95 whitespace-pre-wrap">
+                      {step.content && (
+                        <HighlightedThoughtText
+                          text={step.content}
+                          dynamicTerms={dynamicHighlightTerms}
+                        />
+                      )}
+                    </p>
+                    <MatchedRefsBlock strategies={matchedRefs.strategies} lessons={matchedRefs.lessons} />
+                  </div>
+                </div>
+              )
+            }
+
+            if (step.role === 'thought') {
+              return (
+                <ThoughtStepCard
+                  key={step.id || idx}
+                  step={step}
+                  dynamicTerms={dynamicHighlightTerms}
+                  defaultOpen={false}
+                />
+              )
+            }
+
+            if (step.role === 'tool_call') {
+              return (
+                <ToolCallStepCard
+                  key={step.id || idx}
+                  step={step}
+                  defaultExpanded={showToolPayloadsByDefault}
+                />
+              )
+            }
+
+            if (step.role === 'strategy_match') {
+              return (
+                <div
+                  key={step.id || idx}
+                  className="flex items-start gap-3 rounded-[12px] border border-[rgba(198,255,61,0.28)] bg-[rgba(198,255,61,0.05)] p-3.5"
+                >
+                  <Layers className="mt-0.5 h-4 w-4 shrink-0 text-lime" strokeWidth={1.75} />
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[13px] font-semibold text-text">
+                        策略命中：{step.strategy_title}
+                      </span>
+                      <span className="rounded-full bg-[rgba(198,255,61,0.14)] px-2 py-0.5 font-mono text-[11px] text-lime">
+                        {step.verdict || '命中'}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-[12px] text-muted">
+                      {step.reason && (
+                        <HighlightedThoughtText
+                          text={step.reason}
+                          dynamicTerms={dynamicHighlightTerms}
+                        />
+                      )}
+                    </p>
+                  </div>
+                </div>
+              )
+            }
+
+            const matchedRefs = extractMatchedRefs(step, steps, idx)
+            return (
+              <div
+                key={step.id || idx}
+                className="flex items-start gap-3 rounded-[12px] border border-line-strong bg-raised p-3.5"
+              >
+                <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime text-ink">
+                  <Sparkles className="h-3.5 w-3.5" strokeWidth={2} />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-semibold text-text">{step.title || '最终结论'}</div>
+                  <p className="mt-1 text-[12px] text-muted">
+                    {step.content && (
+                      <HighlightedThoughtText
+                        text={step.content}
+                        dynamicTerms={dynamicHighlightTerms}
+                      />
+                    )}
+                  </p>
+                  <MatchedRefsBlock strategies={matchedRefs.strategies} lessons={matchedRefs.lessons} />
+                </div>
+              </div>
+            )
+          })}
+
+          {/* Real-time Streaming Thinking Bubble (SSE) */}
+          {isStreamingHere && liveStream && (
+            <div className="space-y-2.5 animate-fade-up">
+              <div className="rounded-[12px] border border-[rgba(198,255,61,0.45)] bg-ink/90 shadow-[0_0_24px_rgba(198,255,61,0.08)]">
+                <button
+                  type="button"
+                  onClick={() => setLiveExpanded((v) => !v)}
+                  className="flex w-full items-center justify-between gap-2 px-3.5 py-2.5 text-left"
+                >
+                  <div className="flex items-center gap-2">
+                    <Loader2 className="h-4 w-4 shrink-0 animate-spin text-lime" />
+                    <span className="text-[13px] font-medium text-lime">
+                      {liveStream.kind === 'qa' ? '小文正在实时思考回答' : `小文正在实时推演 T${turnNumber}`}
+                    </span>
+                    <span className="font-mono text-[11px] text-muted num">
+                      {formatDurationMs(liveStream.elapsedMs)}
+                    </span>
+                  </div>
+                  {liveExpanded ? (
+                    <ChevronDown className="h-4 w-4 text-muted" />
+                  ) : (
+                    <ChevronRight className="h-4 w-4 text-muted" />
+                  )}
+                </button>
+                {liveExpanded && (
+                  <div
+                    ref={liveScrollRef}
+                    className="max-h-[260px] overflow-y-auto border-t border-line px-3.5 py-3 text-[13px] leading-relaxed text-text/90 whitespace-pre-wrap"
+                  >
+                    {liveStream.reasoning ? (
+                      <>
+                        <HighlightedThoughtText
+                          text={liveStream.reasoning}
+                          dynamicTerms={dynamicHighlightTerms}
+                        />
+                        <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-lime align-middle" />
+                      </>
+                    ) : (
+                      <span className="text-muted">
+                        已连接模型 {modelPreset || BRAND.globalModelLabel}，正在生成思考流...
+                        <span className="ml-1 inline-block h-3.5 w-1.5 animate-pulse bg-lime align-middle" />
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {liveStream.kind === 'qa' && liveStream.content && (
+                <div className="flex items-start gap-3 rounded-[12px] border border-[rgba(198,255,61,0.3)] bg-raised/70 p-3.5">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-lime text-ink">
+                    <MessageSquare className="h-3.5 w-3.5" />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[12px] font-semibold text-lime">小文正在输出回复...</div>
+                    <p className="mt-1 text-[13px] leading-relaxed text-text whitespace-pre-wrap">
+                      <HighlightedThoughtText
+                        text={liveStream.content}
+                        dynamicTerms={dynamicHighlightTerms}
+                      />
+                      <span className="ml-0.5 inline-block h-3.5 w-1.5 animate-pulse bg-lime align-middle" />
+                    </p>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Interactive Chat & Directed Re-Think Composer */}
+        {onChatTurn && (
+          <div className="mt-5 border-t border-line pt-4">
+            <div className="rounded-[12px] border border-line-strong bg-ink p-3 focus-within:border-lime/70 transition-colors">
+              <textarea
+                rows={2}
+                value={inputText}
+                disabled={Boolean(chatSubmitting) || runningNextStep}
+                onChange={(e) => setInputText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+                    e.preventDefault()
+                    submitChat('rethink')
+                  }
+                }}
+                placeholder="问小文当前局势或奇观/兵种/外交规则（如：现在要不要抢金字塔？），或直接下达指令让小文重新思考决策..."
+                className="w-full resize-none bg-transparent text-[13px] text-text placeholder:text-faint focus:outline-none"
+              />
+              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
+                <span className="text-[11px] text-faint">
+                  提问自动检索官方百科解答 · 重新思考决策会按你的要求重算本回合步骤（Ctrl+Enter）
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!inputText.trim() || Boolean(chatSubmitting) || runningNextStep}
+                    onClick={() => submitChat('ask')}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-line-strong bg-raised px-3 text-[12px] font-medium text-text hover:border-lime hover:text-lime disabled:opacity-40"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {chatSubmitting === 'ask' ? '回答中...' : '提问信息'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!inputText.trim() || Boolean(chatSubmitting) || runningNextStep}
+                    onClick={() => submitChat('rethink')}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-lime px-3.5 text-[12px] font-semibold text-ink hover:opacity-90 disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${chatSubmitting === 'rethink' ? 'animate-spin' : ''}`} />
+                    {chatSubmitting === 'rethink' ? '重思决策中...' : '重新思考决策'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
+    </div>
+  )
+}

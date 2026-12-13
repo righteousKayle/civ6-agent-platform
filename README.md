@@ -1,0 +1,238 @@
+![CIV6-AI · Mod / MCP / Agent · Cross-match learning](./assets/readme/cover.webp)
+
+# civ6-agent-platform · AI Agent Platform for Civilization VI
+
+**An open-source AI agent platform for Civilization VI (Civ 6).** The Civilization VI mod and MCP server connect local models or hosted APIs to live single-player games. Use the built-in agent Xiaowen to plan turns, redirect moves in the web console, verify what happened in-game, and test lessons before reusing them across matches.
+
+**9 MCP tools · 50 native actions · 1,488 game code mappings · Cross-match learning**
+
+The repository includes a [game code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json) and [example strategies](./fixtures/strategies). [Import the encyclopedia from your game files](#import-game-data-and-build-a-lesson-library). As you play, the platform records turns, reviews decisions and tests lessons for future matches.
+
+[简体中文](./README.zh-CN.md) · [Architecture](#architecture) · [Strategies and lessons](#strategies-and-lessons) · [A live turn](#a-live-turn) · [Data coverage](#data-coverage) · [Roadmap](#roadmap) · [Hardware](#hardware-and-models) · [Quick start](#quick-start)
+
+## Architecture
+
+![Game state travels through MCP to the agent. Turn scores and trials determine which lessons return to future plans.](./assets/readme/platform.en.svg)
+
+| Layer | Data flow |
+| --- | --- |
+| [Game · Mod](./mod/Civ6AdvisorProbe) | Civ6AdvisorProbe v5 records events, snapshots and save identity on Windows. FireTuner handles live inspection and game actions. |
+| [Bridge · MCP](./civ6_advisor/mcp) | The [collector](./civ6_advisor/collector) tails `Lua.log` over SSH. The [state layer](./civ6_advisor/state) caches events in SQLite and detects sequence gaps. External clients connect over Streamable HTTP. |
+| [Agent · Xiaowen](./xiaowen/server/src/agentGraph.ts) | LangGraph observes the game, plans a turn and handles approval or automatic play. The [executor](./xiaowen/server/src/execution/executor.ts) binds writes to a session, turn and request ID, checks prerequisites and reads back the result. |
+| [Console](./xiaowen/web/src) and [evaluation](./xiaowen/server/src/learning) | React uses REST and SSE for the map, live progress and execution records. PostgreSQL stores strategies, lessons, scores and replay comparisons. |
+
+[Bring your own agent](#standalone-mcp-server) · [Run the full platform](#full-console) · [Deployment and ports](./docs/architecture.md)
+
+## Strategies and lessons
+
+**Strategies describe when to try a play. Lessons record when it has proved useful.** Today, iteration changes retrieval, the lesson library and the planning context. Model weights stay fixed.
+
+### How a strategy reaches the model
+
+An early Campus rule can require Writing and a valid tile, with an immediate threat as a reason to pause. The model sees IDs, titles and triggers first, then requests the relevant full rules. Selection falls back to priority order on failure. Toggle, import or export strategies in the console. [Examples](./fixtures/strategies) · [Selection code](./xiaowen/server/src/agent/strategySelection.ts)
+
+[![Active strategy rules for early expansion and Campus placement](./assets/readme/gallery/strategies.en.webp)](./assets/readme/strategies.png)
+
+### How a lesson reaches the next match
+
+![Candidate lessons enter trials through blind reviews or direct feedback, then graduate or retire based on outcomes](./assets/readme/learning.en.svg)
+
+#### Player feedback in the Agent chat
+
+On **turn 43**, Xiaowen proposed sending out a trader. The player chose **重新思考决策** (Replan) and asked for domestic routes to prioritize food and production. Xiaowen revised the plan, sent the trader to Handan and extracted two lessons for cross-match trials.
+
+[![Turn 43 chat showing the original plan, player instruction, revised plan, lesson extraction and input controls](./assets/readme/gallery/intervention.en.webp)](./assets/readme/intervention.png)
+
+Use **提问信息** (Ask) to discuss a choice without rerunning the plan. Use **重新思考决策** (Replan) to change the current turn’s orders. The screenshot highlights the exchange. Click it to see the full panel, including retrieval, tool calls and game feedback.
+
+#### How lessons are evaluated
+
+1. **Retrieve and cite.** Defaults allow up to 20 strategies and 20 lessons per turn. The platform tracks offered and cited lessons separately. An application counts when the model cites an offered ID and the associated plan passes validation.
+2. **Score and reflect.** Score execution, tactics, economy and pacing. Revisit delayed outcomes at T+5 and T+15. Low scores and incidents trigger reflection. A pacing review runs every 15 turns at standard speed. Player corrections are generalized by removing coordinates and unit IDs.
+3. **Test offline.** Replay historical positions with a candidate lesson and compare anonymized plans in shuffled order. A pass requires improvement on a problem case, no new high risks, no parse failures and no regressions on reference cases. Insufficient evidence leaves a candidate pending. Player feedback and pacing reviews can enter trials directly.
+4. **Validate in play.** Promotion requires at least three settled applications, two improvements, at most one regression and confidence of at least 0.65. Two regressions or confidence below 0.35 retire a trial lesson. Users can lock or disable lessons. [Blind review](./xiaowen/server/src/learning/autoGate.ts) · [Lifecycle rules](./xiaowen/server/src/learning/lifecycle.ts)
+
+[![Lesson counts and the conditions and outcomes of a builder lesson](./assets/readme/gallery/lessons.en.webp)](./assets/readme/lessons.png)
+
+To follow a lesson, open “复盘与学习 → 全局经验库” in the console. Check its trigger, source turns and settled outcomes. A lesson can match a position before enough evidence exists to score its effect. The counts in the screenshots come from a test installation.
+
+## A live turn
+
+### Can Xi’an keep building while enemies approach?
+
+Qin Shi Huang, turn 38. The map shows **235 explored tiles**, with **29 currently visible**. Selecting the slinger reveals its Campus tile, yields, movement and proposed action. The target coordinates match step 3 below.
+
+[![Xi’an on turn 38 with the slinger selected at (11,11) and the target at (11,10)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
+
+Xiaowen recorded **six distinct actions, all six verified**. It started Archery, queued a Library in Xi’an, used the slinger, fortified the warrior, kept the builder waiting and advanced to T39. Each card shows the rationale and evidence from the game.
+
+[![Six verified actions for research, production, three units and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
+
+For Archery, `inspect_game` lists research choices. The agent calls `execute_game_action` with `check_only` before submitting `research`. The game reports `TECH_ARCHERY` as current research. That confirms **research started**. Completion needs later evidence.
+
+<details>
+<summary><strong>Why did two actions remain unverified in an eight-step turn?</strong></summary>
+
+A different match had seven friendly units on T28. Six steps were confirmed. Steps 5 and 7 requested automatic exploration. One warrior moved a tile, but movement alone could not establish that automatic exploration was active. Both requests remain marked as submitted and unverified.
+
+[![Eight steps on turn 28 with two unverified exploration requests](./assets/readme/gallery/eight.en.webp)](./assets/readme/eight.png)
+
+</details>
+
+| Mode | Who acts | When to use it |
+| --- | --- | --- |
+| Advice · `advise_only` | You play. Xiaowen’s executor blocks game writes. | Check the map, units and recommendations on first connection. |
+| Manual · `manual` | Review the plan and click “下一步” to run the batch in order. | Choose the strategy and delegate the individual moves. |
+| Automatic · `auto` | Xiaowen plays until it hits an unresolved blocker or a configured pause point. | Replay an opening to see how a model handles changing conditions. |
+
+> [!IMPORTANT]
+> For offline single-player games on Windows only. Writes are tied to a session, turn and request ID. Resync after loading a save or changing orders manually. **Advice mode applies to Xiaowen’s executor.** Separate MCP clients can still call write tools. Keep services on loopback or behind a trusted SSH tunnel.
+
+## Data coverage
+
+The platform combines **rules, live state and evidence**. For a Campus, the encyclopedia provides placement rules, live inspection identifies valid tiles and the executor checks what the city actually started building.
+
+| Source | Coverage |
+| --- | --- |
+| [Code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json) | **1,488** distinct codes in the repository. **144** unit names with categories and **1,344** other codes mapped to Chinese names. |
+| [Knowledge extractor](./civ6_advisor/knowledge) | Imports rules and translations from your game’s SQLite databases and XML files. The console groups these and the project’s guides into **11 topics**. |
+| [Game probe](./civ6_advisor/actions/inspect.lua) | Cities, production, research, civics, policies, governments, trade, economy, diplomacy, city-states, governors, Great People, religion, eras, available unit actions, builder tasks and turn blockers. |
+| [Map probe](./civ6_advisor/actions/map.lua) | Hex coordinates, exploration, visibility, terrain, rivers, borders, resources, improvements, cities and visible units. |
+| [9 tools](./civ6_advisor/mcp/tools.py) and [50 actions](./civ6_advisor/actions/catalog.py) | Snapshots, event polling, live inspection and action calls. Action families cover **25** unit, **18** player, **4** diplomacy and **3** city actions. |
+| Match records | Connect a live match to record resources, actions, timing, token usage and selected strategies in PostgreSQL. Review individual turns or compare repeated runs from a save. |
+
+[![Eleven knowledge categories in the console, including civics, units, wonders and resources](./assets/readme/gallery/knowledge.en.webp)](./assets/readme/knowledge.png)
+
+The screenshot shows a sample import. Installed content and available caches determine which entries you see. [Import your own data](#import-game-data-and-build-a-lesson-library).
+
+## Comparing runs
+
+**What changed across three runs of the same save?** The chart includes only Qwen4-35B-A3B-Compact runs. By turn 51, run 3 scored **5.2 points lower** on empire strength than run 1. Its mean decision score was **0.8 points higher** across the 36 turns with matching settlement progress. The two metrics capture different outcomes.
+
+[![Three Qwen4 runs with empire scores through T51 and a comparison of runs 1 and 3](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
+
+- **Inspect a turn.** Review execution reliability, tactical losses, economic efficiency and long-term pacing alongside the plan and action history.
+- **Check trends.** At standard speed, the agent reviews progress every 15 turns. Switch the chart to science, culture, city count or production.
+- **Reuse lessons.** Candidate lessons can pass offline blind evaluation and inform future plans. Runs share a global library, so record active strategies and lessons when comparing models. See [learning and evaluation](./docs/xiaowen-learning.md).
+
+## Roadmap
+
+| Stage | Model roles | Evaluation |
+| --- | --- | --- |
+| **Today · Local or hosted models** | A primary model plans turns with retrieved rules, preflight checks and lessons. A separate coach is already optional for reflection, pacing reviews and offline judging. | Compare verified actions, incidents, pacing and inference cost from a shared opening. |
+| **Next · Larger-model supervision** | Keep routine turns local. Have a larger model review risky decisions, drift from long-term goals and repeated planning failures. Record corrections and reasons. | Measure error rates, added latency and cost with and without supervision. |
+| **Later · Datasets and fine-tuning** | Build supervised examples and preference pairs from snapshots, legal choices, original and corrected plans, and verified outcomes. Fine-tune local models. | Split data by save, replay held-out openings and compare repeated live runs. |
+
+[Long-term design](./docs/xiaowen-vision.md) · [Current learning system](./docs/xiaowen-learning.md)
+
+## Hardware and models
+
+**Xiaowen works with local models and hosted APIs.** Use an endpoint that supports streaming OpenAI-compatible Chat Completions. Hosted APIs handle inference remotely. To reproduce our local tests, we recommend the setup we used below.
+
+| Component | Local test setup |
+| --- | --- |
+| Inference host | Intel Core i9-14900K · 32 GB RAM · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) |
+| Runtime | Ubuntu 22.04 · Strata Q4 Lite · CUDA · MTP · one request at a time |
+| Model tested | Qwen4-35B-A3B-Compact (`qwen4-35b-a3b-compact`) |
+| Context | The test server used **256K** (262,144 tokens). Start with **64K** for standard planning to allow room for input and output. |
+
+**How fast is planning in live games?** Across **354 turns in 7 matches** recorded with `qwen4-35b-a3b-compact`, median throughput was **100.8 output tokens/s**. The middle 50% of turns fell between **91.2 and 106.8 tokens/s**. Median planning time was **38.3 seconds**, with 90% of plans taking **68.1 seconds** or less.
+
+We used the last plan revision for each turn and divided its reported completion tokens (including reasoning) by its recorded model request time. This includes prompt processing, strategy selection and retries when applicable. Game execution and settlement are timed separately.
+
+**How much context did the model use?** The final call in each plan used a median of **16,014 tokens** and a maximum of **32,501**, counting input and output together. Deep mode can request up to 65,536 output tokens plus space for the prompt.
+
+## Quick start
+
+### Connect the game and Python bridge
+
+1. Install Civilization VI on Windows (Gathering Storm recommended). Enable OpenSSH Server and verify SSH key access from your Linux, WSL or macOS service host.
+2. https://github.com/NanmiCoder/VibeBarCopy the entire [Civ6AdvisorProbe](./mod/Civ6AdvisorProbe) folder into `Documents\My Games\Sid Meier's Civilization VI\Mods`. Enable **Civ VI Advisor Probe** under Additional Content → Mods, enable the tuner (`EnableTuner 1` in `AppOptions.txt`) and enter a single-player match.
+3. Install Python 3.10+ on the service host. Run commands from the repository root. If you already have a `.env`, edit it directly.
+
+```sh
+cp -n .env.example .env
+```
+
+Set `CIV6_ADVISOR_WINDOWS_HOST` to your SSH alias or `user@host`. Start the bridge and leave it running.
+
+```sh
+python3 -u -m civ6_advisor.mcp
+```
+
+Check the connection in a second terminal.
+
+```sh
+curl -fsS http://127.0.0.1:8766/health
+```
+
+Verify that `connection` is `connected` and `turn` matches the game. Then choose either path below.
+
+### Standalone MCP server
+
+Add `http://127.0.0.1:8766/mcp` as a Streamable HTTP endpoint in your MCP client. The client should discover nine tools. The bridge runs independently of Xiaowen and PostgreSQL.
+
+Try this read-only prompt first.
+
+> Use only get_game_state, inspect_game and inspect_map. Report the current turn, what each city is producing and which improvements my builders can make. Suggest moves and leave execution to me.
+
+[Tool reference](./docs/architecture.md#3-mcp-桥接工具清单9-个) · [Action schemas](./civ6_advisor/actions/catalog.py)
+
+### Full console
+
+Install Node.js 20+ and Docker Compose. Set the actual endpoint and model ID in the root `.env`. For a hosted model, use the provider’s HTTPS URL and API key. Match context will be sent to that endpoint.
+
+```dotenv
+XIAOWEN_MODEL_BASE_URL=http://127.0.0.1:8080/v1
+XIAOWEN_MODEL_NAME=qwen4-35b-a3b-compact
+XIAOWEN_MODEL_API_KEY=
+XIAOWEN_MODEL_MAX_CONCURRENCY=1
+XIAOWEN_MODEL_EXTENDED_PARAMS=false
+```
+
+This example assumes a local server on port 8080. For Ollama, use `http://127.0.0.1:11434/v1` and the installed model ID. Nonstandard sampling fields are disabled for compatibility. An optional coach uses `XIAOWEN_COACH_BASE_URL`, `XIAOWEN_COACH_MODEL` and `XIAOWEN_COACH_API_KEY`. An external coach receives review context.
+
+```sh
+docker compose --env-file .env -f deploy/postgres/compose.yaml up -d --wait
+npm --prefix xiaowen/web ci
+npm --prefix xiaowen/server ci
+npm --prefix xiaowen run build
+npm --prefix xiaowen start
+```
+
+Open the [console](http://127.0.0.1:8768), click “接入实机开始新对局” to connect and choose “仅提示不操作” for advice. Check the turn and cities before switching to manual or automatic play.
+
+### Import game data and build a lesson library
+
+1. **Import the encyclopedia.** After starting the console, check `CIV6_ADVISOR_WINDOWS_HOST` and `CIV6_INSTALL_DIR` in the root `.env`. Open another terminal at the repository root and run the command below.
+
+   ```sh
+   npm --prefix xiaowen/server run fetch-wiki -- --pull-remote
+   ```
+
+   The script fetches game databases and translations over SSH, writes entries to PostgreSQL and regenerates the [code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json). Check `live_note` for the source and `official_count` for the number extracted. If the remote files are unavailable, the script can fall back to cached data or bundled guides.
+2. **Collect turn records.** Connect a match and play a few turns. Open “对局记录 → 回合查看” to inspect strategy choices, actions and game feedback.
+3. **Follow lessons across games.** With `XIAOWEN_AUTO_LEARN=true`, review candidates and trial results in “复盘与学习 → 全局经验库”. A future turn can retrieve a lesson when its conditions match. See [how lessons are tested](#strategies-and-lessons).
+
+<details>
+<summary>Optional setup and troubleshooting</summary>
+
+- **Stale turn.** Check SSH access, confirm the Mod is enabled and verify the location of `Lua.log`. Override detection with `CIV6_ADVISOR_LUA_LOG_PATH`.
+- **Logs work but live inspection fails.** Run `get_game_control_status` and verify FireTuner, the loaded save and the Windows tuner port (4318 by default).
+- **Model or separate evaluation coach.** See `XIAOWEN_MODEL_*` and `XIAOWEN_COACH_*` in [.env.example](./.env.example). Keep keys out of version control.
+
+</details>
+
+## Development and documentation
+
+```sh
+python3 -m unittest discover -s tests -v
+npm --prefix xiaowen/server test
+npm --prefix xiaowen run build
+```
+
+For development, run `npm --prefix xiaowen run dev:server` and `npm --prefix xiaowen run dev:web` in separate terminals. The default ports are 8768 and 5173.
+
+[Architecture, ports and systemd](./docs/architecture.md) · [Execution reliability](./docs/xiaowen-architecture.md) · [Diplomacy blocker case study](./docs/development-log-diplomacy-blocker.md) · [Roadmap](./docs/xiaowen-vision.md)
+
+Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The eight screenshots show recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.

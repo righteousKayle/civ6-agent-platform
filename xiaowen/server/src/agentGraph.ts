@@ -1,0 +1,1697 @@
+import { describeUnitProgression } from './domain/unitProgression.js'
+import { learn, selectStrategies, type Strategy } from './learning/review.js'
+import { risks, VERSION } from './learning/policy.js'
+import { recordLessonApplications } from './learning/lifecycle.js'
+import {
+  registerLiveBusyChecker,
+  registerTurnUpdatedNotifier,
+  runPendingStageMacroAuditIfDue,
+  scheduleAutonomousLearning,
+} from './learning/autoGate.js'
+import http from 'node:http'
+import { randomUUID } from 'node:crypto'
+import { Annotation, Command, END, START, StateGraph, interrupt } from '@langchain/langgraph'
+import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres'
+import { pool, queryAll, queryOne } from './db.js'
+import { CONFIG } from './config.js'
+import { buildMapPayloadFromLive, buildTurnPayloadFromLive } from './bridge/snapshotMapper.js'
+import { fetchLiveMapSnapshot } from './bridge/mcpClient.js'
+import { captureTrustedWorldState, persistObservation } from './domain/world.js'
+import { reviewedPlan } from './learning/planning.js'
+import { executeVerifiedAction, extractPlannedBaseline } from './execution/executor.js'
+
+export type AgentPhase =
+  'idle' | 'observing' | 'thinking' | 'waiting_human' | 'executing' | 'paused' | 'finished' | 'error'
+
+export interface AgentRuntimeStatus {
+  matchId: string
+  running: boolean
+  phase: AgentPhase
+  phaseDetail: string
+  turnNumber: number
+  actionMode: 'auto' | 'manual' | 'advise_only'
+  waitingForHuman: boolean
+  paused: boolean
+  lastError: string
+  updatedAt: string
+}
+
+const AgentState = Annotation.Root({
+  matchId: Annotation<string>(),
+  turnNumber: Annotation<number>({ reducer: (_, b) => b, default: () => 1 }),
+  session: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  actionMode: Annotation<'auto' | 'manual' | 'advise_only'>({
+    reducer: (_, b) => b,
+    default: () => 'manual',
+  }),
+  userInstruction: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  lastError: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  nextRoute: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  shouldStop: Annotation<boolean>({ reducer: (_, b) => b, default: () => false }),
+  pendingStepsCount: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
+  approvedTurn: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
+  sameTurnLoops: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
+  planId: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  observationId: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  lastFailureSignature: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+})
+
+type AgentStateType = typeof AgentState.State
+
+function formatNowTime(): string {
+  return new Date().toTimeString().slice(0, 8)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export interface LiveStreamSnapshot {
+  active: boolean
+  kind: 'plan' | 'qa'
+  turnNumber: number
+  reasoning: string
+  content: string
+  elapsedMs: number
+}
+
+const runtimeMap = new Map<string, AgentRuntimeStatus>()
+registerLiveBusyChecker(() =>
+  Array.from(runtimeMap.values()).some((s) => s.running && s.phase === 'thinking'),
+)
+registerTurnUpdatedNotifier((matchId, turnNumber) => {
+  broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+})
+const pauseFlags = new Set<string>()
+// Interrupted LangGraph nodes restart from the top. Consume the resume
+// command before considering automatic execution of the previous plan.
+const resumingGate = new Set<string>()
+const activePromises = new Map<string, Promise<void>>()
+const streamBuffers = new Map<string, LiveStreamSnapshot>()
+const sseSubscribers = new Map<string, Set<http.ServerResponse>>()
+
+function writeSse(res: http.ServerResponse, event: string, data: unknown): void {
+  try {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`)
+  } catch {
+    // client disconnected
+  }
+}
+
+export function broadcastMatchEvent(matchId: string, event: string, data: unknown): void {
+  const subs = sseSubscribers.get(matchId)
+  if (!subs || subs.size === 0) return
+  for (const res of subs) {
+    writeSse(res, event, data)
+  }
+}
+
+export function updateLiveStream(matchId: string, snap: LiveStreamSnapshot): void {
+  streamBuffers.set(matchId, snap)
+  broadcastMatchEvent(matchId, 'stream', snap)
+}
+
+export function clearLiveStream(matchId: string, turnNumber: number): void {
+  const empty: LiveStreamSnapshot = {
+    active: false,
+    kind: 'plan',
+    turnNumber,
+    reasoning: '',
+    content: '',
+    elapsedMs: 0,
+  }
+  streamBuffers.set(matchId, empty)
+  broadcastMatchEvent(matchId, 'stream', empty)
+}
+
+export async function subscribeMatchStream(
+  matchId: string,
+  req: http.IncomingMessage,
+  res: http.ServerResponse
+): Promise<void> {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-transform',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  })
+
+  let subs = sseSubscribers.get(matchId)
+  if (!subs) {
+    subs = new Set()
+    sseSubscribers.set(matchId, subs)
+  }
+  subs.add(res)
+
+  // Immediately push current status + any in-progress thinking buffer
+  const status = await getAgentStatus(matchId)
+  writeSse(res, 'status', status)
+  const buf = streamBuffers.get(matchId)
+  if (buf && buf.active) {
+    writeSse(res, 'stream', buf)
+  }
+
+  const heartbeat = setInterval(() => {
+    try {
+      res.write(': keep-alive\n\n')
+    } catch {
+      clearInterval(heartbeat)
+    }
+  }, 15000)
+
+  req.on('close', () => {
+    clearInterval(heartbeat)
+    subs?.delete(res)
+  })
+}
+
+function updateRuntime(matchId: string, patch: Partial<AgentRuntimeStatus>): AgentRuntimeStatus {
+  const prev: AgentRuntimeStatus = runtimeMap.get(matchId) || {
+    matchId,
+    running: false,
+    phase: 'idle',
+    phaseDetail: '等待启动',
+    turnNumber: 1,
+    actionMode: 'manual',
+    waitingForHuman: false,
+    paused: false,
+    lastError: '',
+    updatedAt: new Date().toISOString(),
+  }
+  const next: AgentRuntimeStatus = {
+    ...prev,
+    ...patch,
+    updatedAt: new Date().toISOString(),
+  }
+  runtimeMap.set(matchId, next)
+  broadcastMatchEvent(matchId, 'status', next)
+  return next
+}
+
+async function loadMatchConfig(matchId: string) {
+  const cfg = await queryOne<{
+    load_all_strategies: boolean
+    disabled_strategy_ids: string[]
+    victory_goal: string
+    intent_style: string
+    auto_stop_turn: number | null
+    style_tags: string[]
+    hard_constraints: string[]
+    thinking_intensity: string
+    thinking_scope: string[]
+    action_mode: 'auto' | 'manual' | 'advise_only'
+  }>(`SELECT * FROM match_configs WHERE match_id = $1`, [matchId])
+
+  return {
+    load_all_strategies: cfg?.load_all_strategies ?? true,
+    disabled_strategy_ids: cfg?.disabled_strategy_ids ?? [],
+    victory_goal: cfg?.victory_goal || '科技胜利',
+    intent_style: cfg?.intent_style || '稳健开局 · 防守反击',
+    auto_stop_turn: cfg?.auto_stop_turn ?? null,
+    style_tags: cfg?.style_tags ?? [],
+    hard_constraints: cfg?.hard_constraints ?? [],
+    thinking_intensity: cfg?.thinking_intensity || 'standard',
+    thinking_scope: cfg?.thinking_scope ?? ['tactical', 'economy', 'diplomacy', 'grand_strategy'],
+    action_mode: (cfg?.action_mode || 'manual') as 'auto' | 'manual' | 'advise_only',
+  }
+}
+
+async function trackedLoadSession(matchId: string): Promise<string | undefined> {
+  const match = await queryOne<{ external_match_id: string }>(
+    "SELECT external_match_id FROM matches WHERE id = $1 AND save_identity <> ''",
+    [matchId],
+  )
+  return match?.external_match_id
+}
+
+function pauseAfterLoadChange(
+  matchId: string,
+  actionMode: AgentRuntimeStatus['actionMode'],
+): Partial<AgentStateType> {
+  const message = '实机已切换对局或读档。请接入实机创建新记录。'
+  updateRuntime(matchId, {
+    running: false,
+    phase: 'paused',
+    phaseDetail: message,
+    lastError: message,
+    paused: true,
+    waitingForHuman: false,
+  })
+  return { actionMode, lastError: message, shouldStop: true, pendingStepsCount: 0 }
+}
+
+async function observeNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
+  const { matchId } = state
+  const cfg = await loadMatchConfig(matchId)
+  updateRuntime(matchId, {
+    running: true,
+    phase: 'observing',
+    phaseDetail: '正在同步实机最新局势...',
+    actionMode: cfg.action_mode,
+    waitingForHuman: false,
+    lastError: '',
+  })
+
+  let obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
+  if (!obs.ok) {
+    const msg = `观测未就绪（${obs.code}）：${obs.detail}。保留上次可信画面，已暂停等待同步。`
+    updateRuntime(matchId, {
+      running: false,
+      phase: 'paused',
+      phaseDetail: msg,
+      lastError: msg,
+      paused: true,
+      waitingForHuman: false,
+    })
+    return {
+      actionMode: cfg.action_mode,
+      lastError: msg,
+      shouldStop: true,
+    }
+  }
+
+  const session = await trackedLoadSession(matchId)
+  let { world, rawState: gameState, rawInspect: inspect } = obs
+  if (session && world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
+  await persistObservation(world, matchId)
+
+  // Auto-dismiss EXIT-only diplomacy acknowledgment popups (e.g., DIPLOMATIC_KUDO,
+  // AI_ACCEPT_DEAL) in auto mode without burning a full LLM thinking cycle.
+  if (cfg.action_mode === 'auto' && !world.finished) {
+    const matchHostRow = await queryOne<{ host_name: string }>(
+      `SELECT host_name FROM matches WHERE id = $1`,
+      [matchId]
+    )
+    const hostName = matchHostRow?.host_name || CONFIG.defaultGameHost
+    for (let dismissAttempt = 0; dismissAttempt < 3; dismissAttempt++) {
+      if (pauseFlags.has(matchId)) break
+      const dlg = world.dialogue
+      const isExitOnly = Boolean(
+        dlg &&
+          Array.isArray(dlg.choices) &&
+          dlg.choices.length === 1 &&
+          dlg.choices[0] === 'EXIT'
+      )
+      if (!isExitOnly || !dlg) break
+      updateRuntime(matchId, {
+        running: true,
+        phase: 'executing',
+        phaseDetail: `正在自动关闭外交确认弹窗（${dlg.type || 'dialogue'}）...`,
+        turnNumber: world.turn,
+      })
+      const dismissOutcome = await executeVerifiedAction({
+        matchId,
+        stepId: `auto-exit-${world.turn}-${dlg.id}-${dlg.serial}`,
+        actionCode: 'respond_to_dialogue',
+        actionLabel: `关闭外交弹窗（${dlg.type}）`,
+        parameters: {
+          dialogue_id: dlg.id,
+          statement_serial: dlg.serial,
+          choice: 'EXIT',
+        },
+        expectedSession: world.session,
+        expectedTurn: world.turn,
+        actionMode: 'auto',
+        host: hostName,
+      })
+      if (dismissOutcome.status !== 'confirmed') break
+      const refreshed = await captureTrustedWorldState({ maxAttempts: 2, retryDelayMs: 300, snapshotRecoveryWaitMs: 0 })
+      if (!refreshed.ok) break
+      if (session && refreshed.world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
+      obs = refreshed
+      world = refreshed.world
+      gameState = refreshed.rawState
+      inspect = refreshed.rawInspect
+      await persistObservation(world, matchId)
+    }
+  }
+
+  // If it's not the local player's turn yet (e.g. AI turn processing or game popup),
+  // allow immediate entry into plan_and_think if an actionable diplomacy dialogue is open;
+  // otherwise wait briefly instead of immediately looping.
+  const hasActionableDialogue = Boolean(
+    world.dialogue && Array.isArray(world.dialogue.choices) && world.dialogue.choices.length > 0
+  )
+  if (!world.finished && !world.active && !hasActionableDialogue) {
+    updateRuntime(matchId, {
+      running: true,
+      phase: 'observing',
+      phaseDetail: `T${world.turn} 非本地玩家回合（等待 AI 回合或弹窗处理）...`,
+      turnNumber: world.turn,
+    })
+    for (let attempt = 0; attempt < 20; attempt++) {
+      if (pauseFlags.has(matchId)) break
+      await sleep(1500)
+      const next = await captureTrustedWorldState({ maxAttempts: 1, snapshotRecoveryWaitMs: 0 })
+      if (!next.ok) continue
+      if (session && next.world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
+      obs = next
+      world = next.world
+      gameState = next.rawState
+      inspect = next.rawInspect
+      await persistObservation(world, matchId)
+      const nextDlg = world.dialogue
+      if (
+        cfg.action_mode === 'auto' &&
+        nextDlg &&
+        Array.isArray(nextDlg.choices) &&
+        nextDlg.choices.length === 1 &&
+        nextDlg.choices[0] === 'EXIT'
+      ) {
+        const matchHostRow = await queryOne<{ host_name: string }>(
+          `SELECT host_name FROM matches WHERE id = $1`,
+          [matchId]
+        )
+        await executeVerifiedAction({
+          matchId,
+          stepId: `auto-exit-${world.turn}-${nextDlg.id}-${nextDlg.serial}`,
+          actionCode: 'respond_to_dialogue',
+          actionLabel: `关闭外交弹窗（${nextDlg.type}）`,
+          parameters: {
+            dialogue_id: nextDlg.id,
+            statement_serial: nextDlg.serial,
+            choice: 'EXIT',
+          },
+          expectedSession: world.session,
+          expectedTurn: world.turn,
+          actionMode: 'auto',
+          host: matchHostRow?.host_name || CONFIG.defaultGameHost,
+        })
+        continue
+      }
+      const nextHasDlg = Boolean(
+        world.dialogue && Array.isArray(world.dialogue.choices) && world.dialogue.choices.length > 0
+      )
+      if (world.finished || world.active || nextHasDlg) break
+    }
+    const finalHasDlg = Boolean(
+      world.dialogue && Array.isArray(world.dialogue.choices) && world.dialogue.choices.length > 0
+    )
+    if (!world.finished && !world.active && !finalHasDlg) {
+      const msg = `T${world.turn} 仍非本地玩家回合（active=false），可能卡在 AI 回合或游戏内弹窗，已自动暂停避免死循环。`
+      updateRuntime(matchId, {
+        running: false,
+        phase: 'paused',
+        phaseDetail: msg,
+        lastError: msg,
+        paused: true,
+        waitingForHuman: false,
+      })
+      return {
+        turnNumber: world.turn,
+        session: world.session,
+        observationId: world.observationId,
+        actionMode: cfg.action_mode,
+        lastError: msg,
+        shouldStop: true,
+      }
+    }
+  }
+
+  // Guard against unbounded same-turn loops when turn fails to advance.
+  if (!world.finished && state.turnNumber === world.turn && state.sameTurnLoops >= 3) {
+    const msg = `T${world.turn} 连续 ${state.sameTurnLoops} 次未推进回合，已自动暂停避免死循环。`
+    updateRuntime(matchId, {
+      running: false,
+      phase: 'paused',
+      phaseDetail: msg,
+      lastError: msg,
+      paused: true,
+      waitingForHuman: false,
+    })
+    return {
+      turnNumber: world.turn,
+      session: world.session,
+      observationId: world.observationId,
+      actionMode: cfg.action_mode,
+      lastError: msg,
+      shouldStop: true,
+    }
+  }
+
+  const rawMap = await fetchLiveMapSnapshot()
+  const payload = buildTurnPayloadFromLive(gameState, inspect)
+  const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
+
+  const existing = await queryOne<{
+    thinking_chain_json: unknown[]
+    unit_final_actions_json: unknown[]
+    thinking_duration_ms: number
+    summary: string
+    status: string
+  }>(
+    `SELECT thinking_chain_json, unit_final_actions_json, thinking_duration_ms, summary, status
+     FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, payload.turnNumber]
+  )
+
+  const initChain =
+    Array.isArray(existing?.thinking_chain_json) && existing.thinking_chain_json.length > 0
+      ? existing.thinking_chain_json
+      : [
+          {
+            id: `sys-obs-${Date.now()}`,
+            role: 'system',
+            title: `自动接入回合 T${payload.turnNumber}`,
+            timestamp: formatNowTime(),
+            content: `实机快照同步：${payload.units.length} 个单位、${payload.cities.length} 座城市，阻塞项 ${inspect.blocker || '无'}。小文即将自动开始思考。`,
+          },
+        ]
+
+  await pool.query(
+    `INSERT INTO match_turns (
+       match_id, turn_number, status, summary, action_mode_used, thinking_duration_ms,
+       unit_action_count, hostile_alert_level, resources_json, units_json, cities_json,
+       factions_json, plans_json, thinking_chain_json, unit_final_actions_json, map_json
+     ) VALUES ($1,$2,'thinking',$3,$4,0,0,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,'[]'::jsonb,$12::jsonb)
+     ON CONFLICT (match_id, turn_number) DO UPDATE SET
+       hostile_alert_level = EXCLUDED.hostile_alert_level,
+       resources_json = EXCLUDED.resources_json,
+       units_json = EXCLUDED.units_json,
+       cities_json = EXCLUDED.cities_json,
+       factions_json = EXCLUDED.factions_json,
+       plans_json = EXCLUDED.plans_json,
+       map_json = CASE WHEN EXCLUDED.map_json <> '{}'::jsonb THEN EXCLUDED.map_json ELSE match_turns.map_json END`,
+    [
+      matchId,
+      payload.turnNumber,
+      existing?.summary || `T${payload.turnNumber} 实机局势已同步，小文正在推演...`,
+      cfg.action_mode,
+      payload.hostileAlert,
+      JSON.stringify(payload.resources),
+      JSON.stringify(payload.units),
+      JSON.stringify(payload.cities),
+      JSON.stringify(payload.factions),
+      JSON.stringify(payload.plans),
+      JSON.stringify(initChain),
+      JSON.stringify(mapPayload),
+    ]
+  )
+
+  const meta = payload.matchMeta
+  await pool.query(
+    `UPDATE matches
+     SET current_turn = GREATEST(current_turn, $2),
+         external_match_id = $3,
+         ruleset = $4,
+         leader = CASE WHEN $5 <> '' AND (leader = '' OR leader = '玩家 0') THEN $5 ELSE leader END,
+         civilization = CASE WHEN $6 <> '' AND (civilization = '' OR civilization = '实机文明') THEN $6 ELSE civilization END,
+         difficulty = CASE WHEN $7 <> '' AND (difficulty = '' OR difficulty = '标准') THEN $7 ELSE difficulty END,
+         game_speed = CASE WHEN $8 <> '' AND (game_speed = '' OR game_speed = '标准') THEN $8 ELSE game_speed END,
+         map_type = CASE WHEN $9 <> '' AND (map_type = '' OR map_type = '实机地图') THEN $9 ELSE map_type END,
+         game_modes = CASE WHEN jsonb_array_length($10::jsonb) > 0 THEN $10::jsonb ELSE game_modes END,
+         updated_at = NOW()
+     WHERE id = $1`,
+    [
+      matchId,
+      payload.turnNumber,
+      payload.session,
+      payload.ruleset,
+      meta.leader,
+      meta.civilization,
+      meta.difficulty,
+      meta.gameSpeed,
+      meta.mapType,
+      JSON.stringify(meta.gameModes),
+    ]
+  )
+
+  updateRuntime(matchId, { turnNumber: payload.turnNumber })
+  broadcastMatchEvent(matchId, 'turn_updated', { turnNumber: payload.turnNumber })
+
+  if (world.finished) {
+    await runPendingStageMacroAuditIfDue(matchId, {
+      currentWorld: world,
+      victoryGoal: cfg.victory_goal,
+      finished: true,
+      onStageStart: (due) => {
+        updateRuntime(matchId, {
+          running: true,
+          phase: 'thinking',
+          phaseDetail: `终局阶段中断 · 正在执行 ${due.marker} 宏观节奏审计（等待小模型完成）...`,
+          turnNumber: payload.turnNumber,
+          actionMode: cfg.action_mode,
+          waitingForHuman: false,
+        })
+      },
+    })
+    await pool.query(
+      `UPDATE matches SET status = 'completed', result = $2, ended_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      [matchId, `T${payload.turnNumber} 实机结束`]
+    )
+    updateRuntime(matchId, {
+      running: false,
+      phase: 'finished',
+      phaseDetail: `对局已于第 ${payload.turnNumber} 回合结束`,
+    })
+    return {
+      turnNumber: payload.turnNumber,
+      session: payload.session,
+      observationId: world.observationId,
+      actionMode: cfg.action_mode,
+      shouldStop: true,
+    }
+  }
+
+  return {
+    turnNumber: payload.turnNumber,
+    session: payload.session,
+    observationId: world.observationId,
+    actionMode: cfg.action_mode,
+    shouldStop: false,
+    lastError: '',
+  }
+}
+
+async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
+  const { matchId, userInstruction } = state
+  const cfg = await loadMatchConfig(matchId)
+
+  const obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
+  if (!obs.ok) {
+    const msg = `规划前观测不可信（${obs.code}）：${obs.detail}`
+    updateRuntime(matchId, {
+      running: false,
+      phase: 'paused',
+      phaseDetail: msg,
+      lastError: msg,
+      paused: true,
+      waitingForHuman: true,
+    })
+    return {
+      actionMode: cfg.action_mode,
+      lastError: msg,
+      pendingStepsCount: 0,
+    }
+  }
+
+  const session = await trackedLoadSession(matchId)
+  const { world, rawState: gameState, rawInspect: inspect } = obs
+  if (session && world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
+  await persistObservation(world, matchId)
+  const rawMap = await fetchLiveMapSnapshot()
+  const payload = buildTurnPayloadFromLive(gameState, inspect)
+  const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
+
+  // Stage checkpoint macro audit: pause before turn planning every 15T (standard speed) up to T150
+  // (scaled by game speed) and wait for the single-concurrency local small model to complete
+  // the opportunity-cost audit so fresh macro lessons apply immediately on this turn.
+  if (!userInstruction && !pauseFlags.has(matchId)) {
+    await runPendingStageMacroAuditIfDue(matchId, {
+      currentWorld: world,
+      victoryGoal: cfg.victory_goal,
+      onStageStart: (due) => {
+        updateRuntime(matchId, {
+          running: true,
+          phase: 'thinking',
+          phaseDetail: `阶段中断 · 正在执行 ${due.marker}（T${payload.turnNumber}）宏观节奏审计（等待小模型单并发完成）...`,
+          turnNumber: payload.turnNumber,
+          actionMode: cfg.action_mode,
+          waitingForHuman: false,
+        })
+      },
+    })
+  }
+
+  updateRuntime(matchId, {
+    running: true,
+    phase: 'thinking',
+    phaseDetail: userInstruction
+      ? `正按你的指令重算 T${payload.turnNumber} 决策（${CONFIG.modelPreset}）...`
+      : `小文（${CONFIG.modelPreset}）正在思考 T${payload.turnNumber} 局势与行动步骤...`,
+    turnNumber: payload.turnNumber,
+    actionMode: cfg.action_mode,
+    waitingForHuman: false,
+  })
+
+  const learning = await learn(matchId, world, cfg.victory_goal, cfg.load_all_strategies)
+  const allStrategies = cfg.load_all_strategies
+    ? await queryAll<Strategy>(
+        `SELECT id,title,category,trigger_condition,steps,abandon_condition,confidence,priority
+     FROM strategies WHERE enabled AND ruleset=$1 AND NOT (id=ANY($2::text[])) ORDER BY priority DESC,id`,
+        [world.ruleset, cfg.disabled_strategy_ids]
+      )
+    : []
+  const strategyCandidates = selectStrategies(allStrategies, world, learning.memory)
+
+  updateLiveStream(matchId, {
+    active: true,
+    kind: 'plan',
+    turnNumber: payload.turnNumber,
+    reasoning: '',
+    content: '',
+    elapsedMs: 0,
+  })
+
+  let lastEmitAt = 0
+  let advice
+  let feedback: string[] = []
+  try {
+    const attemptedDiplomacy = await queryAll<{ target_player: number; interaction: string }>(
+      `SELECT DISTINCT (parameters_json->>'target_player')::int AS target_player,
+              parameters_json->>'interaction' AS interaction
+       FROM action_executions
+       WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
+         AND action_code = 'open_diplomacy' AND submit_status = 'submitted'
+         AND parameters_json->>'target_player' ~ '^[0-9]+$'`,
+      [matchId, world.session, world.turn]
+    )
+    const failedExplorations = await queryAll<{ unit_id: number }>(
+      `SELECT DISTINCT (parameters_json->>'unit_id')::int AS unit_id FROM action_executions
+       WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
+         AND action_code = 'explore' AND verification_status = 'unverified'
+         AND verification_evidence_json->'moved' = 'false'::jsonb
+         AND verification_evidence_json->'moves_changed' = 'false'::jsonb
+         AND parameters_json->>'unit_id' ~ '^[0-9]+$'`,
+      [matchId, world.session, world.turn]
+    )
+    const blockedRows = await queryAll<{
+      action_code: string
+      parameters_json: Record<string, unknown>
+      submit_detail: string
+    }>(
+      `SELECT DISTINCT action_code, parameters_json, submit_detail
+       FROM action_executions
+       WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
+         AND status = 'blocked'`,
+      [matchId, world.session, world.turn]
+    )
+    const blockedActions = blockedRows.map((b) => ({
+      action_code: b.action_code,
+      unit_id:
+        b.parameters_json?.unit_id !== undefined && Number.isFinite(Number(b.parameters_json.unit_id))
+          ? Number(b.parameters_json.unit_id)
+          : undefined,
+      city_id:
+        b.parameters_json?.city_id !== undefined && Number.isFinite(Number(b.parameters_json.city_id))
+          ? Number(b.parameters_json.city_id)
+          : undefined,
+      item: typeof b.parameters_json?.item === 'string' ? b.parameters_json.item : undefined,
+      currency: typeof b.parameters_json?.currency === 'string' ? b.parameters_json.currency : undefined,
+      detail: b.submit_detail || undefined,
+    }))
+    const result = await reviewedPlan(
+      world,
+      {
+        learning,
+        inspect,
+        unitProgression: describeUnitProgression(gameState, inspect),
+        attemptedDiplomacy,
+        unsuccessfulExploreUnits: failedExplorations.map((a) => a.unit_id),
+        blockedActions,
+        units: payload.units,
+        cities: payload.cities,
+        config: cfg,
+        strategies: strategyCandidates,
+        userInstruction: userInstruction || undefined,
+        onDelta: (ev) => {
+          const now = Date.now()
+          // Throttle SSE broadcast to ~12fps so browser renders smoothly without flooding
+          if (now - lastEmitAt >= 80) {
+            lastEmitAt = now
+            updateLiveStream(matchId, {
+              active: true,
+              kind: 'plan',
+              turnNumber: payload.turnNumber,
+              reasoning: ev.reasoningTotal,
+              content: ev.contentTotal,
+              elapsedMs: ev.elapsedMs,
+            })
+          }
+        },
+      },
+      () => pauseFlags.has(matchId)
+    )
+    advice = result.advice
+    feedback = result.feedback
+  } finally {
+    clearLiveStream(matchId, payload.turnNumber)
+  }
+
+  const revRow = await queryOne<{ next_rev: number }>(
+    `SELECT COALESCE(MAX(revision), 0)::int + 1 AS next_rev
+     FROM decision_plans WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, payload.turnNumber]
+  )
+  const revision = revRow?.next_rev ?? 1
+  const planId = `plan-${randomUUID().slice(0, 12)}`
+
+  const stepStatus = cfg.action_mode === 'advise_only' ? 'advised_only' : 'awaiting_confirm'
+  const plannedSteps = advice.unit_final_actions.map((a, idx) => {
+    const stepId = `${planId}-s${idx + 1}`
+    const plannedBaseline = extractPlannedBaseline(a.action_code, a.parameters || {}, world)
+    return {
+      ...a,
+      step_id: stepId,
+      plan_id: planId,
+      request_id: `xw-${stepId}`,
+      expected_session: world.session,
+      expected_turn: world.turn,
+      ...(plannedBaseline !== undefined ? { planned_baseline: plannedBaseline } : {}),
+      execution_status: stepStatus,
+      verification_status: 'pending',
+      verification_summary: '',
+    }
+  })
+
+  const warnings = risks(world, advice.unit_final_actions, learning.memory)
+  const reviewReason = !world.combatObserved
+    ? '战斗视野缺失，无法评估单位安全。'
+    : warnings
+        .filter((r) => r.high)
+        .map((r) => r.text)
+        .join(' ')
+  const reportedLessonIds = [...new Set(plannedSteps.flatMap((step) => step.lesson_ids ?? []))]
+  const appliedLessons = learning.selectedLessons.filter((lesson) => reportedLessonIds.includes(lesson.id))
+  const strategyIds = advice.strategy_selection?.ids ?? []
+  const trace = {
+    version: VERSION,
+    memory: learning.memory,
+    lessons: learning.lessons,
+    providedLessons: learning.selectedLessons.map((l) => l.id),
+    applied: reportedLessonIds,
+    appliedLessons: reportedLessonIds,
+    strategies: strategyIds,
+    strategy_selection: advice.strategy_selection ?? null,
+    duration: advice.elapsed_ms,
+    context_usage: advice.context_usage || null,
+    feedback,
+    warnings,
+  }
+  const turnStatus = advice.parse_failed
+    ? 'blocked'
+    : cfg.action_mode === 'advise_only'
+    ? 'advised'
+    : 'pending_review'
+
+  await pool.query(
+    `INSERT INTO decision_plans (
+       id, match_id, turn_number, revision, observation_id, session, model_preset,
+       action_mode, status, parse_failed, parse_error, user_instruction, summary, steps_json, learning_json
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14::jsonb,$15::jsonb)`,
+    [
+      planId,
+      matchId,
+      payload.turnNumber,
+      revision,
+      world.observationId,
+      world.session,
+      CONFIG.modelPreset,
+      cfg.action_mode,
+      turnStatus,
+      advice.parse_failed,
+      advice.parse_error || '',
+      userInstruction || '',
+      advice.turn_summary,
+      JSON.stringify(plannedSteps),
+      JSON.stringify(trace),
+    ]
+  )
+  await recordLessonApplications({
+    lessons: appliedLessons,
+    planId,
+    matchId,
+    turn: payload.turnNumber,
+  })
+  if (userInstruction && userInstruction.trim().length > 0) {
+    scheduleAutonomousLearning(matchId)
+  }
+
+  const existing = await queryOne<{ thinking_chain_json: Array<Record<string, unknown>> }>(
+    `SELECT thinking_chain_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, payload.turnNumber]
+  )
+
+  const priorChain = Array.isArray(existing?.thinking_chain_json) ? existing.thinking_chain_json : []
+  const chain: Array<Record<string, unknown>> =
+    priorChain.length > 0
+      ? [...priorChain]
+      : [
+          {
+            id: `sys-${Date.now()}`,
+            role: 'system',
+            title: `回合 T${payload.turnNumber} 推演（第 ${revision} 版）`,
+            timestamp: formatNowTime(),
+            content: `目标：${cfg.victory_goal} · 风格：${cfg.intent_style} · 思考强度：${cfg.thinking_intensity} · 展开 ${strategyIds.length} 条策略 · 模型：${CONFIG.modelPreset}`,
+          },
+          {
+            id: `tool-inspect-${Date.now()}`,
+            role: 'tool_call',
+            tool_name: 'inspect_game',
+            status: world.quality === 'trusted' ? 'ok' : 'warning',
+            summary: `实机观测（${world.observationId.slice(0, 12)}）：${payload.units.length} 个单位、${payload.cities.length} 座城市、敌对 ${payload.factions.hostile.length}、阻塞 ${inspect.blocker}${world.warnings.length ? ` · 警告：${world.warnings.join('；')}` : ''}`,
+            payload: {
+              observation_id: world.observationId,
+              session: payload.session,
+              turn: payload.turnNumber,
+              quality: world.quality,
+              blocker: inspect.blocker,
+              ready_unit: inspect.ready_unit,
+              available_research: inspect.available_research,
+              units: inspect.units,
+              builder_tasks: inspect.builder_tasks || [],
+            },
+          },
+        ]
+
+  chain.push({
+    id: 'learning-' + planId,
+    role: 'tool_call',
+    tool_name: 'review_turn_memory',
+    status: warnings.length ? 'warning' : 'ok',
+    summary:
+      learning.memory.goal +
+      ' · 近期 ' +
+      learning.memory.recent.length +
+      ' 回合 · 已审核经验 ' +
+      learning.lessons.length +
+      ' 条供参考 · 模型引用 ' + reportedLessonIds.length + ' 条' +
+      (feedback.length ? ' · 初次风险 ' + feedback.length + ' 项' : '') +
+      (reviewReason ? ' · ' + reviewReason : ''),
+    payload: trace,
+  })
+  if (advice.knowledge_retrieved && advice.knowledge_retrieved.total_matched > 0) {
+    const preview = advice.knowledge_retrieved.matched_titles.slice(0, 8).join('、')
+    chain.push({
+      id: `wiki-${Date.now()}`,
+      role: 'tool_call',
+      tool_name: 'retrieve_civ6_knowledge',
+      status: 'ok',
+      summary: `自动检索官方《风云变幻》百科命中 ${advice.knowledge_retrieved.total_matched} 条：${preview}${advice.knowledge_retrieved.total_matched > 8 ? ' 等' : ''}`,
+      payload: {
+        total_matched: advice.knowledge_retrieved.total_matched,
+        matched_titles: advice.knowledge_retrieved.matched_titles,
+      },
+    })
+  }
+
+  const strategyTitleById = new Map(strategyCandidates.map((strategy) => [strategy.id, strategy.title]))
+  const matchedStrategies = strategyIds.map((id) => ({
+    id,
+    title: strategyTitleById.get(id) ?? id,
+  }))
+  const matchedLessons = learning.lessons.map((lesson) => ({
+    id: lesson.rule,
+    title: lesson.title,
+    category: lesson.category,
+    status: lesson.status,
+    applied: reportedLessonIds.includes(lesson.rule),
+  }))
+
+  if (advice.strategy_selection) {
+    const { candidateCount, mode } = advice.strategy_selection
+    const titles = matchedStrategies.map((s) => s.title)
+    const selectionLabel = mode === 'fallback' ? '选择失败，按优先级展开' : '展开'
+    chain.push({
+      id: 'strat-' + planId,
+      role: 'tool_call',
+      tool_name: 'select_turn_strategies',
+      status: mode === 'fallback' ? 'warning' : 'ok',
+      summary: `${candidateCount} 条候选策略 · ${selectionLabel} ${titles.length} 条${titles.length ? ' · ' + titles.join('、') : ''}`,
+      payload: { ...advice.strategy_selection, titles },
+    })
+  }
+
+  chain.push({
+    id: `thought-${Date.now()}`,
+    role: 'thought',
+    title: userInstruction
+      ? `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 结合指令重新推演 (Rev #${revision})`
+      : `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 小文（${CONFIG.modelPreset}）深度推演 (Rev #${revision})`,
+    duration_ms: advice.elapsed_ms,
+    content: advice.thought_process,
+  })
+
+  if (advice.parse_failed) {
+    chain.push({
+      id: `parse-warn-${Date.now()}`,
+      role: 'tool_call',
+      tool_name: 'plan_validator',
+      status: 'warning',
+      summary: advice.parse_error || '模型输出 JSON 解析失败，已暂停自动提交',
+      payload: { plan_id: planId, revision, parse_failed: true },
+    })
+  }
+
+  chain.push({
+    id: `decision-${Date.now()}`,
+    role: 'decision',
+    title: advice.parse_failed
+      ? `计划 Rev #${revision} 解析失败，等待人工核对`
+      : `收敛本回合 ${plannedSteps.length} 个待执行步骤（计划 Rev #${revision}）`,
+    content: advice.turn_summary,
+    payload: {
+      matched_strategies: matchedStrategies,
+      matched_lessons: matchedLessons,
+      strategy_candidate_count: advice.strategy_selection?.candidateCount ?? strategyCandidates.length,
+      strategy_mode: advice.strategy_selection?.mode ?? null,
+    },
+  })
+
+  await pool.query(
+    `INSERT INTO match_turns (
+       match_id, turn_number, status, summary, action_mode_used, thinking_duration_ms,
+       unit_action_count, hostile_alert_level, resources_json, units_json, cities_json,
+       factions_json, plans_json, thinking_chain_json, unit_final_actions_json, map_json,
+       context_usage_json
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10::jsonb,$11::jsonb,$12::jsonb,$13::jsonb,$14::jsonb,$15::jsonb,$16::jsonb,$17::jsonb)
+     ON CONFLICT (match_id, turn_number) DO UPDATE SET
+       status = EXCLUDED.status,
+       summary = EXCLUDED.summary,
+       action_mode_used = EXCLUDED.action_mode_used,
+       thinking_duration_ms = EXCLUDED.thinking_duration_ms,
+       unit_action_count = EXCLUDED.unit_action_count,
+       hostile_alert_level = EXCLUDED.hostile_alert_level,
+       resources_json = EXCLUDED.resources_json,
+       units_json = EXCLUDED.units_json,
+       cities_json = EXCLUDED.cities_json,
+       factions_json = EXCLUDED.factions_json,
+       plans_json = EXCLUDED.plans_json,
+       thinking_chain_json = EXCLUDED.thinking_chain_json,
+       unit_final_actions_json = EXCLUDED.unit_final_actions_json,
+       map_json = CASE WHEN EXCLUDED.map_json <> '{}'::jsonb THEN EXCLUDED.map_json ELSE match_turns.map_json END,
+       context_usage_json = CASE WHEN EXCLUDED.context_usage_json <> '{}'::jsonb THEN EXCLUDED.context_usage_json ELSE match_turns.context_usage_json END`,
+    [
+      matchId,
+      payload.turnNumber,
+      turnStatus,
+      advice.turn_summary,
+      cfg.action_mode,
+      advice.elapsed_ms,
+      plannedSteps.length,
+      payload.hostileAlert,
+      JSON.stringify(payload.resources),
+      JSON.stringify(payload.units),
+      JSON.stringify(payload.cities),
+      JSON.stringify(payload.factions),
+      JSON.stringify(payload.plans),
+      JSON.stringify(chain),
+      JSON.stringify(plannedSteps),
+      JSON.stringify(mapPayload),
+      JSON.stringify(advice.context_usage || {}),
+    ]
+  )
+
+  broadcastMatchEvent(matchId, 'turn_updated', { turnNumber: payload.turnNumber })
+
+  return {
+    turnNumber: payload.turnNumber,
+    session: payload.session,
+    planId,
+    observationId: world.observationId,
+    actionMode: cfg.action_mode,
+    userInstruction: '',
+    pendingStepsCount: plannedSteps.length,
+    lastError: advice.parse_failed
+      ? advice.parse_error || '模型输出解析失败，已暂停自动提交'
+      : reviewReason
+        ? '计划风险待复核。' + reviewReason
+        : '',
+  }
+}
+
+async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
+  const { matchId, turnNumber, lastError, approvedTurn, sameTurnLoops } = state
+  const cfg = await loadMatchConfig(matchId)
+
+  const resuming = resumingGate.delete(matchId)
+  if (!resuming && cfg.action_mode === 'advise_only') {
+    updateRuntime(matchId, {
+      running: false,
+      phase: 'idle',
+      phaseDetail: `T${turnNumber} 建议已生成（仅提示模式）`,
+      turnNumber,
+      actionMode: cfg.action_mode,
+      waitingForHuman: false,
+    })
+    return { actionMode: cfg.action_mode, nextRoute: 'stop', shouldStop: true }
+  }
+
+  const atLimit = cfg.action_mode === 'auto' && cfg.auto_stop_turn != null && turnNumber >= cfg.auto_stop_turn
+  if (atLimit) pauseFlags.add(matchId)
+  const isPaused = pauseFlags.has(matchId)
+  if (!resuming && cfg.action_mode === 'auto' && !isPaused && !lastError) {
+    updateRuntime(matchId, {
+      running: true,
+      phase: 'executing',
+      phaseDetail: `自动模式：正在执行 T${turnNumber} 全部步骤...`,
+      turnNumber,
+      actionMode: cfg.action_mode,
+      waitingForHuman: false,
+      paused: false,
+    })
+    return { actionMode: cfg.action_mode, nextRoute: 'execute' }
+  }
+
+  // Same-turn auto-continuation: user already clicked "下一步" for this turn,
+  // so automatically finish any follow-up sub-steps within the SAME turn until it rolls over to T+1.
+  if (
+    !resuming &&
+    cfg.action_mode === 'manual' &&
+    approvedTurn === turnNumber &&
+    sameTurnLoops > 0 &&
+    sameTurnLoops < 4 &&
+    !isPaused &&
+    !lastError
+  ) {
+    updateRuntime(matchId, {
+      running: true,
+      phase: 'executing',
+      phaseDetail: `继续完成 T${turnNumber} 剩余步骤（第 ${sameTurnLoops + 1} 段），完成后自动切至 T${turnNumber + 1}...`,
+      turnNumber,
+      actionMode: cfg.action_mode,
+      waitingForHuman: false,
+      paused: false,
+    })
+    return { actionMode: cfg.action_mode, nextRoute: 'execute' }
+  }
+
+  updateRuntime(matchId, {
+    running: false,
+    phase: isPaused ? 'paused' : 'waiting_human',
+    phaseDetail: lastError
+      ? `T${turnNumber} 执行出现异常（${lastError}），已挂起等待人工核对或发指令重思`
+      : atLimit
+        ? `已到 T${turnNumber} 评测暂停点，请在复盘与学习中调整暂停点`
+        : isPaused
+          ? `已暂停在 T${turnNumber}，可点击「下一步」或继续自动运行`
+          : `T${turnNumber} 规划就绪，点击「下一步」自动执行并衔接下回合思考`,
+    turnNumber,
+    actionMode: cfg.action_mode,
+    waitingForHuman: true,
+    paused: isPaused,
+    lastError: lastError || '',
+  })
+
+  // LangGraph native Human-in-the-Loop interrupt (checkpointed to PostgreSQL)
+  const decision = interrupt({
+    matchId,
+    turnNumber,
+    reason: lastError || 'awaiting_next_step',
+  }) as { decision?: 'approve' | 'rethink' | 'stop'; instruction?: string }
+
+  pauseFlags.delete(matchId)
+
+  if (decision?.decision === 'rethink') {
+    return {
+      actionMode: cfg.action_mode,
+      userInstruction: String(decision.instruction || ''),
+      lastError: '',
+      approvedTurn: 0,
+      sameTurnLoops: 0,
+      nextRoute: 'rethink',
+    }
+  }
+
+  if (
+    cfg.action_mode === 'auto' &&
+    lastError.startsWith('计划风险待复核。') &&
+    decision?.decision === 'approve'
+  ) {
+    return {
+      actionMode: cfg.action_mode,
+      lastError: '',
+      approvedTurn: 0,
+      sameTurnLoops: 0,
+      nextRoute: 'rethink',
+    }
+  }
+
+  if (decision?.decision === 'stop' || atLimit || cfg.action_mode === 'advise_only') {
+    updateRuntime(matchId, {
+      running: false,
+      phase: 'paused',
+      phaseDetail: '已手动暂停',
+      waitingForHuman: false,
+      paused: true,
+    })
+    return { actionMode: cfg.action_mode, nextRoute: 'stop', shouldStop: true }
+  }
+
+  return {
+    actionMode: cfg.action_mode,
+    lastError: '',
+    approvedTurn: turnNumber,
+    sameTurnLoops: 0,
+    nextRoute: 'execute',
+  }
+}
+
+async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
+  const { matchId, turnNumber } = state
+  const cfg = await loadMatchConfig(matchId)
+  if (cfg.action_mode === 'auto' && cfg.auto_stop_turn != null && turnNumber >= cfg.auto_stop_turn) {
+    return { lastError: '已到评测暂停点，请先调整暂停点', nextRoute: 'human_gate' }
+  }
+
+  updateRuntime(matchId, {
+    running: true,
+    phase: 'executing',
+    phaseDetail: `正在按序预检并执行 T${turnNumber} 步骤...`,
+    turnNumber,
+    actionMode: cfg.action_mode,
+    waitingForHuman: false,
+    lastError: '',
+  })
+
+  const matchMeta = await queryOne<{ host_name: string; external_match_id: string }>(
+    `SELECT host_name, external_match_id FROM matches WHERE id = $1`,
+    [matchId]
+  )
+  const existing = await queryOne<{
+    thinking_chain_json: Array<Record<string, unknown>>
+    unit_final_actions_json: Array<Record<string, unknown>>
+  }>(
+    `SELECT thinking_chain_json, unit_final_actions_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, turnNumber]
+  )
+
+  const actions = Array.isArray(existing?.unit_final_actions_json)
+    ? existing.unit_final_actions_json.map((a) => ({ ...a }))
+    : []
+  const chain = Array.isArray(existing?.thinking_chain_json)
+    ? [...existing.thinking_chain_json]
+    : []
+
+  const pendingIndices = actions
+    .map((a, i) => (a.execution_status === 'awaiting_confirm' ? i : -1))
+    .filter((i) => i >= 0)
+
+  let turnAdvancedTo: number | undefined
+  let matchFinished = false
+  let anyUnverified = false
+  let madeProgress = false
+
+  for (let stepOrder = 0; stepOrder < pendingIndices.length; stepOrder++) {
+    if (pauseFlags.has(matchId)) {
+      const pauseMsg = `已响应暂停请求，停止执行 T${turnNumber} 剩余步骤`
+      await pool.query(
+        `UPDATE match_turns SET status = 'pending_review', thinking_chain_json = $3::jsonb, unit_final_actions_json = $4::jsonb WHERE match_id = $1 AND turn_number = $2`,
+        [matchId, turnNumber, JSON.stringify(chain), JSON.stringify(actions)]
+      )
+      broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+      return { lastError: '', nextRoute: 'human_gate', phaseDetail: pauseMsg } as Partial<AgentStateType>
+    }
+
+    const idx = pendingIndices[stepOrder]
+    const step = actions[idx]
+    const actionCode = String(step.action_code || '')
+    const rawParams =
+      step.parameters && typeof step.parameters === 'object'
+        ? (step.parameters as Record<string, unknown>)
+        : {}
+    const expectedSession = String(step.expected_session || state.session || matchMeta?.external_match_id || '')
+    const expectedTurn = Number(step.expected_turn || turnNumber)
+    const stepId = String(step.step_id || `${state.planId || `t${turnNumber}`}-s${idx + 1}`)
+    const requestId = step.request_id ? String(step.request_id) : undefined
+
+    updateRuntime(matchId, {
+      phaseDetail: `正在预检并执行 T${turnNumber} 第 ${stepOrder + 1}/${pendingIndices.length} 步（${String(step.action_label || actionCode)}）...`,
+    })
+
+    const outcome = await executeVerifiedAction({
+      matchId,
+      planId: String(step.plan_id || state.planId || '') || null,
+      stepId,
+      stepIndex: idx,
+      requestId,
+      actionCode,
+      actionLabel: String(step.action_label || actionCode),
+      parameters: rawParams,
+      expectedSession,
+      expectedTurn,
+      actionMode: cfg.action_mode,
+      host: matchMeta?.host_name || CONFIG.defaultGameHost,
+      plannedBaseline: step.planned_baseline != null ? String(step.planned_baseline) : undefined,
+    })
+
+    step.step_id = outcome.stepId
+    step.request_id = outcome.requestId
+    step.execution_status = outcome.status
+    step.submit_status = outcome.submitStatus
+    step.verification_status = outcome.verificationStatus
+    step.verification_summary = outcome.verificationSummary
+    step.verification_evidence = outcome.evidence
+    step.player_override_detected = outcome.playerOverrideDetected
+
+    if (outcome.status === 'unverified') {
+      anyUnverified = true
+    }
+    if (outcome.status === 'confirmed' && actionCode !== 'end_turn') madeProgress = true
+    if (outcome.turnAdvancedTo && outcome.turnAdvancedTo > turnNumber) {
+      turnAdvancedTo = outcome.turnAdvancedTo
+    }
+    if (outcome.matchFinished) {
+      matchFinished = true
+    }
+
+    chain.push({
+      id: `tool-lg-${Date.now()}-${idx}`,
+      role: 'tool_call',
+      tool_name: `execute_game_action (${actionCode})`,
+      status: outcome.status === 'confirmed' ? 'ok' : 'warning',
+      summary: `${String(step.unit_name || '')} · ${String(step.action_label || actionCode)} → ${outcome.verificationSummary}`,
+      payload: {
+        step_id: outcome.stepId,
+        request_id: outcome.requestId,
+        status: outcome.status,
+        submit_status: outcome.submitStatus,
+        submit_detail: outcome.submitDetail,
+        verification_status: outcome.verificationStatus,
+        player_override_detected: outcome.playerOverrideDetected,
+        evidence: outcome.evidence,
+      },
+    })
+
+    if (outcome.shouldHaltRemaining) {
+      const evidenceBlocker = String(outcome.evidence?.blocker || '')
+      const evidenceDialogue = outcome.evidence?.dialogue as { choices?: unknown[] } | undefined
+      const hasActionableDialogue = Boolean(
+        evidenceDialogue && Array.isArray(evidenceDialogue.choices) && evidenceDialogue.choices.length > 0
+      )
+      const isActionableSameTurnBlocker =
+        actionCode === 'end_turn' &&
+        outcome.status === 'waiting' &&
+        outcome.evidence?.active === true &&
+        evidenceBlocker !== '' &&
+        evidenceBlocker !== 'NO_ENDTURN_BLOCKING' &&
+        state.sameTurnLoops < 3
+      const isEndTurnTransitionOrDialogue =
+        actionCode === 'end_turn' &&
+        outcome.status === 'waiting' &&
+        (hasActionableDialogue || outcome.evidence?.active === false) &&
+        state.sameTurnLoops < 3
+
+      if (isActionableSameTurnBlocker || isEndTurnTransitionOrDialogue) {
+        await pool.query(
+          `UPDATE match_turns SET status = 'in_progress', thinking_chain_json = $3::jsonb, unit_final_actions_json = $4::jsonb WHERE match_id = $1 AND turn_number = $2`,
+          [matchId, turnNumber, JSON.stringify(chain), JSON.stringify(actions)]
+        )
+        if (state.planId) {
+          await pool.query(`UPDATE decision_plans SET status = 'in_progress' WHERE id = $1`, [state.planId])
+        }
+        broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+        return {
+          turnNumber,
+          sameTurnLoops: madeProgress ? 0 : state.sameTurnLoops + 1,
+          lastError: '',
+          lastFailureSignature: '',
+          nextRoute: 'observe',
+        }
+      }
+
+      const nextTurnStatus =
+        outcome.status === 'waiting'
+          ? 'waiting_settlement'
+          : outcome.status === 'blocked' || outcome.status === 'overridden_by_player'
+          ? 'blocked'
+          : 'unresolved'
+
+      await pool.query(
+        `UPDATE match_turns SET status = $3, thinking_chain_json = $4::jsonb, unit_final_actions_json = $5::jsonb WHERE match_id = $1 AND turn_number = $2`,
+        [matchId, turnNumber, nextTurnStatus, JSON.stringify(chain), JSON.stringify(actions)]
+      )
+      if (state.planId) {
+        await pool.query(`UPDATE decision_plans SET status = $2 WHERE id = $1`, [state.planId, nextTurnStatus])
+      }
+      broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+      scheduleAutonomousLearning(matchId)
+
+      const failSig = `${expectedSession}:${expectedTurn}:${actionCode}:${outcome.submitDetail || outcome.status}`
+      const repeated = Boolean(state.lastFailureSignature && state.lastFailureSignature === failSig)
+
+      // In auto mode, a pure preflight rejection (submitStatus === 'blocked', zero game writes)
+      // that has not repeated should automatically replan with blockedActions fed back instead of waking the human.
+      const canAutoReplanBlocked =
+        cfg.action_mode === 'auto' &&
+        outcome.status === 'blocked' &&
+        outcome.submitStatus === 'blocked' &&
+        !repeated &&
+        state.sameTurnLoops < 3
+
+      if (canAutoReplanBlocked) {
+        chain.push({
+          id: `auto-recover-${Date.now()}`,
+          role: 'system',
+          title: `预检拒绝自动换方案（T${turnNumber} · ${actionCode}）`,
+          timestamp: formatNowTime(),
+          content: `${outcome.verificationSummary}。未对游戏产生写入，自动刷新观测并避开该不可执行动作重新规划。`,
+        })
+        await pool.query(
+          `UPDATE match_turns SET status = 'in_progress', thinking_chain_json = $3::jsonb, unit_final_actions_json = $4::jsonb WHERE match_id = $1 AND turn_number = $2`,
+          [matchId, turnNumber, JSON.stringify(chain), JSON.stringify(actions)]
+        )
+        if (state.planId) {
+          await pool.query(`UPDATE decision_plans SET status = 'in_progress' WHERE id = $1`, [state.planId])
+        }
+        broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+        return {
+          turnNumber,
+          sameTurnLoops: state.sameTurnLoops + 1,
+          lastError: '',
+          lastFailureSignature: failSig,
+          nextRoute: 'observe',
+        }
+      }
+
+      const haltMsg = repeated
+        ? `同局面同动作重复受阻（${outcome.verificationSummary}），已停止自动循环，请人工核对。`
+        : outcome.verificationSummary
+
+      return {
+        lastError: haltMsg,
+        lastFailureSignature: failSig,
+        nextRoute: 'human_gate',
+      }
+    }
+
+    // Persist incremental verified progress to PostgreSQL
+    await pool.query(
+      `UPDATE match_turns SET thinking_chain_json = $3::jsonb, unit_final_actions_json = $4::jsonb WHERE match_id = $1 AND turn_number = $2`,
+      [matchId, turnNumber, JSON.stringify(chain), JSON.stringify(actions)]
+    )
+    broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+  }
+
+  const advanced = Boolean((turnAdvancedTo && turnAdvancedTo > turnNumber) || matchFinished)
+  const finalTurnStatus = advanced
+    ? 'settled'
+    : anyUnverified
+    ? 'unverified'
+    : pendingIndices.length > 0
+    ? 'in_progress'
+    : 'pending_review'
+
+  await pool.query(
+    `UPDATE match_turns SET status = $3, thinking_chain_json = $4::jsonb, unit_final_actions_json = $5::jsonb WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, turnNumber, finalTurnStatus, JSON.stringify(chain), JSON.stringify(actions)]
+  )
+  if (state.planId) {
+    await pool.query(`UPDATE decision_plans SET status = $2 WHERE id = $1`, [state.planId, finalTurnStatus])
+  }
+  broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+  if (advanced) {
+    scheduleAutonomousLearning(matchId)
+  }
+
+  return {
+    turnNumber: turnAdvancedTo ?? turnNumber,
+    sameTurnLoops: advanced || madeProgress ? 0 : state.sameTurnLoops + 1,
+    lastError: '',
+    lastFailureSignature: '',
+    nextRoute: 'observe',
+  }
+}
+
+type CompiledGraph = ReturnType<typeof buildCompiledGraph>
+
+function buildCompiledGraph(checkpointer: PostgresSaver) {
+  return new StateGraph(AgentState)
+    .addNode('observe', observeNode)
+    .addNode('plan_and_think', planAndThinkNode)
+    .addNode('human_gate', humanGateNode)
+    .addNode('execute_steps', executeStepsNode)
+    .addEdge(START, 'observe')
+    .addConditionalEdges('observe', (state) => (state.shouldStop ? END : 'plan_and_think'), [
+      'plan_and_think',
+      END,
+    ])
+    .addConditionalEdges('plan_and_think', (state) => (state.shouldStop ? END : 'human_gate'), [END, 'human_gate'])
+    .addConditionalEdges(
+      'human_gate',
+      (state) => {
+        if (state.nextRoute === 'execute') return 'execute_steps'
+        if (state.nextRoute === 'rethink') return 'plan_and_think'
+        return END
+      },
+      ['execute_steps', 'plan_and_think', END]
+    )
+    .addConditionalEdges(
+      'execute_steps',
+      (state) => (state.nextRoute === 'human_gate' ? 'human_gate' : 'observe'),
+      ['observe', 'human_gate']
+    )
+    .compile({ checkpointer })
+}
+
+let compiledGraphPromise: Promise<CompiledGraph> | null = null
+
+export async function getAgentGraph(): Promise<CompiledGraph> {
+  if (!compiledGraphPromise) {
+    compiledGraphPromise = (async () => {
+      const checkpointer = new PostgresSaver(pool)
+      await checkpointer.setup()
+      return buildCompiledGraph(checkpointer)
+    })()
+  }
+  return compiledGraphPromise
+}
+
+function threadConfig(matchId: string) {
+  return {
+    configurable: { thread_id: `xiaowen-match:${matchId}` },
+    recursionLimit: 1000,
+  }
+}
+
+async function isInterruptedAtHumanGate(graph: CompiledGraph, matchId: string): Promise<boolean> {
+  try {
+    const snap = await graph.getState(threadConfig(matchId))
+    return Array.isArray(snap?.next) && snap.next.includes('human_gate')
+  } catch {
+    return false
+  }
+}
+
+function launchBackground(matchId: string, runner: () => Promise<void>): void {
+  const existing = activePromises.get(matchId)
+  if (existing) return
+
+  const task = (async () => {
+    try {
+      await runner()
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.error(`[agentGraph] match=${matchId} error:`, msg)
+      updateRuntime(matchId, {
+        running: false,
+        phase: 'error',
+        phaseDetail: `运行异常：${msg}`,
+        lastError: msg,
+        waitingForHuman: false,
+      })
+    } finally {
+      resumingGate.delete(matchId)
+      activePromises.delete(matchId)
+    }
+  })()
+
+  activePromises.set(matchId, task)
+}
+
+export async function getAgentStatus(matchId: string): Promise<AgentRuntimeStatus> {
+  const match = await queryOne<{ current_turn: number }>(`SELECT current_turn FROM matches WHERE id = $1`, [matchId])
+  const cfg = await loadMatchConfig(matchId)
+  const current = runtimeMap.get(matchId)
+  if (current) {
+    return {
+      ...current,
+      actionMode: cfg.action_mode,
+      turnNumber: Math.max(current.turnNumber, match?.current_turn || 1),
+    }
+  }
+
+  // Hydrate suspended interrupt state from PostgreSQL checkpoint after server restart
+  const graph = await getAgentGraph()
+  let interrupted = false
+  let checkpointError = ''
+  try {
+    const snap = await graph.getState(threadConfig(matchId))
+    interrupted = Array.isArray(snap?.next) && snap.next.includes('human_gate')
+    const snapVals = snap?.values as Partial<AgentStateType> | undefined
+    if (snapVals?.lastError) {
+      checkpointError = String(snapVals.lastError)
+    }
+    if (!checkpointError && Array.isArray(snap?.tasks)) {
+      for (const task of snap.tasks) {
+        const intrs = (task as { interrupts?: Array<{ value?: { reason?: string } }> }).interrupts
+        if (Array.isArray(intrs)) {
+          for (const intr of intrs) {
+            const reason = String(intr?.value?.reason || '')
+            if (reason && reason !== 'awaiting_next_step') {
+              checkpointError = reason
+              break
+            }
+          }
+        }
+        if (checkpointError) break
+      }
+    }
+  } catch {
+    interrupted = false
+  }
+
+  const turnNum = match?.current_turn || 1
+  const latestTurn = await queryOne<{
+    status: string
+    summary: string
+    unit_final_actions_json: Array<Record<string, unknown>>
+  }>(
+    `SELECT status, summary, unit_final_actions_json
+     FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, turnNum]
+  )
+
+  const pendingSteps = Array.isArray(latestTurn?.unit_final_actions_json)
+    ? latestTurn.unit_final_actions_json.filter((a) => a.execution_status === 'awaiting_confirm').length
+    : 0
+  const effectiveError =
+    checkpointError ||
+    (latestTurn?.status === 'blocked'
+      ? latestTurn.summary || '当前回合受阻，请核对或点击「重新思考」'
+      : '')
+
+  return updateRuntime(matchId, {
+    running: false,
+    phase: interrupted ? (cfg.action_mode === 'auto' ? 'paused' : 'waiting_human') : 'idle',
+    phaseDetail: interrupted
+      ? effectiveError
+        ? `T${turnNum} 执行出现异常（${effectiveError}），已暂停等待核对或点击「启动运行 / 重新思考」`
+        : pendingSteps > 0
+        ? `T${turnNum} 规划就绪，点击「下一步」执行并自动衔接下回合思考`
+        : `T${turnNum} 当前无待执行步骤，点击「重新思考」或「启动运行」继续`
+      : '等待启动',
+    turnNumber: turnNum,
+    actionMode: cfg.action_mode,
+    waitingForHuman: interrupted,
+    paused: pauseFlags.has(matchId) || (interrupted && cfg.action_mode === 'auto'),
+    lastError: effectiveError,
+  })
+}
+
+export async function startAgentLoop(matchId: string, userInstruction = ''): Promise<AgentRuntimeStatus> {
+  pauseFlags.delete(matchId)
+  const graph = await getAgentGraph()
+  const interrupted = await isInterruptedAtHumanGate(graph, matchId)
+
+  if (activePromises.has(matchId)) {
+    return getAgentStatus(matchId)
+  }
+
+  const cfg = await loadMatchConfig(matchId)
+  const status = updateRuntime(matchId, {
+    running: true,
+    phase: interrupted && userInstruction ? 'thinking' : 'observing',
+    phaseDetail: userInstruction
+      ? '小文正在结合你的指令重新推演...'
+      : '正在同步实机局势...',
+    actionMode: cfg.action_mode,
+    waitingForHuman: false,
+    paused: false,
+    lastError: '',
+  })
+
+  launchBackground(matchId, async () => {
+    if (interrupted) {
+      resumingGate.add(matchId)
+      await graph.invoke(
+        new Command({
+          resume: userInstruction
+            ? { decision: 'rethink', instruction: userInstruction }
+            : { decision: 'rethink', instruction: '' },
+        }),
+        threadConfig(matchId)
+      )
+    } else {
+      await graph.invoke(
+        { matchId, userInstruction, sameTurnLoops: 0, lastError: '', lastFailureSignature: '' },
+        threadConfig(matchId)
+      )
+    }
+  })
+
+  return status
+}
+
+export async function approveAgentNextStep(matchId: string): Promise<AgentRuntimeStatus> {
+  pauseFlags.delete(matchId)
+  const graph = await getAgentGraph()
+  const interrupted = await isInterruptedAtHumanGate(graph, matchId)
+
+  if (activePromises.has(matchId)) {
+    return getAgentStatus(matchId)
+  }
+
+  const cfg = await loadMatchConfig(matchId)
+  const match = await queryOne<{ current_turn: number }>(`SELECT current_turn FROM matches WHERE id = $1`, [matchId])
+  const turnNum = match?.current_turn || 1
+
+  const status = updateRuntime(matchId, {
+    running: true,
+    phase: 'executing',
+    phaseDetail: `正在执行 T${turnNum} 步骤，完成后将自动推进并思考下一回合...`,
+    turnNumber: turnNum,
+    actionMode: cfg.action_mode,
+    waitingForHuman: false,
+    paused: false,
+    lastError: '',
+  })
+
+  launchBackground(matchId, async () => {
+    if (interrupted) {
+      resumingGate.add(matchId)
+      await graph.invoke(new Command({ resume: { decision: 'approve' } }), threadConfig(matchId))
+    } else {
+      // If server restarted on a turn that already had pending steps before LangGraph existed:
+      // execute pending steps cleanly then enter observe -> plan_and_think -> human_gate loop!
+      const turnRow = await queryOne<{ unit_final_actions_json: Array<Record<string, unknown>> }>(
+        `SELECT unit_final_actions_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+        [matchId, turnNum]
+      )
+      const hasPending = (turnRow?.unit_final_actions_json || []).some(
+        (a) => a.execution_status === 'awaiting_confirm'
+      )
+      if (hasPending) {
+        const res = await executeStepsNode({
+          matchId,
+          turnNumber: turnNum,
+          session: '',
+          actionMode: cfg.action_mode,
+          userInstruction: '',
+          lastError: '',
+          nextRoute: '',
+          shouldStop: false,
+          pendingStepsCount: 0,
+          approvedTurn: turnNum,
+          sameTurnLoops: 0,
+          planId: '',
+          observationId: '',
+          lastFailureSignature: '',
+        })
+        if (res.lastError) {
+          updateRuntime(matchId, {
+            running: false,
+            phase: 'waiting_human',
+            phaseDetail: `执行异常：${res.lastError}`,
+            lastError: res.lastError,
+            waitingForHuman: true,
+          })
+          return
+        }
+      }
+      await graph.invoke({ matchId, userInstruction: '' }, threadConfig(matchId))
+    }
+  })
+
+  return status
+}
+
+export async function pauseAgentLoop(matchId: string): Promise<AgentRuntimeStatus> {
+  pauseFlags.add(matchId)
+  return updateRuntime(matchId, {
+    paused: true,
+    phaseDetail: activePromises.has(matchId)
+      ? '已请求暂停，当前步骤完成后将停在人工确认处'
+      : '已暂停',
+  })
+}

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="435" viewBox="0 0 1200 435" text-anchor="middle" font-family="Arial,Noto Sans CJK SC,sans-serif">
+<title>Lesson lifecycle</title>
+<rect width="1200" height="435" rx="20" fill="#0d192b"/>
+<defs><path id="tip" d="M-9-7 0 0-9 7" stroke-linejoin="round" stroke-linecap="round" fill="none"/></defs>
+<rect x="30" y="202" width="248" height="96" rx="14" stroke="#86c1ff" stroke-opacity=".7" fill="#86c1ff" fill-opacity=".08"/>
+<text x="154" y="246" font-size="24" fill="#86c1ff" font-weight="700">Reflection</text>
+<text x="154" y="279" font-size="19" fill="#d2e1f5" font-weight="400">Low scores or incidents</text>
+<rect x="30" y="42" width="248" height="96" rx="14" stroke="#86c1ff" stroke-opacity=".7" fill="#86c1ff" fill-opacity=".08"/>
+<text x="154" y="86" font-size="24" fill="#86c1ff" font-weight="700">Direct trial inputs</text>
+<text x="154" y="119" font-size="19" fill="#d2e1f5" font-weight="400">Feedback or audits</text>
+<rect x="341" y="202" width="248" height="96" rx="14" stroke="#86c1ff" stroke-opacity=".7" fill="#86c1ff" fill-opacity=".08"/>
+<text x="465" y="246" font-size="24" fill="#86c1ff" font-weight="700">Blind review</text>
+<text x="465" y="279" font-size="19" fill="#d2e1f5" font-weight="400">Replay past decisions</text>
+<rect x="653" y="202" width="248" height="96" rx="14" stroke="#44e7c2" stroke-opacity=".7" fill="#44e7c2" fill-opacity=".08"/>
+<text x="777" y="246" font-size="24" fill="#44e7c2" font-weight="700">Live trial</text>
+<text x="777" y="279" font-size="19" fill="#d2e1f5" font-weight="400">Track outcomes in play</text>
+<rect x="922" y="42" width="248" height="96" rx="14" stroke="#44e7c2" stroke-opacity=".7" fill="#44e7c2" fill-opacity=".08"/>
+<text x="1046" y="86" font-size="24" fill="#44e7c2" font-weight="700">Active</text>
+<text x="1046" y="119" font-size="19" fill="#d2e1f5" font-weight="400">Retrieve when relevant</text>
+<rect x="922" y="302" width="248" height="96" rx="14" stroke="#ffb988" stroke-opacity=".7" fill="#ffb988" fill-opacity=".08"/>
+<text x="1046" y="346" font-size="24" fill="#ffb988" font-weight="700">Retired or disabled</text>
+<text x="1046" y="379" font-size="19" fill="#d2e1f5" font-weight="400">Exclude from retrieval</text>
+<g stroke="#86c1ff" stroke-width="2.6" fill="none"><path d="M278 250H333"/><use href="#tip" transform="translate(333 250) rotate(0)"/></g>
+<g stroke="#44e7c2" stroke-width="2.6" fill="none"><path d="M589 250H645"/><use href="#tip" transform="translate(645 250) rotate(0)"/></g>
+<text x="621" y="232" font-size="17" fill="#44e7c2" font-weight="400">Pass</text>
+<g stroke="#44e7c2" stroke-width="2.6" fill="none"><path d="M278 90H777V194"/><use href="#tip" transform="translate(777 194) rotate(90)"/></g>
+<text x="493" y="75" font-size="20" fill="#44e7c2" font-weight="400">Eligible for direct trial</text>
+<g stroke="#44e7c2" stroke-width="2.6" fill="none"><path d="M901 250H1046V146"/><use href="#tip" transform="translate(1046 146) rotate(-90)"/></g>
+<text x="981" y="233" font-size="20" fill="#44e7c2" font-weight="400">Promote</text>
+<g stroke="#ffb988" stroke-width="2.6" fill="none"><path d="M777 298V350H914"/><use href="#tip" transform="translate(914 350) rotate(0)"/></g>
+<text x="849" y="335" font-size="19" fill="#ffb988" font-weight="400">Regress</text>
+<g stroke="#ffb988" stroke-width="2.6" fill="none"><path d="M465 298V350H777"/><use href="#tip" transform="translate(777 350) rotate(0)"/></g>
+<text x="608" y="333" font-size="20" fill="#ffb988" font-weight="400">Failed review</text>
+</svg>

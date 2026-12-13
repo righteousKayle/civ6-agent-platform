@@ -1,0 +1,771 @@
+import { useEffect, useMemo, useState } from 'react'
+import {
+  ChevronRight,
+  Globe,
+  Pencil,
+  Play,
+  RefreshCw,
+  Search,
+  ShieldCheck,
+  ShieldOff,
+  Trash2,
+} from 'lucide-react'
+import { LibraryTransfer } from '../LibraryTransfer'
+import {
+  buttonCls,
+  categoryLabel,
+  formatConditionTags,
+  formatScopeChips,
+  getStage,
+  originBadge,
+  panelCls,
+  rulesetLabel,
+  statusBadge,
+  triggerLabel,
+  type DynamicLesson,
+  type GlobalLearningPayload,
+  type LessonStage,
+} from './types'
+
+type StageFilter = 'all' | LessonStage
+type OriginFilter = 'all' | DynamicLesson['origin']
+
+export function GlobalLessonsPanel({
+  data,
+  loading,
+  error,
+  busy,
+  rulesetFilter,
+  highlightedLessonId,
+  onClearHighlight,
+  onChangeRuleset,
+  onRefresh,
+  onLessonAction,
+  onOpenMatch,
+  onOpenExperiment,
+  notify,
+}: {
+  data: GlobalLearningPayload | null
+  loading: boolean
+  error: string
+  busy: string
+  rulesetFilter: string
+  highlightedLessonId: string
+  onClearHighlight: () => void
+  onChangeRuleset: (ruleset: string) => void
+  onRefresh: () => Promise<void>
+  onLessonAction: (action: 'status' | 'edit' | 'delete' | 'gate', body: Record<string, unknown>) => Promise<void>
+  onOpenMatch: (matchId: string) => void
+  onOpenExperiment: (group: string) => void
+  notify: (text: string, tone?: 'lime' | 'amber') => void
+}) {
+  const [subTab, setSubTab] = useState<'library' | 'audit'>('library')
+  const [stageFilter, setStageFilter] = useState<StageFilter>('all')
+  const [originFilter, setOriginFilter] = useState<OriginFilter>('all')
+  const [query, setQuery] = useState('')
+  const [editingLessonId, setEditingLessonId] = useState('')
+  const [editTitle, setEditTitle] = useState('')
+  const [editAdvice, setEditAdvice] = useState('')
+  const [editAnti, setEditAnti] = useState('')
+  const [editCondJson, setEditCondJson] = useState('')
+
+  useEffect(() => {
+    if (!highlightedLessonId) return
+    setSubTab('library')
+    setStageFilter('all')
+    setOriginFilter('all')
+    setQuery('')
+    const timer = setTimeout(() => {
+      const el = document.getElementById(`lesson-card-${highlightedLessonId}`)
+      if (el) {
+        const parentDetails = el.closest('details')
+        if (parentDetails) parentDetails.open = true
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+      }
+    }, 80)
+    return () => clearTimeout(timer)
+  }, [highlightedLessonId, data])
+
+  const lessons = data?.dynamicLessons ?? []
+  const gateRuns = data?.gateRuns ?? []
+  const reflections = data?.reflections ?? []
+
+  const lessonTitleById = useMemo(
+    () => new Map(lessons.map((l) => [l.id, l.title])),
+    [lessons],
+  )
+
+  const counts = useMemo(() => {
+    let activeGlobal = 0
+    let trial = 0
+    let pendingGate = 0
+    let inactive = 0
+    for (const l of lessons) {
+      const st = getStage(l)
+      if (st === 'active_global') activeGlobal++
+      else if (st === 'verifying') {
+        if (l.status === 'trial') trial++
+        else pendingGate++
+      } else {
+        inactive++
+      }
+    }
+    return {
+      total: lessons.length,
+      activeGlobal,
+      verifying: trial + pendingGate,
+      trial,
+      pendingGate,
+      inactive,
+      gatePass: gateRuns.filter((g) => g.verdict === 'pass').length,
+      gateTotal: gateRuns.length,
+    }
+  }, [lessons, gateRuns])
+
+  const filteredLessons = useMemo(() => {
+    const q = query.trim().toLowerCase()
+    return lessons.filter((l) => {
+      if (stageFilter !== 'all' && getStage(l) !== stageFilter) return false
+      if (originFilter !== 'all' && l.origin !== originFilter) return false
+      if (q) {
+        const haystack = [
+          l.title,
+          l.advice,
+          l.antiPattern,
+          l.id,
+          ...(l.sources ?? []).flatMap((s) => [s.matchTitle, s.experimentGroup]),
+        ]
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(q)) return false
+      }
+      return true
+    })
+  }, [lessons, stageFilter, originFilter, query])
+
+  const grouped = useMemo(() => {
+    return {
+      activeGlobal: filteredLessons.filter((l) => getStage(l) === 'active_global'),
+      verifying: filteredLessons.filter((l) => getStage(l) === 'verifying'),
+      inactive: filteredLessons.filter((l) => getStage(l) === 'inactive'),
+    }
+  }, [filteredLessons])
+
+  function renderLessonCard(l: DynamicLesson) {
+    const badge = statusBadge[l.status]
+    const origin = originBadge[l.origin]
+    const scopeChips = formatScopeChips(l)
+    const condTags = formatConditionTags(l.condition)
+    const isHighlighted = highlightedLessonId === l.id
+
+    return (
+      <article
+        id={`lesson-card-${l.id}`}
+        key={l.id}
+        className={
+          panelCls +
+          ' space-y-2.5 transition-colors ' +
+          (isHighlighted ? 'border-lime ring-1 ring-lime/40' : '')
+        }
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span className={`rounded border px-2 py-0.5 text-xs font-medium ${badge.cls}`}>{badge.label}</span>
+          <span className="rounded bg-ink px-2 py-0.5 text-xs text-muted">
+            {categoryLabel[l.category] || l.category}
+          </span>
+          <span className={`rounded px-2 py-0.5 text-xs ${origin.cls}`}>{origin.label}</span>
+          <b className="text-sm text-text">{l.title}</b>
+          <span className="ml-auto font-mono text-xs text-muted num">
+            置信度 {(l.confidence * 100).toFixed(0)}% · 命中 {l.stats.hits} · 结算 {l.stats.settled}（胜{' '}
+            {l.stats.wins} / 退 {l.stats.regressions} · 均分差 {l.stats.avgDelta >= 0 ? '+' : ''}
+            {l.stats.avgDelta}）
+          </span>
+        </div>
+
+        {/* Scope & Condition Strip */}
+        <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-ink/80 px-2.5 py-2 text-xs">
+          <span className="text-faint">生效范围</span>
+          {scopeChips.map((chip) => (
+            <span
+              key={chip.text}
+              className={
+                chip.accent
+                  ? 'rounded border border-amber/35 bg-amber/10 px-1.5 py-0.5 text-[11px] text-amber'
+                  : 'rounded border border-line bg-panel px-1.5 py-0.5 text-[11px] text-text'
+              }
+            >
+              {chip.text}
+            </span>
+          ))}
+          {condTags.length > 0 && (
+            <>
+              <span className="ml-1.5 text-faint">触发条件</span>
+              {condTags.map((tag) => (
+                <span key={tag} className="rounded bg-raised px-1.5 py-0.5 text-[11px] text-muted">
+                  {tag}
+                </span>
+              ))}
+            </>
+          )}
+        </div>
+
+        {editingLessonId === l.id ? (
+          <div className="space-y-2 rounded-lg bg-ink p-3 text-xs">
+            <input
+              className="w-full rounded border border-line bg-panel px-2.5 py-1.5 text-sm text-text"
+              value={editTitle}
+              onChange={(e) => setEditTitle(e.target.value)}
+              placeholder="经验标题"
+            />
+            <textarea
+              rows={3}
+              className="w-full rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+              value={editAdvice}
+              onChange={(e) => setEditAdvice(e.target.value)}
+              placeholder="决策指导"
+            />
+            <input
+              className="w-full rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+              value={editAnti}
+              onChange={(e) => setEditAnti(e.target.value)}
+              placeholder="失效 / 反例条件"
+            />
+            <input
+              className="w-full rounded border border-line bg-panel px-2.5 py-1.5 font-mono text-xs text-text"
+              value={editCondJson}
+              onChange={(e) => setEditCondJson(e.target.value)}
+              placeholder='触发条件 JSON，如 {"min_turn":1,"leaders":["秦始皇"]}'
+            />
+            <div className="flex gap-2">
+              <button
+                type="button"
+                className={buttonCls + ' border-lime/50 text-lime'}
+                disabled={!!busy}
+                onClick={async () => {
+                  let parsedCond: Record<string, unknown> | undefined
+                  try {
+                    parsedCond = JSON.parse(editCondJson)
+                  } catch {
+                    notify('触发条件必须是合法 JSON', 'amber')
+                    return
+                  }
+                  await onLessonAction('edit', {
+                    lessonId: l.id,
+                    title: editTitle,
+                    advice: editAdvice,
+                    antiPattern: editAnti,
+                    condition: parsedCond,
+                  })
+                  setEditingLessonId('')
+                }}
+              >
+                保存修改
+              </button>
+              <button type="button" className={buttonCls} onClick={() => setEditingLessonId('')}>
+                取消
+              </button>
+            </div>
+          </div>
+        ) : (
+          <>
+            <p className="text-sm leading-relaxed text-text">{l.advice}</p>
+            {l.antiPattern && <p className="text-xs text-muted">失效 / 反例条件：{l.antiPattern}</p>}
+          </>
+        )}
+
+        {/* Provenance Strip */}
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
+          <span className="text-faint">提炼来源：</span>
+          {l.origin === 'builtin' ? (
+            <span>系统内置通用安全护栏</span>
+          ) : l.sources && l.sources.length > 0 ? (
+            l.sources.map((src) => (
+              <span
+                key={src.matchId}
+                className="inline-flex flex-wrap items-center gap-1 rounded border border-line bg-ink px-2 py-0.5"
+              >
+                <button
+                  type="button"
+                  onClick={() => onOpenMatch(src.matchId)}
+                  className="text-text hover:text-lime hover:underline"
+                  title="查看来源对局复盘"
+                >
+                  {src.matchTitle}
+                </button>
+                {src.turns.length > 0 && (
+                  <span className="font-mono text-[11px] text-faint">
+                    ({src.turns.slice(0, 4).map((t) => `T${t}`).join(', ')}
+                    {src.turns.length > 4 ? '…' : ''})
+                  </span>
+                )}
+                {src.experimentGroup && (
+                  <button
+                    type="button"
+                    onClick={() => onOpenExperiment(src.experimentGroup)}
+                    className="rounded bg-sky-400/10 px-1.5 py-0.5 text-[10px] text-sky-300 hover:underline"
+                    title="跳转到该实验组对照"
+                  >
+                    实验组：{src.experimentGroup} · 第 {src.runIndex} 轮
+                  </button>
+                )}
+              </span>
+            ))
+          ) : (
+            <span>跨局归纳（未关联到现存对局记录）</span>
+          )}
+        </div>
+
+        {/* Actions */}
+        <div className="flex flex-wrap gap-2 pt-1">
+          {l.status === 'candidate' && (
+            <button
+              type="button"
+              className={buttonCls}
+              disabled={!!busy}
+              onClick={() => void onLessonAction('gate', { lessonId: l.id })}
+            >
+              <Play className="mr-1 inline h-3 w-3" />
+              立即跑自动门禁
+            </button>
+          )}
+          {l.status !== 'locked_disabled' ? (
+            <button
+              type="button"
+              className={buttonCls}
+              disabled={!!busy}
+              onClick={() => void onLessonAction('status', { lessonId: l.id, status: 'locked_disabled' })}
+            >
+              <ShieldOff className="mr-1 inline h-3 w-3" />
+              人工停用
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={buttonCls}
+              disabled={!!busy}
+              onClick={() => void onLessonAction('status', { lessonId: l.id, status: 'trial' })}
+            >
+              恢复灰度验证
+            </button>
+          )}
+          {l.status !== 'locked_active' ? (
+            <button
+              type="button"
+              className={buttonCls}
+              disabled={!!busy}
+              onClick={() => void onLessonAction('status', { lessonId: l.id, status: 'locked_active' })}
+            >
+              <ShieldCheck className="mr-1 inline h-3 w-3" />
+              锁定全局常驻
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={buttonCls}
+              disabled={!!busy}
+              onClick={() => void onLessonAction('status', { lessonId: l.id, status: 'active' })}
+            >
+              解除锁定（恢复自动）
+            </button>
+          )}
+          <button
+            type="button"
+            className={buttonCls}
+            disabled={!!busy}
+            onClick={() => {
+              setEditingLessonId(l.id)
+              setEditTitle(l.title)
+              setEditAdvice(l.advice)
+              setEditAnti(l.antiPattern)
+              setEditCondJson(JSON.stringify(l.condition))
+            }}
+          >
+            <Pencil className="mr-1 inline h-3 w-3" />
+            编辑
+          </button>
+          {l.origin !== 'builtin' && (
+            <button
+              type="button"
+              className={buttonCls + ' hover:border-amber hover:text-amber'}
+              disabled={!!busy}
+              onClick={() => void onLessonAction('delete', { lessonId: l.id })}
+            >
+              <Trash2 className="mr-1 inline h-3 w-3" />
+              删除
+            </button>
+          )}
+        </div>
+      </article>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Scope Header */}
+      <div className={panelCls + ' flex flex-wrap items-center justify-between gap-3'}>
+        <div className="min-w-0 space-y-1">
+          <div className="flex items-center gap-2">
+            <Globe className="h-4 w-4 shrink-0 text-lime" />
+            <h2 className="text-sm font-semibold text-text">全局经验库（所有对局共用）</h2>
+          </div>
+          <p className="text-xs text-muted">
+            这里的所有经验均为全局跨局资产，不绑定单个对局或单个实验组。系统按验证成熟度划分为「正式全局生效」「实验验证中（灰度试用 / 待门禁）」「已停用 / 淘汰」。
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            aria-label="按规则集筛选"
+            className="rounded-lg border border-line-strong bg-ink px-2.5 py-2 text-xs text-text"
+            value={rulesetFilter}
+            disabled={!!busy}
+            onChange={(e) => onChangeRuleset(e.target.value)}
+          >
+            <option value="ALL">全部规则集</option>
+            {(data?.rulesets ?? ['RULESET_EXPANSION_2']).map((rs) => (
+              <option key={rs} value={rs}>
+                {rulesetLabel(rs)}（含全规则集）
+              </option>
+            ))}
+          </select>
+          <LibraryTransfer kind="lessons" onImported={onRefresh} notify={notify} />
+          <button type="button" className={buttonCls} disabled={!!busy} onClick={() => void onRefresh()}>
+            <RefreshCw className="mr-1.5 inline h-3 w-3" />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      {error && <p className="text-sm text-amber">{error}</p>}
+      {loading && !data && <p className="text-sm text-muted">读取全局经验库中…</p>}
+
+      {data && (
+        <>
+          {/* Global-Only KPI Cards */}
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <div className={panelCls}>
+              <div className="text-xs text-muted">正式全局生效</div>
+              <div className="mt-1.5 font-display text-3xl font-semibold text-lime num">
+                {counts.activeGlobal}
+              </div>
+              <div className="mt-1 text-[11px] text-faint">已验证稳定 / 人工锁定，跨局匹配生效</div>
+            </div>
+            <div className={panelCls}>
+              <div className="text-xs text-muted">实验验证中（灰度 / 待门禁）</div>
+              <div className="mt-1.5 font-display text-3xl font-semibold num">
+                <span className="text-sky-300">{counts.trial}</span>
+                <span className="mx-1 text-lg text-muted">/</span>
+                <span className="text-amber">{counts.pendingGate}</span>
+              </div>
+              <div className="mt-1 text-[11px] text-faint">灰度实机验证中 / 等待离线盲评门禁</div>
+            </div>
+            <div className={panelCls}>
+              <div className="text-xs text-muted">已停用 / 已淘汰</div>
+              <div className="mt-1.5 font-display text-3xl font-semibold text-muted num">
+                {counts.inactive}
+              </div>
+              <div className="mt-1 text-[11px] text-faint">不参与任何对局的决策匹配</div>
+            </div>
+            <div className={panelCls}>
+              <div className="text-xs text-muted">离线门禁通过 / 总次</div>
+              <div className="mt-1.5 font-display text-3xl font-semibold num">
+                <span className="text-lime">{counts.gatePass}</span>
+                <span className="mx-1 text-lg text-muted">/</span>
+                <span className="text-text">{counts.gateTotal}</span>
+              </div>
+              <div className="mt-1 text-[11px] text-faint">全局盲评门禁战报累计</div>
+            </div>
+          </div>
+
+          {/* Global Sub-tabs */}
+          <nav className="flex flex-wrap items-center gap-1 border-b border-line">
+            <button
+              type="button"
+              aria-pressed={subTab === 'library'}
+              onClick={() => setSubTab('library')}
+              className={
+                'border-b-2 px-3 py-2.5 text-sm ' +
+                (subTab === 'library'
+                  ? 'border-lime font-medium text-lime'
+                  : 'border-transparent text-muted hover:text-text')
+              }
+            >
+              经验目录（{counts.total}）
+            </button>
+            <button
+              type="button"
+              aria-pressed={subTab === 'audit'}
+              onClick={() => setSubTab('audit')}
+              className={
+                'border-b-2 px-3 py-2.5 text-sm ' +
+                (subTab === 'audit'
+                  ? 'border-lime font-medium text-lime'
+                  : 'border-transparent text-muted hover:text-text')
+              }
+            >
+              全对局进化日志（复盘 {reflections.length} · 门禁 {gateRuns.length}）
+            </button>
+          </nav>
+
+          {/* Sub-tab 1: Lesson Library */}
+          {subTab === 'library' && (
+            <div className="space-y-4">
+              {highlightedLessonId && (
+                <div className="flex items-center justify-between rounded-lg border border-lime/40 bg-lime/10 px-3 py-2 text-xs text-lime">
+                  <span>已定位到经验：{lessonTitleById.get(highlightedLessonId) || highlightedLessonId}</span>
+                  <button type="button" onClick={onClearHighlight} className="underline">
+                    清除高亮
+                  </button>
+                </div>
+              )}
+
+              {/* Filters */}
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      ['all', `全部 (${counts.total})`],
+                      ['active_global', `正式全局生效 (${counts.activeGlobal})`],
+                      ['verifying', `实验验证中 (${counts.verifying})`],
+                      ['inactive', `已停用 / 淘汰 (${counts.inactive})`],
+                    ] as Array<[StageFilter, string]>
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setStageFilter(key)}
+                      className={
+                        'rounded-lg border px-2.5 py-1.5 text-xs transition-colors ' +
+                        (stageFilter === key
+                          ? 'border-lime bg-lime/15 font-medium text-lime'
+                          : 'border-line bg-panel text-muted hover:text-text')
+                      }
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="按来源筛选"
+                    value={originFilter}
+                    onChange={(e) => setOriginFilter(e.target.value as OriginFilter)}
+                    className="rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+                  >
+                    <option value="all">全部来源</option>
+                    <option value="builtin">内置护栏</option>
+                    <option value="auto_reflect">自动复盘提炼</option>
+                    <option value="user_feedback">玩家纠偏归纳</option>
+                  </select>
+                  <div className="relative w-56">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+                    <input
+                      value={query}
+                      onChange={(e) => setQuery(e.target.value)}
+                      placeholder="搜索标题、内容或来源对局…"
+                      className="w-full rounded-lg border border-line bg-panel py-1.5 pl-8 pr-2.5 text-xs text-text placeholder:text-faint"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {filteredLessons.length === 0 ? (
+                <div className={panelCls + ' py-8 text-center text-xs text-muted'}>
+                  当前筛选条件下没有匹配的经验。
+                </div>
+              ) : stageFilter !== 'all' ? (
+                <div className="space-y-3">{filteredLessons.map(renderLessonCard)}</div>
+              ) : (
+                <div className="space-y-6">
+                  {/* Section 1: Formally Active Global */}
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line pb-1.5">
+                      <h3 className="text-sm font-semibold text-lime">
+                        正式全局生效（{grouped.activeGlobal.length}）
+                      </h3>
+                      <span className="text-xs text-muted">
+                        已通过验证或人工锁定，按「生效范围 + 触发条件」在所有符合的对局中自动注入
+                      </span>
+                    </div>
+                    {grouped.activeGlobal.length === 0 ? (
+                      <p className="text-xs text-muted">暂无正式生效的经验。</p>
+                    ) : (
+                      <div className="space-y-3">{grouped.activeGlobal.map(renderLessonCard)}</div>
+                    )}
+                  </section>
+
+                  {/* Section 2: Experimental / Verifying */}
+                  <section className="space-y-3">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-line pb-1.5">
+                      <h3 className="text-sm font-semibold text-sky-300">
+                        实验验证中（{grouped.verifying.length}）
+                      </h3>
+                      <span className="text-xs text-muted">
+                        「灰度试用」已在实机跨局试用并统计胜率，达标自动转正；「待门禁 / 门禁中」尚未进入实机对局
+                      </span>
+                    </div>
+                    {grouped.verifying.length === 0 ? (
+                      <p className="text-xs text-muted">当前没有处于灰度试用或等待门禁的经验。</p>
+                    ) : (
+                      <div className="space-y-3">{grouped.verifying.map(renderLessonCard)}</div>
+                    )}
+                  </section>
+
+                  {/* Section 3: Inactive / Retired (collapsed by default unless searching) */}
+                  {grouped.inactive.length > 0 && (
+                    <details
+                      className="space-y-3"
+                      open={Boolean(query.trim()) || grouped.inactive.some((l) => l.id === highlightedLessonId)}
+                    >
+                      <summary className="flex cursor-pointer list-none flex-wrap items-center gap-2 border-b border-line pb-1.5 text-sm font-medium text-muted hover:text-text">
+                        <ChevronRight className="h-4 w-4 transition-transform [[open]>&]:rotate-90" />
+                        <span>已停用 / 已淘汰（{grouped.inactive.length}）</span>
+                        <span className="ml-auto text-xs font-normal text-faint">
+                          点击展开查看历史淘汰或人工停用记录
+                        </span>
+                      </summary>
+                      <div className="space-y-3 pt-2">{grouped.inactive.map(renderLessonCard)}</div>
+                    </details>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Sub-tab 2: Global Evolution Audit Log (All Matches + All Gate Runs) */}
+          {subTab === 'audit' && (
+            <div className="space-y-3">
+              <p className="text-xs text-muted">
+                以下两栏均为全对局范围：左侧展示各对局触发的自动复盘与玩家纠偏归纳记录，右侧展示候选经验的离线门禁盲评战报。
+              </p>
+              <div className="grid gap-4 lg:grid-cols-2">
+                <div className="space-y-3">
+                  <h3 className="text-sm font-medium">全对局复盘与意见归纳流水（{reflections.length}）</h3>
+                  {!reflections.length && (
+                    <div className={panelCls + ' text-xs text-muted'}>
+                      尚无归纳记录。低分/事故回合及你在回合里提出的意见会在空闲时自动归纳并记录于此。
+                    </div>
+                  )}
+                  {reflections.map((rf) => (
+                    <div key={rf.id} className={panelCls + ' space-y-2'}>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-lime">{rf.turn_range}</span>
+                          {rf.match_id && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenMatch(rf.match_id!)}
+                              className="text-text hover:text-lime hover:underline"
+                            >
+                              {rf.match_title || rf.match_id}
+                            </button>
+                          )}
+                          {rf.experiment_group && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenExperiment(rf.experiment_group!)}
+                              className="rounded bg-sky-400/10 px-1.5 py-0.5 text-[10px] text-sky-300 hover:underline"
+                            >
+                              {rf.experiment_group} · 第 {rf.run_index ?? 1} 轮
+                            </button>
+                          )}
+                        </div>
+                        <span className={rf.trigger_kind === 'user_feedback' ? 'text-purple-300' : ''}>
+                          {triggerLabel[rf.trigger_kind] || rf.trigger_kind}
+                        </span>
+                      </div>
+                      <p className="text-sm">{rf.summary}</p>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+                        <span>产出 / 更新全局经验：</span>
+                        {rf.lesson_ids.length ? (
+                          rf.lesson_ids.map((lid) => (
+                            <button
+                              key={lid}
+                              type="button"
+                              onClick={() => {
+                                setSubTab('library')
+                                setStageFilter('all')
+                                setOriginFilter('all')
+                                setQuery(lessonTitleById.get(lid) || lid)
+                              }}
+                              className="rounded border border-line bg-ink px-1.5 py-0.5 text-[11px] text-text hover:border-lime hover:text-lime"
+                            >
+                              {lessonTitleById.get(lid) || lid}
+                            </button>
+                          ))
+                        ) : (
+                          <span>未新增（已有覆盖或一次性操作）</span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="space-y-3">
+                  <h3 className="text-sm font-medium">离线门禁与盲评战报（{gateRuns.length}）</h3>
+                  {!gateRuns.length && (
+                    <div className={panelCls + ' text-xs text-muted'}>
+                      尚无门禁记录。自动提炼的候选经验会在空闲时抽取痛点样本与高分锚点样本进行离线回放与盲评。
+                    </div>
+                  )}
+                  {gateRuns.map((g) => (
+                    <details key={g.id} className={panelCls + ' group'}>
+                      <summary className="flex cursor-pointer list-none items-center gap-2 text-sm">
+                        <ChevronRight className="h-4 w-4 shrink-0 text-muted group-open:rotate-90" />
+                        <span
+                          className={
+                            'shrink-0 rounded px-1.5 py-0.5 text-xs ' +
+                            (g.verdict === 'pass'
+                              ? 'bg-lime/15 text-lime'
+                              : g.verdict === 'fail'
+                                ? 'bg-amber/15 text-amber'
+                                : 'bg-ink text-muted')
+                          }
+                        >
+                          {g.verdict === 'pass' ? '通过→灰度' : g.verdict === 'fail' ? '未过→淘汰' : '样本不足'}
+                        </span>
+                        <b className="min-w-0 flex-1 truncate">{g.lesson_title}</b>
+                        <span className="shrink-0 text-xs text-muted num">
+                          痛点 {g.pain_improved}/{g.pain_tested} · 锚点退步 {g.anchor_regressed}/{g.anchor_tested}
+                        </span>
+                      </summary>
+                      <div className="mt-3 space-y-2 border-t border-line pt-3 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
+                          <span>{g.summary}</span>
+                          {g.ruleset && (
+                            <span className="rounded bg-ink px-1.5 py-0.5 text-[11px]">
+                              {rulesetLabel(g.ruleset)}
+                            </span>
+                          )}
+                        </div>
+                        {(g.details_json || []).map((d, idx) => (
+                          <div key={idx} className="space-y-1 rounded bg-ink p-2.5">
+                            <div className="flex items-center justify-between">
+                              <span className="font-mono text-text">
+                                T{d.turn} · {d.kind === 'pain' ? '痛点样本' : '高分锚点'}
+                              </span>
+                              <span className={d.passed ? 'text-lime' : 'text-amber'}>
+                                盲评：
+                                {d.judgeWinner === 'proposed'
+                                  ? '新方案胜'
+                                  : d.judgeWinner === 'baseline'
+                                    ? '旧方案胜'
+                                    : '平局'}{' '}
+                                · 高风险 {d.baselineHighRisks}→{d.proposedHighRisks}
+                              </span>
+                            </div>
+                            <p className="text-muted">盲评理由：{d.judgeReason}</p>
+                          </div>
+                        ))}
+                      </div>
+                    </details>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
