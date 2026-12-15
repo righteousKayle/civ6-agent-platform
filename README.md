@@ -147,7 +147,7 @@ We used the last plan revision for each turn and divided its reported completion
 ### Connect the game and Python bridge
 
 1. Install Civilization VI on Windows (Gathering Storm recommended). Enable OpenSSH Server and verify SSH key access from your Linux, WSL or macOS service host.
-2. https://github.com/NanmiCoder/VibeBarCopy the entire [Civ6AdvisorProbe](./mod/Civ6AdvisorProbe) folder into `Documents\My Games\Sid Meier's Civilization VI\Mods`. Enable **Civ VI Advisor Probe** under Additional Content → Mods, enable the tuner (`EnableTuner 1` in `AppOptions.txt`) and enter a single-player match.
+2. Copy the entire [Civ6AdvisorProbe](./mod/Civ6AdvisorProbe) folder into `Documents\My Games\Sid Meier's Civilization VI\Mods`. Enable **Civ VI Advisor Probe** under Additional Content → Mods, enable the tuner (`EnableTuner 1` in `AppOptions.txt`) and enter a single-player match.
 3. Install Python 3.10+ on the service host. Run commands from the repository root. If you already have a `.env`, edit it directly.
 
 ```sh
