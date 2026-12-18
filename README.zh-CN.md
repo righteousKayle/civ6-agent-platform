@@ -8,7 +8,7 @@
 
 仓库自带[游戏代码词典](./xiaowen/server/src/domain/civ6Catalog.generated.json)和[策略示例](./fixtures/strategies)。你可以[从自己的游戏文件导入百科](#导入百科与积累经验)。接入对局后，平台会记录每回合的决策与结果，通过复盘和验证逐步建立你的跨局经验库。
 
-[English](./README.md) · [平台架构](#平台架构) · [策略与经验](#策略与经验) · [实机回合](#实机回合) · [数据覆盖](#数据覆盖) · [路线图](#路线图) · [硬件与模型](#硬件与模型) · [快速开始](#快速开始)
+[English](./README.md) · [平台架构](#平台架构) · [策略与经验](#策略与经验) · [实机回合](#实机回合) · [数据覆盖](#数据覆盖) · [路线图](#路线图) · [硬件与模型](#硬件与模型) · [快速开始](#快速开始) · [交流群](#交流群)
 
 ## 平台架构
 
@@ -234,5 +234,13 @@ npm --prefix xiaowen run build
 开发时在两个终端分别运行 `npm --prefix xiaowen run dev:server` 和 `npm --prefix xiaowen run dev:web`，默认端口为 8768 和 5173。
 
 [架构、端口与 systemd 部署](./docs/architecture.md) · [执行可靠性](./docs/xiaowen-architecture.md) · [外交弹窗排障案例](./docs/development-log-diplomacy-blocker.md) · [演进路线](./docs/xiaowen-vision.md)
+
+## 交流群
+
+欢迎加入 QQ 交流群 **文明6 AI平台交流**（群号：`1001204179`），一起交流部署配置、策略经验与实机对局心得。
+
+<p align="left">
+  <img src="./assets/readme/qq-group.jpg" alt="QQ 交流群：文明6 AI平台交流（群号 1001204179）" width="260">
+</p>
 
 代码采用 [MIT 许可](./LICENSE)。另见[字体授权说明](./xiaowen/ASSETS.md)。七张实机截图取自小文控制台，标题栏标注了对应的回合或统计数据。点击截图可查看无标题栏的高清 PNG。

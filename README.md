@@ -8,7 +8,7 @@
 
 The repository includes a [game code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json) and [example strategies](./fixtures/strategies). [Import the encyclopedia from your game files](#import-game-data-and-build-a-lesson-library). As you play, the platform records turns, reviews decisions and tests lessons for future matches.
 
-[简体中文](./README.zh-CN.md) · [Architecture](#architecture) · [Strategies and lessons](#strategies-and-lessons) · [A live turn](#a-live-turn) · [Data coverage](#data-coverage) · [Roadmap](#roadmap) · [Hardware](#hardware-and-models) · [Quick start](#quick-start)
+[简体中文](./README.zh-CN.md) · [Architecture](#architecture) · [Strategies and lessons](#strategies-and-lessons) · [A live turn](#a-live-turn) · [Data coverage](#data-coverage) · [Roadmap](#roadmap) · [Hardware](#hardware-and-models) · [Quick start](#quick-start) · [Community](#community)
 
 ## Architecture
 
@@ -234,5 +234,13 @@ npm --prefix xiaowen run build
 For development, run `npm --prefix xiaowen run dev:server` and `npm --prefix xiaowen run dev:web` in separate terminals. The default ports are 8768 and 5173.
 
 [Architecture, ports and systemd](./docs/architecture.md) · [Execution reliability](./docs/xiaowen-architecture.md) · [Diplomacy blocker case study](./docs/development-log-diplomacy-blocker.md) · [Roadmap](./docs/xiaowen-vision.md)
+
+## Community
+
+Join the QQ group **文明6 AI平台交流** (Group ID: `1001204179`) to discuss setup, strategies, and live matches (mainly in Chinese).
+
+<p align="left">
+  <img src="./assets/readme/qq-group.jpg" alt="QQ Group: 文明6 AI平台交流 (ID: 1001204179)" width="260">
+</p>
 
 Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The eight screenshots show recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
