@@ -151,18 +151,7 @@ export function AppShell({
           {/* Footer Strip */}
           <footer className="mt-8 flex flex-col gap-2 border-t border-line pt-4 text-[12px] text-faint sm:flex-row sm:items-center sm:justify-between">
             <div>
-              {BRAND.name} · {BRAND.subtitle} · 数据存储于 PostgreSQL
-            </div>
-            <div className="flex items-center gap-3 font-mono">
-              <span>{BRAND.version}</span>
-              <a
-                href={BRAND.creditUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="text-muted hover:text-lime transition-colors"
-              >
-                {BRAND.creditLabel}
-              </a>
+              {BRAND.name} · {BRAND.subtitle}
             </div>
           </footer>
         </main>

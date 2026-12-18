@@ -58,11 +58,11 @@ flowchart TB
 | 游戏模组 | [mod/Civ6AdvisorProbe](../mod/Civ6AdvisorProbe) | Windows 端 Lua 模组（v5），将回合与局势事件写入 `Lua.log`，并在存档中保存实验分组所用的对局标识。 |
 | 桥接 · 采集 | [civ6_advisor/collector](../civ6_advisor/collector) | 经 SSH 增量读取 Windows `Lua.log`，支持断点续读、文件轮转检测与 FireTuner 按需快照恢复。 |
 | 桥接 · 状态 | [civ6_advisor/state](../civ6_advisor/state) | 解析事件流、检测 `seq` 缺口/损坏行/日志重置，在 SQLite（默认 `.civ6-ai/advisor.sqlite3`）缓存事件与最新快照。 |
-| 桥接 · 操作 | [civ6_advisor/actions](../civ6_advisor/actions) | Lua 实时探针（`inspect.lua` / `map.lua`，含回合阻塞、外交弹窗、敌情视野与建造者任务观测）及 50 个游戏动作的校验、去重与下发。 |
+| 桥接 · 操作 | [civ6_advisor/actions](../civ6_advisor/actions) | Lua 实时探针（`inspect.lua` / `map.lua`，含回合阻塞、外交弹窗、忙碌城市可切换生产与已放置未完成奇观/区域施工点、敌情视野与建造者任务观测）及 50 个游戏动作的校验、去重与下发。 |
 | 桥接 · MCP | [civ6_advisor/mcp](../civ6_advisor/mcp) | 单进程 Streamable HTTP 服务（默认 `:8766`），内置采集线程，对外提供 `/mcp`（9 个桥接工具）与 `/health` 健康检查。 |
 | 知识提取 | [civ6_advisor/knowledge](../civ6_advisor/knowledge) | 从官方《文明 VI》SQLite 缓存与翻译 XML 提取完整《风云变幻》百科与中英文枚举映射表。 |
 | 主应用 · 前端 | [xiaowen/web](../xiaowen/web) | React + Vite + Tailwind 控制台，提供对局管理、交互式战略地图、实时思考链、复盘与学习、策略库、文明 6 百科词典。 |
-| 主应用 · 后端 | [xiaowen/server](../xiaowen/server) | Node/TypeScript 服务端（默认 `:8768`），分层为 `config.ts`、`domain/`、`bridge/`、`agent/`、`execution/`、`learning/`、`agentGraph.ts` 与 `routes/`。 |
+| 主应用 · 后端 | [xiaowen/server](../xiaowen/server) | Node/TypeScript 服务端（默认 `:8768`），分层为 `config.ts`、`domain/`、`bridge/`、`agent/`、`execution/`、`learning/`、`agentGraph.ts` 与 `routes/`，支持同回合多段分步规划（`defer_end_turn` 与跨段工作记忆）、手动模式逐段确认及回合步骤累计留存。 |
 | 部署配置 | [deploy](../deploy) | PostgreSQL Compose（[deploy/postgres/compose.yaml](../deploy/postgres/compose.yaml)）与 systemd 用户服务模板（[deploy/systemd](../deploy/systemd)）。 |
 
 ## 3. MCP 桥接工具清单（9 个）
@@ -79,7 +79,7 @@ codex mcp add civ6-advisor --url http://127.0.0.1:8766/mcp
 | `list_game_events` | 按事件游标增量读取已落盘的游戏结算事件。 |
 | `wait_for_game_event` | 阻塞等待新的游戏结算事件到达（用于动作核验与回合切换确认）。 |
 | `get_game_control_status` | 检查 Windows FireTuner 连通性、当前存档会话、回合与控制令牌是否就绪。 |
-| `inspect_game` | 经 FireTuner 实时探查回合阻塞、外交弹窗、可用科技/市政/政体/政策/生产、视野内敌军、总督/伟人/宗教及建造者可改良任务。 |
+| `inspect_game` | 经 FireTuner 实时探查回合阻塞、外交弹窗、可用科技/市政/政体/政策/生产（含忙碌城市可切换项与已放置未完成奇观/区域点）、视野内敌军、总督/伟人/宗教及建造者可改良任务。 |
 | `inspect_map` | 采集当前视野内完整六边形地块、资源、改良、城市与单位分布，用于战略地图与战术选址。 |
 | `request_game_snapshot` | 触发只读按需快照写入 `Lua.log`，用于缺口恢复或主动刷新基线。 |
 | `list_game_actions` | 查询全部 50 个命名动作的 参数 Schema 与合法约束。 |

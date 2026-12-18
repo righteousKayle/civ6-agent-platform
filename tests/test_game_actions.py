@@ -306,6 +306,7 @@ while header := sys.stdin.buffer.read(8):
         extra = [""] * 15 + ["0"] + [""] * 5 + [
             "65536:BUILDING_GREAT_BATH:43:16",
             "44,26,1",
+            "65536:DISTRICT_GOVERNMENT:12:6",
         ]
         self.tuner.run.return_value = "observed|" + "|".join(core + extra)
         inspected = self.service.inspect(GAME)
@@ -314,3 +315,7 @@ while header := sys.stdin.buffer.read(8):
             [{"city_id": 65536, "item": "BUILDING_GREAT_BATH", "x": 43, "y": 16}],
         )
         self.assertEqual(inspected["map_info"], {"width": 44, "height": 26, "wrap_x": True})
+        self.assertEqual(
+            inspected["active_district_sites"],
+            [{"city_id": 65536, "item": "DISTRICT_GOVERNMENT", "x": 12, "y": 6}],
+        )

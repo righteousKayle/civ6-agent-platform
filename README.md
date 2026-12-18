@@ -82,7 +82,7 @@ A different match had seven friendly units on T28. Six steps were confirmed. Ste
 | Mode | Who acts | When to use it |
 | --- | --- | --- |
 | Advice · `advise_only` | You play. Xiaowen’s executor blocks game writes. | Check the map, units and recommendations on first connection. |
-| Manual · `manual` | Review the plan and click “下一步” to run the batch in order. | Choose the strategy and delegate the individual moves. |
+| Manual · `manual` | Review the plan and click “下一步” to run the current batch; supports multi-phase same-turn planning with per-phase confirmation and cumulative per-turn execution logs. | Choose the strategy and delegate the individual moves. |
 | Automatic · `auto` | Xiaowen plays until it hits an unresolved blocker or a configured pause point. | Replay an opening to see how a model handles changing conditions. |
 
 > [!IMPORTANT]

@@ -281,6 +281,7 @@ export interface ThinkingStep {
 export interface UnitFinalAction {
   step_id?: string
   plan_id?: string
+  phase_index?: number
   request_id?: string
   expected_session?: string
   expected_turn?: number

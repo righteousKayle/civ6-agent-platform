@@ -9,6 +9,7 @@ import {
 import { buildWorldStateFromBridge } from '../domain/world.js'
 import { evaluateActionEvidence } from '../execution/executor.js'
 import { invokeLocalModelForTurn, normalizeTurnAdviceFromModelStream } from '../agent/turnAdvisor.js'
+import { mergeTurnActionsForPhase } from '../agentGraph.js'
 
 function makeRichInspect(): LiveInspectResult {
   return {
@@ -562,5 +563,237 @@ test('city purchases validate game quotes, blocked currency, and separate balanc
   assert.deepEqual(
     advice.unit_final_actions.filter((step) => step.action_code === 'purchase_item').map((step) => step.parameters),
     [steps[2].parameters, steps[4].parameters],
+  )
+})
+
+test('generic same-turn multi-phase defer keeps resumable site switch, skips unit fallbacks, omits end_turn, and bounds max phases', async () => {
+  const inspect: LiveInspectResult = {
+    active: true,
+    blocker: 'ENDTURN_BLOCKING_UNITS',
+    can_end: false,
+    finished: false,
+    research: 'TECH_ASTROLOGY',
+    civic: 'CIVIC_MILITARY_TRADITION',
+    units: {
+      '262144': { x: 12, y: 4, moves: 2, damage: 0, activity: -1, type: 'UNIT_BUILDER' },
+      '327682': { x: 20, y: 10, moves: 2, damage: 0, activity: -1, type: 'UNIT_SCOUT' },
+    },
+    cities: {
+      '65536': {
+        name: '西安',
+        x: 12,
+        y: 5,
+        population: 5,
+        production_hash: 123,
+        production_type: 'UNIT_SETTLER',
+        turns_left: 6,
+      },
+    },
+    available_production: {
+      '65536': ['UNIT_BUILDER', 'BUILDING_MONUMENT'],
+    },
+    active_wonder_sites: [{ city_id: 65536, item: 'BUILDING_ETEMENANKI', x: 12, y: 4 }],
+    active_district_sites: [{ city_id: 65536, item: 'DISTRICT_GOVERNMENT', x: 12, y: 6 }],
+    builder_tasks: [
+      { unit_id: 262144, x: 12, y: 4, charges: 3, can_build_here: ['IMPROVEMENT_FARM'], nearby_targets: [] },
+    ],
+    unit_actions: {
+      '262144': ['skip_unit'],
+      '327682': ['skip_unit', 'explore'],
+    },
+    session: 'test-session',
+    turn: 44,
+  }
+
+  let capturedUserPayload = ''
+  const phase1 = await invokeLocalModelForTurn({
+    inspect,
+    units: [
+      { id: 262144, name: '建造者', type: '建造者', raw_type: 'UNIT_BUILDER', x: 12, y: 4, mp: 2, hp: 100 },
+      { id: 327682, name: '侦察兵', type: '侦察兵', raw_type: 'UNIT_SCOUT', x: 20, y: 10, mp: 2, hp: 100 },
+    ],
+    cities: [{ id: 65536, name: '西安', production_item: '开拓者' }],
+    strategies: [],
+    config: {
+      victory_goal: '科技胜利',
+      intent_style: '稳健',
+      hard_constraints: [],
+      thinking_intensity: 'fast',
+      thinking_scope: ['tactical'],
+      action_mode: 'manual',
+    },
+    sameTurnContext: {
+      phaseIndex: 1,
+      maxPhases: 6,
+      executedSteps: [],
+      turnUserInstruction: '先切奇观再敲再切回',
+    },
+    knowledgeRetrieverFn: async () => ({ total_matched: 0, matched_titles: [], entries: [] }),
+    completionFn: async (req) => {
+      capturedUserPayload = req.messages.find((m) => m.role === 'user')?.content || ''
+      return {
+        content: JSON.stringify({
+          thought_process: '先切回埃特曼安吉并保留建造者行动，下一段敲奇观再切回开拓者',
+          turn_summary: '阶段1：西安切回埃特曼安吉，侦察兵继续开图',
+          defer_end_turn: true,
+          continuation_note: '下段用建造者262144加速埃特曼安吉，随后将西安切回UNIT_SETTLER',
+          steps: [
+            {
+              action_code: 'set_production',
+              parameters: { city_id: 65536, item: 'BUILDING_ETEMENANKI' },
+              reason: '临时切回已放置的埃特曼安吉以便建造者加速',
+            },
+            {
+              unit_id: 327682,
+              action_code: 'explore',
+              parameters: { unit_id: 327682 },
+              reason: '侦察兵与切队列无关，本段一并开图',
+            },
+          ],
+        }),
+        reasoning: '',
+        elapsed_ms: 5,
+      }
+    },
+  })
+
+  // Payload includes resumable_sites and same_turn_context
+  assert.match(capturedUserPayload, /"resumable_sites"/)
+  assert.match(capturedUserPayload, /"DISTRICT_GOVERNMENT"/)
+  assert.match(capturedUserPayload, /"same_turn_context"/)
+  assert.match(capturedUserPayload, /先切奇观再敲再切回/)
+
+  // Resumable wonder switch automatically gets verified coordinates, builder is NOT consumed by fallback, and no end_turn is appended
+  assert.equal(phase1.defer_end_turn, true)
+  assert.equal(phase1.continuation_note, '下段用建造者262144加速埃特曼安吉，随后将西安切回UNIT_SETTLER')
+  assert.deepEqual(
+    phase1.unit_final_actions.map((s) => s.action_code),
+    ['set_production', 'explore'],
+  )
+  assert.deepEqual(phase1.unit_final_actions[0].parameters, {
+    city_id: 65536,
+    item: 'BUILDING_ETEMENANKI',
+    x: 12,
+    y: 4,
+  })
+
+  // Phase at maxPhases forces convergence (cannot defer indefinitely) and allows resuming placed district
+  const capped = normalizeTurnAdviceFromModelStream(
+    {
+      inspect,
+      units: [{ id: 262144, name: '建造者', type: '建造者', raw_type: 'UNIT_BUILDER', x: 12, y: 4, mp: 0, hp: 100 }],
+      cities: [{ id: 65536, name: '西安', production_item: '开拓者' }],
+      strategies: [],
+      sameTurnContext: { phaseIndex: 6, maxPhases: 6, executedSteps: [] },
+      config: {
+        victory_goal: '',
+        intent_style: '',
+        hard_constraints: [],
+        thinking_intensity: 'fast',
+        thinking_scope: [],
+        action_mode: 'auto',
+      },
+    },
+    {
+      content: JSON.stringify({
+        defer_end_turn: true,
+        continuation_note: 'should stop deferring at cap',
+        steps: [{ action_code: 'set_production', parameters: { city_id: 65536, item: 'DISTRICT_GOVERNMENT' } }],
+      }),
+      reasoning: '',
+      elapsed_ms: 0,
+    },
+  )
+  assert.equal(capped.defer_end_turn, false)
+  assert.deepEqual(
+    capped.unit_final_actions.map((s) => s.action_code),
+    ['set_production', 'end_turn'],
+  )
+  assert.deepEqual(capped.unit_final_actions[0].parameters, {
+    city_id: 65536,
+    item: 'DISTRICT_GOVERNMENT',
+    x: 12,
+    y: 6,
+  })
+})
+
+test('busy city production fallback never overwrites busy cities and rejects invalid busy city switches', () => {
+  const inspect: LiveInspectResult = {
+    active: true,
+    blocker: 'ENDTURN_BLOCKING_PRODUCTION',
+    can_end: false,
+    finished: false,
+    research: 'TECH_MINING',
+    civic: 'CIVIC_CRAFTSMANSHIP',
+    units: {},
+    cities: {
+      '65536': { name: '西安', x: 12, y: 5, population: 4, production_hash: 0, production_type: '', turns_left: -1 },
+      '131072': { name: '北京', x: 18, y: 8, population: 3, production_hash: 999, production_type: 'UNIT_SETTLER', turns_left: 5 },
+    },
+    available_production: {
+      '65536': ['UNIT_SCOUT', 'BUILDING_MONUMENT'],
+      '131072': ['UNIT_BUILDER', 'BUILDING_GRANARY'],
+    },
+    session: 'test-session',
+    turn: 30,
+  }
+
+  const advice = normalizeTurnAdviceFromModelStream(
+    {
+      inspect,
+      units: [],
+      cities: [
+        { id: 65536, name: '西安', production_item: '待选择生产' },
+        { id: 131072, name: '北京', production_item: '开拓者' },
+      ],
+      strategies: [],
+      config: {
+        victory_goal: '',
+        intent_style: '',
+        hard_constraints: [],
+        thinking_intensity: 'fast',
+        thinking_scope: [],
+        action_mode: 'manual',
+      },
+    },
+    {
+      content: JSON.stringify({
+        steps: [
+          { action_code: 'set_production', parameters: { city_id: 131072, item: 'INVALID_ITEM' } },
+          { action_code: 'end_turn', parameters: {} },
+        ],
+      }),
+      reasoning: '',
+      elapsed_ms: 0,
+    },
+  )
+
+  const prodSteps = advice.unit_final_actions.filter((s) => s.action_code === 'set_production')
+  assert.equal(prodSteps.length, 1)
+  assert.equal(prodSteps[0].parameters.city_id, 65536)
+  assert.equal(prodSteps[0].parameters.item, 'UNIT_SCOUT')
+})
+
+test('mergeTurnActionsForPhase preserves executed steps across phases and replaces only unexecuted drafts', () => {
+  const prior = [
+    { step_id: 'p1-s1', phase_index: 1, action_code: 'set_production', execution_status: 'confirmed' },
+    { step_id: 'p1-s2', phase_index: 1, action_code: 'open_diplomacy', execution_status: 'blocked' },
+    { step_id: 'p1-s3', phase_index: 1, action_code: 'explore', execution_status: 'awaiting_confirm' },
+    { step_id: 'p1-s4', phase_index: 1, action_code: 'skip_unit', execution_status: 'advised_only' },
+  ]
+  const next = [
+    { step_id: 'p2-s1', phase_index: 2, action_code: 'rush_wonder', execution_status: 'awaiting_confirm' },
+    { step_id: 'p2-s2', phase_index: 2, action_code: 'set_production', execution_status: 'awaiting_confirm' },
+  ]
+
+  const merged = mergeTurnActionsForPhase(prior, next)
+  assert.deepEqual(
+    merged.map((s) => [s.step_id, s.phase_index, s.execution_status]),
+    [
+      ['p1-s1', 1, 'confirmed'],
+      ['p1-s2', 1, 'blocked'],
+      ['p2-s1', 2, 'awaiting_confirm'],
+      ['p2-s2', 2, 'awaiting_confirm'],
+    ],
   )
 })

@@ -18,6 +18,7 @@ import { buildMapPayloadFromLive, buildTurnPayloadFromLive } from './bridge/snap
 import { fetchLiveMapSnapshot } from './bridge/mcpClient.js'
 import { captureTrustedWorldState, persistObservation } from './domain/world.js'
 import { reviewedPlan } from './learning/planning.js'
+import { MAX_SAME_TURN_PHASES } from './agent/turnAdvisor.js'
 import { executeVerifiedAction, extractPlannedBaseline } from './execution/executor.js'
 
 export type AgentPhase =
@@ -51,6 +52,10 @@ const AgentState = Annotation.Root({
   pendingStepsCount: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
   approvedTurn: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
   sameTurnLoops: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
+  sameTurnPhases: Annotation<number>({ reducer: (_, b) => b, default: () => 0 }),
+  turnContinuationNote: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  turnUserInstruction: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
+  deferredEndTurn: Annotation<boolean>({ reducer: (_, b) => b, default: () => false }),
   planId: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
   observationId: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
   lastFailureSignature: Annotation<string>({ reducer: (_, b) => b, default: () => '' }),
@@ -64,6 +69,37 @@ function formatNowTime(): string {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+/**
+ * Preserve all already-executed/resolved steps in the current turn while replacing only
+ * unexecuted draft steps (`awaiting_confirm` / `advised_only`) with the newly planned phase.
+ */
+export function mergeTurnActionsForPhase<T extends Record<string, unknown>>(
+  priorActions: unknown,
+  nextPlannedSteps: T[]
+): Array<Record<string, unknown>> {
+  const preserved: Array<Record<string, unknown>> = []
+  const seenStepIds = new Set<string>()
+  if (Array.isArray(priorActions)) {
+    for (const item of priorActions) {
+      if (!item || typeof item !== 'object') continue
+      const row = item as Record<string, unknown>
+      const status = String(row.execution_status || '')
+      if (status === 'awaiting_confirm' || status === 'advised_only') continue
+      const sid = typeof row.step_id === 'string' ? row.step_id : ''
+      if (sid && seenStepIds.has(sid)) continue
+      if (sid) seenStepIds.add(sid)
+      preserved.push(row)
+    }
+  }
+  for (const step of nextPlannedSteps) {
+    const sid = typeof step.step_id === 'string' ? step.step_id : ''
+    if (sid && seenStepIds.has(sid)) continue
+    if (sid) seenStepIds.add(sid)
+    preserved.push(step)
+  }
+  return preserved
 }
 
 export interface LiveStreamSnapshot {
@@ -553,6 +589,10 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
     }
   }
 
+  const turnChanged =
+    (state.turnNumber > 0 && payload.turnNumber !== state.turnNumber) ||
+    Boolean(state.session && payload.session !== state.session)
+
   return {
     turnNumber: payload.turnNumber,
     session: payload.session,
@@ -560,6 +600,15 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
     actionMode: cfg.action_mode,
     shouldStop: false,
     lastError: '',
+    ...(turnChanged
+      ? {
+          sameTurnLoops: 0,
+          sameTurnPhases: 0,
+          turnContinuationNote: '',
+          turnUserInstruction: '',
+          deferredEndTurn: false,
+        }
+      : {}),
   }
 }
 
@@ -690,6 +739,34 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       currency: typeof b.parameters_json?.currency === 'string' ? b.parameters_json.currency : undefined,
       detail: b.submit_detail || undefined,
     }))
+    const confirmedRows = await queryAll<{
+      action_code: string
+      parameters_json: Record<string, unknown>
+      verification_summary: string
+    }>(
+      `SELECT action_code, parameters_json, verification_summary
+       FROM action_executions
+       WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
+         AND status = 'confirmed'
+       ORDER BY created_at ASC`,
+      [matchId, world.session, world.turn]
+    )
+    const effectiveTurnUserInstruction = userInstruction || state.turnUserInstruction || ''
+    const phaseIndex = state.sameTurnPhases + 1
+    const sameTurnContext =
+      state.sameTurnPhases > 0 || confirmedRows.length > 0 || Boolean(state.turnContinuationNote)
+        ? {
+            phaseIndex,
+            maxPhases: MAX_SAME_TURN_PHASES,
+            executedSteps: confirmedRows.map((row) => ({
+              action_code: row.action_code,
+              parameters: row.parameters_json || {},
+              summary: row.verification_summary || undefined,
+            })),
+            previousContinuationNote: state.turnContinuationNote || undefined,
+            turnUserInstruction: effectiveTurnUserInstruction || undefined,
+          }
+        : undefined
     const result = await reviewedPlan(
       world,
       {
@@ -704,6 +781,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
         config: cfg,
         strategies: strategyCandidates,
         userInstruction: userInstruction || undefined,
+        sameTurnContext,
         onDelta: (ev) => {
           const now = Date.now()
           // Throttle SSE broadcast to ~12fps so browser renders smoothly without flooding
@@ -736,6 +814,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   const revision = revRow?.next_rev ?? 1
   const planId = `plan-${randomUUID().slice(0, 12)}`
 
+  const phaseIndexForDisplay = state.sameTurnPhases + 1
   const stepStatus = cfg.action_mode === 'advise_only' ? 'advised_only' : 'awaiting_confirm'
   const plannedSteps = advice.unit_final_actions.map((a, idx) => {
     const stepId = `${planId}-s${idx + 1}`
@@ -744,6 +823,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       ...a,
       step_id: stepId,
       plan_id: planId,
+      phase_index: phaseIndexForDisplay,
       request_id: `xw-${stepId}`,
       expected_session: world.session,
       expected_turn: world.turn,
@@ -817,10 +897,14 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     scheduleAutonomousLearning(matchId)
   }
 
-  const existing = await queryOne<{ thinking_chain_json: Array<Record<string, unknown>> }>(
-    `SELECT thinking_chain_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+  const existing = await queryOne<{
+    thinking_chain_json: Array<Record<string, unknown>>
+    unit_final_actions_json: Array<Record<string, unknown>>
+  }>(
+    `SELECT thinking_chain_json, unit_final_actions_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
     [matchId, payload.turnNumber]
   )
+  const combinedTurnActions = mergeTurnActionsForPhase(existing?.unit_final_actions_json, plannedSteps)
 
   const priorChain = Array.isArray(existing?.thinking_chain_json) ? existing.thinking_chain_json : []
   const chain: Array<Record<string, unknown>> =
@@ -933,18 +1017,26 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     })
   }
 
+  const effectiveTurnUserInstructionForState = userInstruction || state.turnUserInstruction || ''
   chain.push({
     id: `decision-${Date.now()}`,
     role: 'decision',
     title: advice.parse_failed
       ? `计划 Rev #${revision} 解析失败，等待人工核对`
-      : `收敛本回合 ${plannedSteps.length} 个待执行步骤（计划 Rev #${revision}）`,
-    content: advice.turn_summary,
+      : advice.defer_end_turn
+        ? `收敛本回合第 ${phaseIndexForDisplay} 段 ${plannedSteps.length} 个步骤（分步执行 · Rev #${revision}）`
+        : `收敛本回合 ${plannedSteps.length} 个待执行步骤（计划 Rev #${revision}）`,
+    content: advice.defer_end_turn && advice.continuation_note
+      ? `${advice.turn_summary}\n【待续计划】${advice.continuation_note}`
+      : advice.turn_summary,
     payload: {
       matched_strategies: matchedStrategies,
       matched_lessons: matchedLessons,
       strategy_candidate_count: advice.strategy_selection?.candidateCount ?? strategyCandidates.length,
       strategy_mode: advice.strategy_selection?.mode ?? null,
+      defer_end_turn: Boolean(advice.defer_end_turn),
+      continuation_note: advice.continuation_note || null,
+      phase_index: phaseIndexForDisplay,
     },
   })
 
@@ -978,7 +1070,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       advice.turn_summary,
       cfg.action_mode,
       advice.elapsed_ms,
-      plannedSteps.length,
+      combinedTurnActions.length,
       payload.hostileAlert,
       JSON.stringify(payload.resources),
       JSON.stringify(payload.units),
@@ -986,7 +1078,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       JSON.stringify(payload.factions),
       JSON.stringify(payload.plans),
       JSON.stringify(chain),
-      JSON.stringify(plannedSteps),
+      JSON.stringify(combinedTurnActions),
       JSON.stringify(mapPayload),
       JSON.stringify(advice.context_usage || {}),
     ]
@@ -1001,6 +1093,9 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     observationId: world.observationId,
     actionMode: cfg.action_mode,
     userInstruction: '',
+    turnContinuationNote: advice.defer_end_turn ? (advice.continuation_note || '') : '',
+    turnUserInstruction: effectiveTurnUserInstructionForState,
+    deferredEndTurn: Boolean(advice.defer_end_turn),
     pendingStepsCount: plannedSteps.length,
     lastError: advice.parse_failed
       ? advice.parse_error || '模型输出解析失败，已暂停自动提交'
@@ -1011,7 +1106,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
 }
 
 async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
-  const { matchId, turnNumber, lastError, approvedTurn, sameTurnLoops } = state
+  const { matchId, turnNumber, lastError, sameTurnPhases, deferredEndTurn } = state
   const cfg = await loadMatchConfig(matchId)
 
   const resuming = resumingGate.delete(matchId)
@@ -1028,13 +1123,20 @@ async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateT
   }
 
   const atLimit = cfg.action_mode === 'auto' && cfg.auto_stop_turn != null && turnNumber >= cfg.auto_stop_turn
-  if (atLimit) pauseFlags.add(matchId)
+  const atPhaseLimit = cfg.action_mode === 'auto' && sameTurnPhases >= MAX_SAME_TURN_PHASES
+  if (atLimit || atPhaseLimit) pauseFlags.add(matchId)
   const isPaused = pauseFlags.has(matchId)
-  if (!resuming && cfg.action_mode === 'auto' && !isPaused && !lastError) {
+  const effectiveGateError =
+    lastError ||
+    (atPhaseLimit ? `本回合已连续执行 ${sameTurnPhases} 段仍未结束回合，已暂停等待人工核对` : '')
+  if (!resuming && cfg.action_mode === 'auto' && !isPaused && !effectiveGateError) {
     updateRuntime(matchId, {
       running: true,
       phase: 'executing',
-      phaseDetail: `自动模式：正在执行 T${turnNumber} 全部步骤...`,
+      phaseDetail:
+        sameTurnPhases > 0 || deferredEndTurn
+          ? `自动模式：正在执行 T${turnNumber} 第 ${sameTurnPhases + 1} 段步骤...`
+          : `自动模式：正在执行 T${turnNumber} 全部步骤...`,
       turnNumber,
       actionMode: cfg.action_mode,
       waitingForHuman: false,
@@ -1043,59 +1145,43 @@ async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateT
     return { actionMode: cfg.action_mode, nextRoute: 'execute' }
   }
 
-  // Same-turn auto-continuation: user already clicked "下一步" for this turn,
-  // so automatically finish any follow-up sub-steps within the SAME turn until it rolls over to T+1.
-  if (
-    !resuming &&
-    cfg.action_mode === 'manual' &&
-    approvedTurn === turnNumber &&
-    sameTurnLoops > 0 &&
-    sameTurnLoops < 4 &&
-    !isPaused &&
-    !lastError
-  ) {
-    updateRuntime(matchId, {
-      running: true,
-      phase: 'executing',
-      phaseDetail: `继续完成 T${turnNumber} 剩余步骤（第 ${sameTurnLoops + 1} 段），完成后自动切至 T${turnNumber + 1}...`,
-      turnNumber,
-      actionMode: cfg.action_mode,
-      waitingForHuman: false,
-      paused: false,
-    })
-    return { actionMode: cfg.action_mode, nextRoute: 'execute' }
-  }
-
+  // In manual mode, always pause at human_gate before every planned phase so the user confirms each phase.
   updateRuntime(matchId, {
     running: false,
     phase: isPaused ? 'paused' : 'waiting_human',
-    phaseDetail: lastError
-      ? `T${turnNumber} 执行出现异常（${lastError}），已挂起等待人工核对或发指令重思`
+    phaseDetail: effectiveGateError
+      ? `T${turnNumber} 执行出现异常（${effectiveGateError}），已挂起等待人工核对或发指令重思`
       : atLimit
         ? `已到 T${turnNumber} 评测暂停点，请在复盘与学习中调整暂停点`
         : isPaused
           ? `已暂停在 T${turnNumber}，可点击「下一步」或继续自动运行`
-          : `T${turnNumber} 规划就绪，点击「下一步」自动执行并衔接下回合思考`,
+          : deferredEndTurn
+            ? `T${turnNumber} 第 ${sameTurnPhases + 1} 段规划就绪（分步执行），点击「下一步」确认本段并继续规划下一段`
+            : sameTurnPhases > 0
+              ? `T${turnNumber} 第 ${sameTurnPhases + 1} 段收尾规划就绪，点击「下一步」执行并推进至下回合`
+              : `T${turnNumber} 规划就绪，点击「下一步」自动执行并衔接下回合思考`,
     turnNumber,
     actionMode: cfg.action_mode,
     waitingForHuman: true,
     paused: isPaused,
-    lastError: lastError || '',
+    lastError: effectiveGateError,
   })
 
   // LangGraph native Human-in-the-Loop interrupt (checkpointed to PostgreSQL)
   const decision = interrupt({
     matchId,
     turnNumber,
-    reason: lastError || 'awaiting_next_step',
+    reason: effectiveGateError || 'awaiting_next_step',
   }) as { decision?: 'approve' | 'rethink' | 'stop'; instruction?: string }
 
   pauseFlags.delete(matchId)
 
   if (decision?.decision === 'rethink') {
+    const nextInstruction = String(decision.instruction || '')
     return {
       actionMode: cfg.action_mode,
-      userInstruction: String(decision.instruction || ''),
+      userInstruction: nextInstruction,
+      ...(nextInstruction ? { turnUserInstruction: nextInstruction } : {}),
       lastError: '',
       approvedTurn: 0,
       sameTurnLoops: 0,
@@ -1397,6 +1483,14 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
   return {
     turnNumber: turnAdvancedTo ?? turnNumber,
     sameTurnLoops: advanced || madeProgress ? 0 : state.sameTurnLoops + 1,
+    sameTurnPhases: advanced ? 0 : state.sameTurnPhases + 1,
+    ...(advanced
+      ? {
+          turnContinuationNote: '',
+          turnUserInstruction: '',
+          deferredEndTurn: false,
+        }
+      : {}),
     lastError: '',
     lastFailureSignature: '',
     nextRoute: 'observe',
@@ -1604,7 +1698,17 @@ export async function startAgentLoop(matchId: string, userInstruction = ''): Pro
       )
     } else {
       await graph.invoke(
-        { matchId, userInstruction, sameTurnLoops: 0, lastError: '', lastFailureSignature: '' },
+        {
+          matchId,
+          userInstruction,
+          turnUserInstruction: userInstruction,
+          sameTurnLoops: 0,
+          sameTurnPhases: 0,
+          turnContinuationNote: '',
+          deferredEndTurn: false,
+          lastError: '',
+          lastFailureSignature: '',
+        },
         threadConfig(matchId)
       )
     }
@@ -1664,6 +1768,10 @@ export async function approveAgentNextStep(matchId: string): Promise<AgentRuntim
           pendingStepsCount: 0,
           approvedTurn: turnNum,
           sameTurnLoops: 0,
+          sameTurnPhases: 0,
+          turnContinuationNote: '',
+          turnUserInstruction: '',
+          deferredEndTurn: false,
           planId: '',
           observationId: '',
           lastFailureSignature: '',
