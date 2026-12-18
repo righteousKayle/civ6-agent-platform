@@ -34,28 +34,28 @@ local function inspect()
         local itemType = item and (item.UnitType or item.BuildingType or item.DistrictType or item.ProjectType) or "-"
         table.insert(cities, table.concat({city:GetID(), city:GetX(), city:GetY(), city:GetPopulation(),
             current, itemType}, ","))
-        if current == 0 then
-            local candidates = {city:GetID()}
-            for _, pair in ipairs({
-                {GameInfo.Units, "UnitType", "PARAM_UNIT_TYPE"},
-                {GameInfo.Buildings, "BuildingType", "PARAM_BUILDING_TYPE"},
-                {GameInfo.Projects, "ProjectType", "PARAM_PROJECT_TYPE"},
-            }) do
-                local paramKey = CityOperationTypes and CityOperationTypes[pair[3]]
-                for item in pair[1]() do
-                    if item.IsWonder ~= true and item.IsWonder ~= 1 and queue:CanProduce(item.Hash, true) then
-                        local okOp = true
-                        if paramKey and CityManager and CityManager.CanStartOperation then
-                            local params = {[paramKey] = item.Hash}
-                            local okCall, allowed = pcall(CityManager.CanStartOperation, city, CityOperationTypes.BUILD, params, true)
-                            if okCall then okOp = allowed == true end
-                        end
-                        if okOp then
-                            table.insert(candidates, item[pair[2]])
-                        end
+        local candidates = {city:GetID()}
+        for _, pair in ipairs({
+            {GameInfo.Units, "UnitType", "PARAM_UNIT_TYPE"},
+            {GameInfo.Buildings, "BuildingType", "PARAM_BUILDING_TYPE"},
+            {GameInfo.Projects, "ProjectType", "PARAM_PROJECT_TYPE"},
+        }) do
+            local paramKey = CityOperationTypes and CityOperationTypes[pair[3]]
+            for row in pair[1]() do
+                if row.IsWonder ~= true and row.IsWonder ~= 1 and row.Hash ~= current and queue:CanProduce(row.Hash, true) then
+                    local okOp = true
+                    if paramKey and CityManager and CityManager.CanStartOperation then
+                        local params = {[paramKey] = row.Hash}
+                        local okCall, allowed = pcall(CityManager.CanStartOperation, city, CityOperationTypes.BUILD, params, true)
+                        if okCall then okOp = allowed == true end
+                    end
+                    if okOp then
+                        table.insert(candidates, row[pair[2]])
                     end
                 end
             end
+        end
+        if #candidates > 1 then
             table.insert(production, table.concat(candidates, ","))
         end
     end
@@ -575,8 +575,10 @@ local function inspect()
     -- Extra[6]: Placement candidates for World Wonders & Districts with verified legal (x, y) tiles
     -- Extra[21]: Active (incomplete) world wonder sites owned by player (city_id:wonder:x:y;...)
     -- Extra[22]: Map grid metadata (width,height,wrap_x)
+    -- Extra[23]: Active (incomplete) placed district sites owned by player (city_id:district:x:y;...)
     local placementCandidatesList = {}
     local activeWonderSitesList = {}
+    local activeDistrictSitesList = {}
     local mapInfoStr = ""
     pcall(function()
         local mapW, mapH = Map.GetGridSize()
@@ -724,8 +726,10 @@ local function inspect()
     local worldWondersStr = ""
     pcall(function()
         local ownDistParts, builtWonderParts, natWonderParts = {}, {}, {}
+        local seenActiveDist = {}
 
         for _, city in player:GetCities():Members() do
+            local cid = city:GetID()
             local dists = {}
             local cDists = city.GetDistricts and city:GetDistricts() or nil
             if cDists and cDists.Members then
@@ -733,11 +737,21 @@ local function inspect()
                     local dRow = GameInfo.Districts and GameInfo.Districts[d:GetType()] or nil
                     if dRow and dRow.DistrictType ~= "DISTRICT_CITY_CENTER" then
                         table.insert(dists, dRow.DistrictType)
+                        local okComp, comp = pcall(function() return d.IsComplete and d:IsComplete() end)
+                        if okComp and comp == false then
+                            local dx = d.GetX and d:GetX() or -1
+                            local dy = d.GetY and d:GetY() or -1
+                            local dKey = table.concat({tostring(cid), dRow.DistrictType, tostring(dx), tostring(dy)}, ":")
+                            if dx >= 0 and dy >= 0 and not seenActiveDist[dKey] then
+                                seenActiveDist[dKey] = true
+                                table.insert(activeDistrictSitesList, dKey)
+                            end
+                        end
                     end
                 end
             end
             if #dists > 0 then
-                table.insert(ownDistParts, tostring(city:GetID()) .. ":" .. table.concat(dists, "/"))
+                table.insert(ownDistParts, tostring(cid) .. ":" .. table.concat(dists, "/"))
             end
         end
 
@@ -1498,7 +1512,8 @@ local function inspect()
         table.concat(allUnitActions, ";"), tostring(remaining), table.concat(dedicationRows, ";"),
         table.concat(activeDedications, ","), table.concat(techPrerequisites, ";"),
         purchaseObserved and purchases or "", purchaseObserved and cityBuildings or "",
-        table.concat(activeWonderSitesList, ";"), mapInfoStr}, "|")
+        table.concat(activeWonderSitesList, ";"), mapInfoStr,
+        table.concat(activeDistrictSitesList, ";")}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end

@@ -493,6 +493,14 @@ class ActionService:
                 result["map_info"] = {
                     "width": int(mi[0]), "height": int(mi[1]), "wrap_x": mi[2] == "1",
                 }
+        result["active_district_sites"] = []
+        if len(extra) >= 24 and extra[23]:
+            for row in filter(None, extra[23].split(";")):
+                dp = row.split(":")
+                if len(dp) == 4:
+                    result["active_district_sites"].append({
+                        "city_id": int(dp[0]), "item": dp[1], "x": int(dp[2]), "y": int(dp[3]),
+                    })
         return result
 
     def inspect_map(self, game):

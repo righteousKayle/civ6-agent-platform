@@ -566,6 +566,12 @@ export function ThinkingChainPanel({
   const [liveExpanded, setLiveExpanded] = useState(true)
   const liveScrollRef = useRef<HTMLDivElement | null>(null)
   const pendingCount = unitFinalActions.filter((a) => a.execution_status === 'awaiting_confirm').length
+  const executedCount = unitFinalActions.filter(
+    (a) => a.execution_status !== 'awaiting_confirm' && a.execution_status !== 'advised_only'
+  ).length
+  const hasMultiplePhases =
+    new Set(unitFinalActions.map((a) => a.phase_index).filter((p) => typeof p === 'number')).size > 1 ||
+    unitFinalActions.some((a) => typeof a.phase_index === 'number' && a.phase_index > 1)
 
   const isStreamingHere = Boolean(liveStream?.active && liveStream.turnNumber === turnNumber)
 
@@ -622,17 +628,19 @@ export function ThinkingChainPanel({
             </div>
             <div>
               <h3 className="font-display text-[16px] font-semibold text-text">
-                本回合待执行步骤（T{turnNumber}）
+                本回合操作步骤（T{turnNumber}）
               </h3>
               <p className="text-[12px] text-muted">
-                按序并排展示 · 核对后点击「下一步」一次执行
+                按执行顺序累计记录 · 核对待确认步骤后点击「下一步」执行
               </p>
             </div>
           </div>
 
           <div className="flex items-center gap-2.5">
             <span className="rounded-full bg-[rgba(198,255,61,0.14)] px-3 py-1 font-mono text-[11px] font-semibold text-lime num">
-              共 {unitFinalActions.length} 步
+              {executedCount > 0 && pendingCount > 0
+                ? `已执行 ${executedCount} · 待确认 ${pendingCount} · 共 ${unitFinalActions.length} 步`
+                : `共 ${unitFinalActions.length} 步`}
             </span>
             {onRunNextStep && pendingCount > 0 && (
               <button
@@ -687,6 +695,11 @@ export function ThinkingChainPanel({
                           <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-raised font-mono text-[10px] font-semibold text-lime num">
                             {index + 1}
                           </span>
+                          {hasMultiplePhases && typeof act.phase_index === 'number' && (
+                            <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[9.5px] text-muted">
+                              第{act.phase_index}段
+                            </span>
+                          )}
                           <span className="truncate font-display text-[13px] font-semibold text-text">
                             {act.unit_name}
                           </span>

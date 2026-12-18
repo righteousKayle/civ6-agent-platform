@@ -48,10 +48,29 @@ export interface TurnActionStep {
   reason: string
 }
 
+export const MAX_SAME_TURN_PHASES = 6
+
+export interface SameTurnExecutedStep {
+  action_code: string
+  action_label?: string
+  parameters: Record<string, unknown>
+  summary?: string
+}
+
+export interface SameTurnContext {
+  phaseIndex: number
+  maxPhases: number
+  executedSteps: SameTurnExecutedStep[]
+  previousContinuationNote?: string
+  turnUserInstruction?: string
+}
+
 export interface LocalModelTurnAdvice {
   thought_process: string
   turn_summary: string
   unit_final_actions: TurnActionStep[]
+  defer_end_turn?: boolean
+  continuation_note?: string
   elapsed_ms: number
   raw_reasoning?: string
   parse_failed: boolean
@@ -90,7 +109,7 @@ const CIVILIAN_FORBIDDEN_COMBAT_ACTIONS = new Set([
 
 const CIVILIAN_STAY_PUT_ALIASES = new Set(['fortify_unit', 'alert_unit', 'heal_unit'])
 
-const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于实时观测的局势、自动检索的官方《风云变幻》规则知识（civ6_knowledge）、玩家意图与已加载策略，只输出【本回合真正需要执行的步骤清单】，玩家会点击一次「下一步」按顺序自动执行这些步骤并结束本回合。
+const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于实时观测的局势、自动检索的官方《风云变幻》规则知识（civ6_knowledge）、玩家意图与已加载策略，只输出【当前批次需要执行的步骤清单】。无前后因果依赖的常规回合直接合并为一批并在末尾加 end_turn；若本回合需要分步（先执行前置动作改变队列、金币、视野、政策或局势，再基于刷新后的实机状态执行后续动作），可只输出当前阶段已合法的步骤（可同时合并本回合互不依赖的其他动作），不输出 end_turn，并设置 "defer_end_turn": true 与 "continuation_note" 说明下阶段待续计划，玩家确认并执行后系统会刷新实机状态供你规划下一段。
 严格规则：
 1. 所有数值判断（科技尤里卡、政策效果、政体槽位、单位战力、世界奇观造价与选址、区域相邻加成、城邦宗主国特效、总督晋升与伟人效果）优先以输入中的 civ6_knowledge 为准，不要凭记忆捏造数值。
 2. 绝对不要为 MP=0（本回合已行动完毕）的单位输出任何移动/攻击/改良动作！
@@ -100,9 +119,10 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - needs_policies=true 时为每个空槽输出 set_policy_slot，parameters={"slot":槽位数字,"item":"POLICY_..."}；
    - needs_research=true 时输出 research，parameters={"item":"TECH_..."}；
    - needs_civic=true 时输出 civic，parameters={"item":"CIVIC_..."}；
-   - needs_production=true 或决定抢建世界奇观/拍专业区域时输出 set_production：
-     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production）；
-     * 世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
+   - needs_production=true 或需要切换城市生产队列（包括抢建世界奇观、拍专业区域、或临时切换回已放置未完成的奇观/区域再切回原项目）时输出 set_production：
+     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项）；
+     * 新拍世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
+     * 恢复已拍下但暂停施工的奇观或专业区域：从 resumable_sites（或 active_wonder_sites / active_district_sites）挑选对应城市的 item 及真实坐标，parameters={"city_id":数字,"item":"...","x":真实x,"y":真实y}；
    - 需要紧急补兵、扩张、改良地块、发展宗教或尽快获得建筑收益时，比较即时购买与排队生产。可对 purchase_options 中该城市的候选输出 purchase_item，parameters={"city_id":数字,"item":"...","currency":"gold|faith"}，按候选填写实际币种。分别核算金币和信仰余额，考虑升级、伟人赞助等开支和玩家的储备要求。正在生产的城市也可购买。跳过 blocked_actions_this_turn 中已拒绝的城市、物品和币种组合。
    - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
    - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
@@ -125,8 +145,11 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - 安全优先：若当前暴露在敌方 2 格威胁范围内（或本回合护卫将离开），优先 move_unit 撤回可达己方城市或静止护卫格；若已在城内/受护卫格且所有改良目标都处于威胁范围，应直接输出 skip_unit 原地待命，不要冒险出城。
    - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets 输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
 9. 开拓者优先在可建城时建城，否则从安全的 settler_sites 选择地点并输出 move_unit；若附近候选地均处于敌军威胁范围且无护航，应保留 skip_unit 或撤回安全区域。
-10. 如果所有步骤执行完即可结束本回合，在清单最后追加一条 action_code="end_turn"、parameters={}。
-11. 如果输入中包含 user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或参数！
+10. 回合结束与同回合分步：
+   - 如果本批步骤执行完即可结束本回合，在 steps 最后追加一条 action_code="end_turn"、parameters={}，并设 "defer_end_turn": false；
+   - 如果本回合需要分步（例如：先切生产队列再让建造者加速并切回原项目、先交易/卖资源筹钱再购买或升级、先开图探视野再决定其他单位走位、先换政体/政策再执行后续操作），只输出当前实机已合法的前置步骤（可合并互不依赖的其他动作），不要输出 end_turn，设 "defer_end_turn": true，并在 "continuation_note" 写清下阶段要衔接的具体动作与目标（如原生产项）；
+   - 如果输入中包含 same_turn_context，说明你正处于本回合第 phase_index 段（上限 max_phases 段）：务必参考 executed_steps、previous_continuation_note 与 turn_user_instruction 衔接完成剩余步骤，避免重复已做操作或来回摇摆；若已无待续步骤或 phase_index >= max_phases，应完成收尾并输出 end_turn（"defer_end_turn": false）。
+11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
 12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
 
 13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 判断保护关系，非可操作单位不能下令。唯一守军生命不超过 35 时避免冒险近战，近三回合有近城威胁时不要让唯一守军自动探索。生产时评估近期损失。
@@ -134,7 +157,9 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 严格输出单个 JSON 对象：
 {
   "thought_process": "简要中文决策依据与预期结果",
-  "turn_summary": "一句话总结本回合待执行步骤（不超过 45 字）",
+  "turn_summary": "一句话总结本批待执行步骤（不超过 45 字）",
+  "defer_end_turn": false,
+  "continuation_note": "仅当 defer_end_turn=true 时填写下阶段待续计划（如：待下段建造者加速后切回原队列），否则留空字符串",
   "steps": [
     {
       "kind": "dialogue | diplomacy | government | policy | research | civic | production | envoy | governor | great_person | religion | unit | end_turn",
@@ -209,6 +234,7 @@ export interface TurnPlanningInput {
   }
   riskFeedback?: string[]
   userInstruction?: string
+  sameTurnContext?: SameTurnContext
   onDelta?: (ev: StreamDeltaEvent) => void
   completionFn?: typeof streamLocalChatCompletion
   knowledgeRetrieverFn?: (args: {
@@ -313,9 +339,19 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     .filter(([, c]) => c.production_hash === 0 || (c.turns_left != null && Number(c.turns_left) < 0))
     .map(([cid]) => Number(cid))
     .filter((cid) => Number.isFinite(cid))
+  const resumableSites = [
+    ...(inspect.active_wonder_sites || []).map((s) => ({ ...s, kind: 'WONDER' as const })),
+    ...(inspect.active_district_sites || []).map((s) => ({ ...s, kind: 'DISTRICT' as const })),
+  ].filter((s) => {
+    const city = inspect.cities?.[String(s.city_id)]
+    const cur = city?.production_type && city.production_type !== '-' ? city.production_type : ''
+    return !cur || cur !== s.item
+  })
   const needsProduction =
     (inspect.blocker === 'ENDTURN_BLOCKING_PRODUCTION' || idleProductionCityIds.length > 0) &&
-    (Object.keys(inspect.available_production || {}).length > 0 || (inspect.placement_candidates?.length ?? 0) > 0)
+    (Object.keys(inspect.available_production || {}).length > 0 ||
+      (inspect.placement_candidates?.length ?? 0) > 0 ||
+      resumableSites.length > 0)
   const emptyPolicySlots = Object.entries(inspect.available_policies || {}).filter(
     ([, cands]) => Array.isArray(cands) && cands.length > 0
   )
@@ -369,6 +405,21 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     city_districts: inspect.city_districts || {},
     built_wonders: inspect.built_wonders || [],
     active_wonder_sites: inspect.active_wonder_sites || [],
+    active_district_sites: inspect.active_district_sites || [],
+    ...(resumableSites.length > 0 ? { resumable_sites: resumableSites } : {}),
+    ...(params.sameTurnContext ? {
+      same_turn_context: {
+        phase_index: params.sameTurnContext.phaseIndex,
+        max_phases: params.sameTurnContext.maxPhases,
+        executed_steps: params.sameTurnContext.executedSteps,
+        ...(params.sameTurnContext.previousContinuationNote
+          ? { previous_continuation_note: params.sameTurnContext.previousContinuationNote }
+          : {}),
+        ...(params.sameTurnContext.turnUserInstruction
+          ? { turn_user_instruction: params.sameTurnContext.turnUserInstruction }
+          : {}),
+      },
+    } : {}),
     ...(inspect.map_info ? { map_info: inspect.map_info } : {}),
     natural_wonders: inspect.natural_wonders || [],
     ready_unit: inspect.ready_unit,
@@ -595,9 +646,19 @@ export function normalizeTurnAdviceFromModelStream(
     .filter(([, c]) => c.production_hash === 0 || (c.turns_left != null && Number(c.turns_left) < 0))
     .map(([cid]) => Number(cid))
     .filter((cid) => Number.isFinite(cid))
+  const idleProductionCitySet = new Set(idleProductionCityIds)
+  const isIdleProductionCity = (cid: number) =>
+    idleProductionCitySet.has(cid) ||
+    (idleProductionCitySet.size === 0 && inspect.blocker === 'ENDTURN_BLOCKING_PRODUCTION')
+  const resumableSites = [
+    ...(inspect.active_wonder_sites || []).map((s) => ({ ...s, kind: 'WONDER' as const })),
+    ...(inspect.active_district_sites || []).map((s) => ({ ...s, kind: 'DISTRICT' as const })),
+  ]
   const needsProduction =
     (inspect.blocker === 'ENDTURN_BLOCKING_PRODUCTION' || idleProductionCityIds.length > 0) &&
-    (Object.keys(inspect.available_production || {}).length > 0 || (inspect.placement_candidates?.length ?? 0) > 0)
+    (Object.keys(inspect.available_production || {}).length > 0 ||
+      (inspect.placement_candidates?.length ?? 0) > 0 ||
+      resumableSites.length > 0)
   const emptyPolicySlots = Object.entries(inspect.available_policies || {}).filter(
     ([, cands]) => Array.isArray(cands) && cands.length > 0
   )
@@ -1189,7 +1250,14 @@ export function normalizeTurnAdviceFromModelStream(
       const avail = inspect.available_production?.[String(cid)] || []
       const placementCity = (inspect.placement_candidates || []).find((p) => p.city_id === cid)
       const chosen = String(rawParams.item || '').trim()
+      const cityInspect = inspect.cities?.[String(cid)]
+      const currentProd =
+        cityInspect?.production_type && cityInspect.production_type !== '-'
+          ? cityInspect.production_type
+          : ''
+      if (chosen && currentProd && chosen === currentProd) continue
       const matchedPlacement = placementCity?.items.find((p) => p.item === chosen)
+      const matchedResumable = resumableSites.find((s) => s.city_id === cid && s.item === chosen)
 
       const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
       if (matchedPlacement && matchedPlacement.valid_tiles.length > 0) {
@@ -1217,7 +1285,37 @@ export function normalizeTurnAdviceFromModelStream(
         continue
       }
 
-      const validItem = avail.includes(chosen) ? chosen : avail[0]
+      if (matchedResumable) {
+        seenKeys.add(`prod:${cid}`)
+        const kindLabel = matchedResumable.kind === 'WONDER' ? '世界奇观' : '专业区域'
+        addModelStep({
+          unit_id: cid,
+          unit_name: cityName,
+          unit_type: kindLabel,
+          coords: `(${matchedResumable.x}, ${matchedResumable.y})`,
+          action_code: 'set_production',
+          action_label: String(
+            obj.action_label ||
+              `切回${kindLabel} ${translateCode(matchedResumable.item)} @ (${matchedResumable.x}, ${matchedResumable.y})`
+          ),
+          parameters: {
+            city_id: cid,
+            item: matchedResumable.item,
+            x: matchedResumable.x,
+            y: matchedResumable.y,
+          },
+          target: `${translateCode(matchedResumable.item)} @ (${matchedResumable.x}, ${matchedResumable.y})`,
+          urgency: 'high',
+          reason: String(obj.reason || `切回已放置的${kindLabel}${translateCode(matchedResumable.item)}继续施工`),
+        })
+        continue
+      }
+
+      const validItem = avail.includes(chosen)
+        ? chosen
+        : isIdleProductionCity(cid)
+          ? avail[0]
+          : undefined
       if (!validItem) continue
       seenKeys.add(`prod:${cid}`)
       addModelStep({
@@ -1230,7 +1328,7 @@ export function normalizeTurnAdviceFromModelStream(
         parameters: { city_id: cid, item: validItem },
         target: translateCode(validItem),
         urgency: 'high',
-        reason: String(obj.reason || '安排城市早期关键产出队列'),
+        reason: String(obj.reason || '安排城市生产队列'),
       })
       continue
     }
@@ -1476,6 +1574,21 @@ export function normalizeTurnAdviceFromModelStream(
     })
   }
 
+  const rawDeferFlag = parsed?.defer_end_turn === true
+  const rawContinuationNote =
+    typeof parsed?.continuation_note === 'string'
+      ? parsed.continuation_note.trim().slice(0, 240)
+      : ''
+  const phaseIndex = params.sameTurnContext?.phaseIndex ?? 1
+  const maxPhases = params.sameTurnContext?.maxPhases ?? MAX_SAME_TURN_PHASES
+  const modelNonEndCount = normalized.filter((s) => s.action_code !== 'end_turn').length
+  const modelRequestedDefer =
+    phaseIndex < maxPhases &&
+    modelNonEndCount > 0 &&
+    (rawDeferFlag || (!seenKeys.has('end_turn') && rawContinuationNote.length > 0))
+
+  const fallbackUnitIds = new Set<number>()
+  if (!modelRequestedDefer) {
   if (needsGovernment && !seenKeys.has('government')) {
     const preferredGov =
       availGovs.find((g) => g === 'GOVERNMENT_CLASSICAL_REPUBLIC') ||
@@ -1599,6 +1712,7 @@ export function normalizeTurnAdviceFromModelStream(
   if (needsProduction) {
     for (const [cidStr, avail] of Object.entries(inspect.available_production || {})) {
       const cid = Number(cidStr)
+      if (!isIdleProductionCity(cid)) continue
       if (!seenKeys.has(`prod:${cid}`) && avail.length > 0) {
         const chosen =
           avail.find((x) => ['UNIT_SCOUT', 'UNIT_SLINGER', 'BUILDING_MONUMENT', 'UNIT_BUILDER'].includes(x)) ||
@@ -1680,7 +1794,6 @@ export function normalizeTurnAdviceFromModelStream(
     }
   }
 
-  const fallbackUnitIds = new Set<number>()
   for (const u of actionableUnits) {
     if (!seenKeys.has(`unit:${u.id}`) && (u.mp > 0 || u.id === inspect.ready_unit)) {
       fallbackUnitIds.add(u.id)
@@ -1895,6 +2008,7 @@ export function normalizeTurnAdviceFromModelStream(
       seenKeys.add(`unit:${u.id}`)
     }
   }
+  }
 
   // Post-normalization safety guard: fallback-synthesized steps must never introduce avoidable high risks.
   if (params.learning?.memory && fallbackUnitIds.size > 0) {
@@ -2040,8 +2154,10 @@ export function normalizeTurnAdviceFromModelStream(
     urgency: 'critical',
     reason: '完成新时代的着力点选择',
   }))
+  const shouldDeferEndTurn =
+    modelRequestedDefer || (hasDeferredSameTurnAction && phaseIndex < maxPhases)
   const finalOrdered: TurnActionStep[] = [...dedicationSteps, ...nonEndSteps]
-  if (!hasDeferredSameTurnAction && dedicationSteps.length >= (dedications?.remaining ?? 0)) {
+  if (!shouldDeferEndTurn && dedicationSteps.length >= (dedications?.remaining ?? 0)) {
     finalOrdered.push(
       existingEnd || {
         unit_id: -1,
@@ -2080,6 +2196,8 @@ export function normalizeTurnAdviceFromModelStream(
     thought_process: combinedThought,
     turn_summary: turnSummary,
     unit_final_actions: finalOrdered,
+    defer_end_turn: shouldDeferEndTurn,
+    continuation_note: shouldDeferEndTurn && rawContinuationNote ? rawContinuationNote : undefined,
     elapsed_ms,
     raw_reasoning: rawReasoning || undefined,
     parse_failed: false,
