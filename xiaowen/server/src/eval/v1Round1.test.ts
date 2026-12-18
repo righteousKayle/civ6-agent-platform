@@ -400,6 +400,57 @@ test('V1-R1 Scenario 3b: a late informational popup is cleared without submittin
   assert.deepEqual(outcome.evidence.dismissed_info_popups, ['NaturalDisasterPopup'])
 })
 
+test('V1-R1 Scenario 3c: dismissed info popup that bounces back to active unblocked turn stops polling early without double submit', async () => {
+  const persistence = makeMemoryPersistence()
+  let submitted = false
+  let popupCleared = false
+  let snapshotReads = 0
+  const requests: Array<{ id: string; mode: string }> = []
+  const bridge: BridgeAdapter = {
+    fetchSnapshot: async () => {
+      snapshotReads += 1
+      return {
+        state: makeState({ turn: 31 }),
+        inspect: makeInspect({ turn: 31, active: !submitted || popupCleared, blocker: 'NO_ENDTURN_BLOCKING', can_end: true }),
+      }
+    },
+    executeAction: async (args) => {
+      if (args.check_only) return { status: 'ready', request_id: args.request_id }
+      if (args.settle_only) {
+        requests.push({ id: args.request_id, mode: 'settle' })
+        popupCleared = true
+        return { status: 'settling', dismissed_popups: ['NaturalWonderPopup'] }
+      }
+      requests.push({ id: args.request_id, mode: 'submit' })
+      submitted = true
+      return { status: 'submitted', request_id: args.request_id }
+    },
+  }
+
+  const outcome = await executeVerifiedAction(
+    {
+      matchId: 'match-eval-3c',
+      stepId: 'plan3c-s1',
+      actionCode: 'end_turn',
+      parameters: {},
+      expectedSession: '10:5000',
+      expectedTurn: 31,
+      actionMode: 'auto',
+    },
+    { bridge, persistence, pollDelayMs: 0, endTurnVerifyAttempts: 20 }
+  )
+
+  assert.equal(outcome.status, 'waiting')
+  assert.equal(outcome.shouldHaltRemaining, true)
+  assert.deepEqual(outcome.evidence.dismissed_info_popups, ['NaturalWonderPopup'])
+  assert.deepEqual(requests, [
+    { id: outcome.requestId, mode: 'submit' },
+    { id: outcome.requestId, mode: 'settle' },
+  ])
+  // Initial readback + polls 0,1,2,3 (settle ran on poll 1, early exit on poll 3)
+  assert.ok(snapshotReads < 10, `expected early exit before exhausting polls, got ${snapshotReads} reads`)
+})
+
 test('V1-R1 Scenario 4: player switches research while waiting -> recognized as overridden_by_player without overwriting', async () => {
   const persistence = makeMemoryPersistence()
   let executeCalled = false

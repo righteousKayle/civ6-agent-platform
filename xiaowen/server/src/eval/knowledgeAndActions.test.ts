@@ -9,7 +9,7 @@ import {
 import { buildWorldStateFromBridge } from '../domain/world.js'
 import { evaluateActionEvidence } from '../execution/executor.js'
 import { invokeLocalModelForTurn, normalizeTurnAdviceFromModelStream } from '../agent/turnAdvisor.js'
-import { mergeTurnActionsForPhase } from '../agentGraph.js'
+import { mergeTurnActionsForPhase, shouldRetryWaitingEndTurn } from '../agentGraph.js'
 
 function makeRichInspect(): LiveInspectResult {
   return {
@@ -795,5 +795,104 @@ test('mergeTurnActionsForPhase preserves executed steps across phases and replac
       ['p2-s1', 2, 'awaiting_confirm'],
       ['p2-s2', 2, 'awaiting_confirm'],
     ],
+  )
+})
+
+test('shouldRetryWaitingEndTurn retries auto mode after dismissed info popup leaves active turn unblocked', () => {
+  assert.deepEqual(
+    shouldRetryWaitingEndTurn({
+      actionCode: 'end_turn',
+      actionMode: 'auto',
+      status: 'waiting',
+      sameTurnLoops: 0,
+      evidence: {
+        active: true,
+        can_end: true,
+        blocker: 'NO_ENDTURN_BLOCKING',
+        dismissed_info_popups: ['NaturalWonderPopup'],
+      },
+    }),
+    { retry: true, reason: 'dismissed_info_popup' },
+  )
+
+  // Manual mode pauses for human review instead of auto-retrying
+  assert.deepEqual(
+    shouldRetryWaitingEndTurn({
+      actionCode: 'end_turn',
+      actionMode: 'manual',
+      status: 'waiting',
+      sameTurnLoops: 0,
+      evidence: {
+        active: true,
+        can_end: true,
+        blocker: 'NO_ENDTURN_BLOCKING',
+        dismissed_info_popups: ['NaturalWonderPopup'],
+      },
+    }),
+    { retry: false, reason: null },
+  )
+
+  // Retry budget stops repeated loops
+  assert.deepEqual(
+    shouldRetryWaitingEndTurn({
+      actionCode: 'end_turn',
+      actionMode: 'auto',
+      status: 'waiting',
+      sameTurnLoops: 3,
+      evidence: {
+        active: true,
+        can_end: true,
+        blocker: 'NO_ENDTURN_BLOCKING',
+        dismissed_info_popups: ['NaturalWonderPopup'],
+      },
+    }),
+    { retry: false, reason: null },
+  )
+
+  // Plain waiting without a dismissed popup does not auto-retry
+  assert.deepEqual(
+    shouldRetryWaitingEndTurn({
+      actionCode: 'end_turn',
+      actionMode: 'auto',
+      status: 'waiting',
+      sameTurnLoops: 0,
+      evidence: {
+        active: true,
+        can_end: true,
+        blocker: 'NO_ENDTURN_BLOCKING',
+      },
+    }),
+    { retry: false, reason: null },
+  )
+
+  // Existing blocker and dialogue/inactive behaviors stay intact
+  assert.deepEqual(
+    shouldRetryWaitingEndTurn({
+      actionCode: 'end_turn',
+      actionMode: 'auto',
+      status: 'waiting',
+      sameTurnLoops: 0,
+      evidence: {
+        active: true,
+        can_end: false,
+        blocker: 'ENDTURN_BLOCKING_PRODUCTION',
+      },
+    }),
+    { retry: true, reason: 'blocker' },
+  )
+  assert.deepEqual(
+    shouldRetryWaitingEndTurn({
+      actionCode: 'end_turn',
+      actionMode: 'auto',
+      status: 'waiting',
+      sameTurnLoops: 0,
+      evidence: {
+        active: false,
+        can_end: true,
+        blocker: 'NO_ENDTURN_BLOCKING',
+        dialogue: { id: 1, choices: ['WELCOME', 'EXIT'] },
+      },
+    }),
+    { retry: true, reason: 'transition_or_dialogue' },
   )
 })

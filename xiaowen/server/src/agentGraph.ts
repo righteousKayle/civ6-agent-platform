@@ -589,6 +589,32 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
     }
   }
 
+  const turnAdvancedSameSession =
+    state.turnNumber > 0 &&
+    payload.turnNumber > state.turnNumber &&
+    (!state.session || state.session === payload.session)
+  if (turnAdvancedSameSession) {
+    await pool.query(
+      `UPDATE match_turns
+       SET status = 'settled'
+       WHERE match_id = $1 AND turn_number = $2 AND status IN ('in_progress', 'waiting_settlement', 'thinking')`,
+      [matchId, state.turnNumber]
+    )
+    await pool.query(
+      `UPDATE decision_plans
+       SET status = 'settled'
+       WHERE id = (
+         SELECT id FROM decision_plans
+         WHERE match_id = $1 AND turn_number = $2
+         ORDER BY revision DESC
+         LIMIT 1
+       )
+       AND status IN ('in_progress', 'waiting_settlement')`,
+      [matchId, state.turnNumber]
+    )
+    broadcastMatchEvent(matchId, 'turn_updated', { turnNumber: state.turnNumber })
+  }
+
   const turnChanged =
     (state.turnNumber > 0 && payload.turnNumber !== state.turnNumber) ||
     Boolean(state.session && payload.session !== state.session)
@@ -1105,6 +1131,43 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   }
 }
 
+export function shouldRetryWaitingEndTurn(input: {
+  actionCode: string
+  actionMode: 'auto' | 'manual' | 'advise_only'
+  status: string
+  sameTurnLoops: number
+  evidence?: Record<string, unknown>
+}): { retry: boolean; reason: 'blocker' | 'transition_or_dialogue' | 'dismissed_info_popup' | null } {
+  if (input.actionCode !== 'end_turn' || input.status !== 'waiting' || input.sameTurnLoops >= 3) {
+    return { retry: false, reason: null }
+  }
+  const ev = input.evidence || {}
+  const blocker = String(ev.blocker || '')
+  const dialogue = ev.dialogue as { choices?: unknown[] } | undefined
+  const hasActionableDialogue = Boolean(
+    dialogue && Array.isArray(dialogue.choices) && dialogue.choices.length > 0
+  )
+  const noBlocker = blocker === '' || blocker === 'NO_ENDTURN_BLOCKING' || blocker === 'NONE'
+  if (ev.active === true && !noBlocker) {
+    return { retry: true, reason: 'blocker' }
+  }
+  if (hasActionableDialogue || ev.active === false) {
+    return { retry: true, reason: 'transition_or_dialogue' }
+  }
+  const dismissedPopups = ev.dismissed_info_popups
+  const hasDismissedInfoPopup = Array.isArray(dismissedPopups) && dismissedPopups.length > 0
+  if (
+    input.actionMode === 'auto' &&
+    ev.active === true &&
+    ev.can_end === true &&
+    noBlocker &&
+    hasDismissedInfoPopup
+  ) {
+    return { retry: true, reason: 'dismissed_info_popup' }
+  }
+  return { retry: false, reason: null }
+}
+
 async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
   const { matchId, turnNumber, lastError, sameTurnPhases, deferredEndTurn } = state
   const cfg = await loadMatchConfig(matchId)
@@ -1350,25 +1413,27 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
     })
 
     if (outcome.shouldHaltRemaining) {
-      const evidenceBlocker = String(outcome.evidence?.blocker || '')
-      const evidenceDialogue = outcome.evidence?.dialogue as { choices?: unknown[] } | undefined
-      const hasActionableDialogue = Boolean(
-        evidenceDialogue && Array.isArray(evidenceDialogue.choices) && evidenceDialogue.choices.length > 0
-      )
-      const isActionableSameTurnBlocker =
-        actionCode === 'end_turn' &&
-        outcome.status === 'waiting' &&
-        outcome.evidence?.active === true &&
-        evidenceBlocker !== '' &&
-        evidenceBlocker !== 'NO_ENDTURN_BLOCKING' &&
-        state.sameTurnLoops < 3
-      const isEndTurnTransitionOrDialogue =
-        actionCode === 'end_turn' &&
-        outcome.status === 'waiting' &&
-        (hasActionableDialogue || outcome.evidence?.active === false) &&
-        state.sameTurnLoops < 3
+      const waitRetry = shouldRetryWaitingEndTurn({
+        actionCode,
+        actionMode: cfg.action_mode,
+        status: outcome.status,
+        sameTurnLoops: state.sameTurnLoops,
+        evidence: outcome.evidence,
+      })
 
-      if (isActionableSameTurnBlocker || isEndTurnTransitionOrDialogue) {
+      if (waitRetry.retry) {
+        if (waitRetry.reason === 'dismissed_info_popup') {
+          const popups = Array.isArray(outcome.evidence?.dismissed_info_popups)
+            ? (outcome.evidence.dismissed_info_popups as string[]).join('、')
+            : ''
+          chain.push({
+            id: `auto-retry-popup-${Date.now()}`,
+            role: 'system',
+            title: `信息弹窗关闭后自动重试结束回合（T${turnNumber}）`,
+            timestamp: formatNowTime(),
+            content: `已关闭 ${popups}，但游戏仍停留在 T${turnNumber} 且无阻塞项（NO_ENDTURN_BLOCKING）；自动刷新观测并重试结束回合。`,
+          })
+        }
         await pool.query(
           `UPDATE match_turns SET status = 'in_progress', thinking_chain_json = $3::jsonb, unit_final_actions_json = $4::jsonb WHERE match_id = $1 AND turn_number = $2`,
           [matchId, turnNumber, JSON.stringify(chain), JSON.stringify(actions)]

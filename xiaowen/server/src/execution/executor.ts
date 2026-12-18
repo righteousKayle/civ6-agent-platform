@@ -1479,6 +1479,7 @@ export async function executeVerifiedAction(
     let lastAfterWorld: WorldState | undefined
     let lastObsFailure: string | null = null
     const dismissedPopups = new Set<string>()
+    let lastDismissedPopupAttempt = -1
     let finalVerdict: EvidenceVerdict = {
       status: 'unverified',
       summary: '已提交动作，尚未读回可信确认证据',
@@ -1536,21 +1537,39 @@ export async function executeVerifiedAction(
           settle_only: true,
         }).catch(() => undefined)
         if (Array.isArray(settlement?.dismissed_popups)) {
+          let closedAny = false
           for (const popup of settlement.dismissed_popups) {
-            if (typeof popup === 'string') dismissedPopups.add(popup)
+            if (typeof popup === 'string') {
+              dismissedPopups.add(popup)
+              closedAny = true
+            }
+          }
+          if (closedAny) {
+            lastDismissedPopupAttempt = attempt
           }
         }
       }
+      const noEndTurnBlocker =
+        afterObs.world.blocker === '' ||
+        afterObs.world.blocker === 'NO_ENDTURN_BLOCKING' ||
+        afterObs.world.blocker === 'NONE'
       const earlyBlockerFinal =
         req.actionCode === 'end_turn' &&
         attempt >= 2 &&
         afterObs.world.turn === beforeWorld.turn &&
         afterObs.world.active &&
-        (!afterObs.world.canEnd ||
-          (afterObs.world.blocker !== '' &&
-            afterObs.world.blocker !== 'NO_ENDTURN_BLOCKING' &&
-            afterObs.world.blocker !== 'NONE'))
-      const isFinal = attempt === maxPolls - 1 || earlyBlockerFinal
+        (!afterObs.world.canEnd || !noEndTurnBlocker)
+      const earlyDismissedPopupFinal =
+        req.actionCode === 'end_turn' &&
+        lastDismissedPopupAttempt >= 0 &&
+        attempt >= lastDismissedPopupAttempt + 2 &&
+        afterObs.world.session === beforeWorld.session &&
+        afterObs.world.turn === beforeWorld.turn &&
+        afterObs.world.active &&
+        !afterObs.world.dialogue &&
+        afterObs.world.canEnd &&
+        noEndTurnBlocker
+      const isFinal = attempt === maxPolls - 1 || earlyBlockerFinal || earlyDismissedPopupFinal
       const verdict = evaluateActionEvidence(req.actionCode, cleanParams, beforeWorld, afterObs.world, isFinal)
       if (verdict.status !== 'pending') {
         finalVerdict = verdict
