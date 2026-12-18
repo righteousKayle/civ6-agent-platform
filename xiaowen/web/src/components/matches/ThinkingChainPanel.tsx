@@ -569,9 +569,61 @@ export function ThinkingChainPanel({
   const executedCount = unitFinalActions.filter(
     (a) => a.execution_status !== 'awaiting_confirm' && a.execution_status !== 'advised_only'
   ).length
-  const hasMultiplePhases =
-    new Set(unitFinalActions.map((a) => a.phase_index).filter((p) => typeof p === 'number')).size > 1 ||
-    unitFinalActions.some((a) => typeof a.phase_index === 'number' && a.phase_index > 1)
+
+  const phaseContinuationNotes = useMemo(() => {
+    const map = new Map<number, string>()
+    for (const st of steps) {
+      if (st.role !== 'decision' || !st.payload) continue
+      const pIdx = Number(st.payload.phase_index)
+      const note = typeof st.payload.continuation_note === 'string' ? st.payload.continuation_note.trim() : ''
+      if (Number.isFinite(pIdx) && pIdx > 0 && note) {
+        map.set(pIdx, note)
+      }
+    }
+    return map
+  }, [steps])
+
+  const phaseGroups = useMemo(() => {
+    const groups: Array<{
+      phaseIndex: number
+      items: Array<{ act: UnitFinalAction; globalIndex: number }>
+      pending: number
+      confirmed: number
+      hasIssue: boolean
+      continuationNote?: string
+    }> = []
+    const byPhase = new Map<number, (typeof groups)[number]>()
+    unitFinalActions.forEach((act, idx) => {
+      const pIdx = typeof act.phase_index === 'number' && act.phase_index > 0 ? act.phase_index : 1
+      let grp = byPhase.get(pIdx)
+      if (!grp) {
+        grp = {
+          phaseIndex: pIdx,
+          items: [],
+          pending: 0,
+          confirmed: 0,
+          hasIssue: false,
+          continuationNote: phaseContinuationNotes.get(pIdx),
+        }
+        byPhase.set(pIdx, grp)
+        groups.push(grp)
+      }
+      grp.items.push({ act, globalIndex: idx })
+      if (act.execution_status === 'awaiting_confirm') grp.pending += 1
+      if (act.execution_status === 'confirmed') grp.confirmed += 1
+      if (
+        act.execution_status === 'blocked' ||
+        act.execution_status === 'failed' ||
+        act.execution_status === 'unverified' ||
+        act.execution_status === 'unresolved'
+      ) {
+        grp.hasIssue = true
+      }
+    })
+    return groups
+  }, [unitFinalActions, phaseContinuationNotes])
+
+  const hasMultiplePhases = phaseGroups.length > 1 || phaseGroups.some((g) => g.phaseIndex > 1)
 
   const isStreamingHere = Boolean(liveStream?.active && liveStream.turnNumber === turnNumber)
 
@@ -638,9 +690,15 @@ export function ThinkingChainPanel({
 
           <div className="flex items-center gap-2.5">
             <span className="rounded-full bg-[rgba(198,255,61,0.14)] px-3 py-1 font-mono text-[11px] font-semibold text-lime num">
-              {executedCount > 0 && pendingCount > 0
-                ? `已执行 ${executedCount} · 待确认 ${pendingCount} · 共 ${unitFinalActions.length} 步`
-                : `共 ${unitFinalActions.length} 步`}
+              {hasMultiplePhases
+                ? `${phaseGroups.length} 段 · ${
+                    executedCount > 0 && pendingCount > 0
+                      ? `已执行 ${executedCount} · 待确认 ${pendingCount}`
+                      : `共 ${unitFinalActions.length} 步`
+                  }`
+                : executedCount > 0 && pendingCount > 0
+                  ? `已执行 ${executedCount} · 待确认 ${pendingCount} · 共 ${unitFinalActions.length} 步`
+                  : `共 ${unitFinalActions.length} 步`}
             </span>
             {onRunNextStep && pendingCount > 0 && (
               <button
@@ -661,94 +719,162 @@ export function ThinkingChainPanel({
             <div className="rounded-[12px] border border-line bg-ink/70 px-4 py-4 text-center text-[13px] text-muted">
               当前暂无待执行步骤，点击右上角「重新思考」或在下方输入框下达指令。
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
-              {unitFinalActions.map((act, index) => {
-                const isCritical = act.urgency === 'critical'
-                const isHigh = act.urgency === 'high'
-                const borderAccent = isCritical
-                  ? 'border-t-2 border-t-amber border-[rgba(255,181,71,0.4)]'
-                  : 'border-t-2 border-t-lime border-[rgba(198,255,61,0.3)]'
-                const statusClass =
-                  act.execution_status === 'confirmed'
-                    ? 'bg-[rgba(198,255,61,0.14)] text-lime'
-                    : act.execution_status === 'waiting' || act.execution_status === 'submitted' || act.execution_status === 'submitting'
-                    ? 'bg-[rgba(125,211,252,0.16)] text-sky-300'
-                    : act.execution_status === 'awaiting_confirm' || act.execution_status === 'unverified'
-                    ? 'bg-[rgba(255,181,71,0.16)] text-amber'
-                    : act.execution_status === 'blocked' ||
-                      act.execution_status === 'failed' ||
-                      act.execution_status === 'unresolved' ||
-                      act.execution_status === 'overridden_by_player'
-                    ? 'bg-[rgba(255,181,71,0.22)] text-amber'
-                    : 'bg-raised text-muted'
+          ) : (() => {
+            const renderActionCard = (act: UnitFinalAction, index: number) => {
+              const isCritical = act.urgency === 'critical'
+              const isHigh = act.urgency === 'high'
+              const borderAccent = isCritical
+                ? 'border-t-2 border-t-amber border-[rgba(255,181,71,0.4)]'
+                : 'border-t-2 border-t-lime border-[rgba(198,255,61,0.3)]'
+              const statusClass =
+                act.execution_status === 'confirmed'
+                  ? 'bg-[rgba(198,255,61,0.14)] text-lime'
+                  : act.execution_status === 'waiting' || act.execution_status === 'submitted' || act.execution_status === 'submitting'
+                  ? 'bg-[rgba(125,211,252,0.16)] text-sky-300'
+                  : act.execution_status === 'awaiting_confirm' || act.execution_status === 'unverified'
+                  ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                  : act.execution_status === 'blocked' ||
+                    act.execution_status === 'failed' ||
+                    act.execution_status === 'unresolved' ||
+                    act.execution_status === 'overridden_by_player'
+                  ? 'bg-[rgba(255,181,71,0.22)] text-amber'
+                  : 'bg-raised text-muted'
 
-                return (
-                  <div
-                    key={act.step_id || `${index}-${act.unit_id}-${act.action_code}`}
-                    title={`${act.unit_name}（${act.action_code}）：${act.verification_summary || act.reason}`}
-                    className={`flex flex-col justify-between rounded-[12px] border bg-ink/90 p-3 shadow-[0_4px_16px_rgba(0,0,0,0.28)] ${borderAccent}`}
-                  >
-                    <div>
-                      <div className="flex items-center justify-between gap-1.5">
-                        <div className="flex items-center gap-1.5 min-w-0">
-                          <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-raised font-mono text-[10px] font-semibold text-lime num">
-                            {index + 1}
+              return (
+                <div
+                  key={act.step_id || `${index}-${act.unit_id}-${act.action_code}`}
+                  title={`${act.unit_name}（${act.action_code}）：${act.verification_summary || act.reason}`}
+                  className={`flex flex-col justify-between rounded-[12px] border bg-ink/90 p-3 shadow-[0_4px_16px_rgba(0,0,0,0.28)] ${borderAccent}`}
+                >
+                  <div>
+                    <div className="flex items-center justify-between gap-1.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-raised font-mono text-[10px] font-semibold text-lime num">
+                          {index + 1}
+                        </span>
+                        <span className="truncate font-display text-[13px] font-semibold text-text">
+                          {act.unit_name}
+                        </span>
+                      </div>
+                      <span
+                        className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 font-mono text-[10px] ${statusClass}`}
+                      >
+                        <CheckCircle2 className="h-2.5 w-2.5" />
+                        {EXECUTION_STATUS_LABEL[act.execution_status] || act.execution_status}
+                      </span>
+                    </div>
+
+                    <div className="mt-2">
+                      <span
+                        className={`inline-flex items-center rounded-[7px] px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                          isCritical
+                            ? 'bg-amber text-ink'
+                            : isHigh
+                            ? 'bg-lime text-ink'
+                            : 'bg-raised text-lime border border-lime/35'
+                        }`}
+                      >
+                        {act.action_label}
+                      </span>
+                    </div>
+
+                    <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted">
+                      <HighlightedThoughtText text={act.reason} dynamicTerms={dynamicHighlightTerms} />
+                    </p>
+
+                    {act.verification_summary && (
+                      <p className="mt-1.5 rounded-[7px] border border-line bg-raised/70 px-2 py-1 text-[10.5px] leading-snug text-text/85">
+                        核验：{act.verification_summary}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2 font-mono text-[10px] text-faint">
+                    <span className="inline-flex items-center gap-1 truncate">
+                      <MapPin className="h-2.5 w-2.5 shrink-0 text-lime" />
+                      {act.coords}
+                    </span>
+                    <span className="truncate text-muted">{act.target}</span>
+                  </div>
+                </div>
+              )
+            }
+
+            if (!hasMultiplePhases) {
+              return (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {unitFinalActions.map((act, index) => renderActionCard(act, index))}
+                </div>
+              )
+            }
+
+            return (
+              <div className="space-y-3">
+                {phaseGroups.map((group) => {
+                  const isActivePending = group.pending > 0
+                  const allConfirmed = !isActivePending && !group.hasIssue && group.confirmed === group.items.length
+                  return (
+                    <div
+                      key={`phase-${group.phaseIndex}`}
+                      className={`rounded-[13px] border p-3 transition-colors ${
+                        isActivePending
+                          ? 'border-[rgba(198,255,61,0.42)] bg-[rgba(198,255,61,0.045)]'
+                          : 'border-line bg-ink/45'
+                      }`}
+                    >
+                      <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2 min-w-0">
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-[7px] px-2 py-0.5 font-mono text-[11px] font-semibold ${
+                              isActivePending
+                                ? 'bg-lime text-ink'
+                                : 'bg-raised text-text/85 border border-line'
+                            }`}
+                          >
+                            <Layers className="h-3 w-3" />
+                            第 {group.phaseIndex} 段
                           </span>
-                          {hasMultiplePhases && typeof act.phase_index === 'number' && (
-                            <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 font-mono text-[9.5px] text-muted">
-                              第{act.phase_index}段
+                          <span className="font-mono text-[11px] text-muted num">
+                            {group.items.length} 步
+                          </span>
+                          {group.continuationNote && (
+                            <span
+                              className="truncate max-w-[420px] rounded bg-raised/70 px-2 py-0.5 text-[11px] text-muted"
+                              title={group.continuationNote}
+                            >
+                              待续：{group.continuationNote}
                             </span>
                           )}
-                          <span className="truncate font-display text-[13px] font-semibold text-text">
-                            {act.unit_name}
-                          </span>
                         </div>
                         <span
-                          className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-2 py-0.5 font-mono text-[10px] ${statusClass}`}
-                        >
-                          <CheckCircle2 className="h-2.5 w-2.5" />
-                          {EXECUTION_STATUS_LABEL[act.execution_status] || act.execution_status}
-                        </span>
-                      </div>
-
-                      <div className="mt-2">
-                        <span
-                          className={`inline-flex items-center rounded-[7px] px-2 py-0.5 font-mono text-[11px] font-semibold ${
-                            isCritical
-                              ? 'bg-amber text-ink'
-                              : isHigh
-                              ? 'bg-lime text-ink'
-                              : 'bg-raised text-lime border border-lime/35'
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-full px-2.5 py-0.5 font-mono text-[10.5px] font-medium ${
+                            isActivePending
+                              ? 'bg-[rgba(255,181,71,0.18)] text-amber'
+                              : allConfirmed
+                                ? 'bg-[rgba(198,255,61,0.14)] text-lime'
+                                : group.hasIssue
+                                  ? 'bg-[rgba(255,181,71,0.18)] text-amber'
+                                  : 'bg-raised text-muted'
                           }`}
                         >
-                          {act.action_label}
+                          {isActivePending
+                            ? `待确认 ${group.pending} 步`
+                            : allConfirmed
+                              ? '本段已完成'
+                              : group.hasIssue
+                                ? '含受阻/未核验'
+                                : '已处理'}
                         </span>
                       </div>
-
-                      <p className="mt-2 line-clamp-2 text-[11px] leading-relaxed text-muted">
-                        <HighlightedThoughtText text={act.reason} dynamicTerms={dynamicHighlightTerms} />
-                      </p>
-
-                      {act.verification_summary && (
-                        <p className="mt-1.5 rounded-[7px] border border-line bg-raised/70 px-2 py-1 text-[10.5px] leading-snug text-text/85">
-                          核验：{act.verification_summary}
-                        </p>
-                      )}
+                      <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                        {group.items.map(({ act, globalIndex }) => renderActionCard(act, globalIndex))}
+                      </div>
                     </div>
-
-                    <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-line pt-2 font-mono text-[10px] text-faint">
-                      <span className="inline-flex items-center gap-1 truncate">
-                        <MapPin className="h-2.5 w-2.5 shrink-0 text-lime" />
-                        {act.coords}
-                      </span>
-                      <span className="truncate text-muted">{act.target}</span>
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-          )}
+                  )
+                })}
+              </div>
+            )
+          })()}
         </div>
       </section>
 
