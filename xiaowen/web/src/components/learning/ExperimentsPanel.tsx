@@ -52,9 +52,27 @@ const metricOptions: Array<{ key: CompareMetric; label: string }> = [
   { key: 'diplomaticInfluence', label: '城邦影响力' },
 ]
 
-const runStrokeColors = ['#94a3b8', '#38bdf8', '#f59e0b', '#a78bfa', '#c6ff3d']
+const runStrokeColors = [
+  '#94a3b8', // slate (baseline)
+  '#38bdf8', // sky
+  '#f59e0b', // amber
+  '#a78bfa', // violet
+  '#f472b6', // pink
+  '#2dd4bf', // teal
+  '#fb923c', // orange
+  '#818cf8', // indigo
+  '#34d399', // emerald
+  '#f87171', // red
+  '#facc15', // yellow
+  '#e879f9', // fuchsia
+  '#60a5fa', // blue
+  '#fb7185', // rose
+  '#4ade80', // green
+  '#22d3ee', // cyan
+  '#c6ff3d', // lime (latest)
+]
 function pickRunColor(idx: number, total: number) {
-  if (total > 1 && idx === total - 1) return '#c6ff3d'
+  if (total > 1 && idx === total - 1) return runStrokeColors[runStrokeColors.length - 1]
   return runStrokeColors[idx % (runStrokeColors.length - 1)]
 }
 

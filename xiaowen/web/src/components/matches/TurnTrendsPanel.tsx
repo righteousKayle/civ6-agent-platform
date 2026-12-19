@@ -177,6 +177,10 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
     () => ascTurns.some((t) => (t.turn_total_duration_ms ?? 0) > 0),
     [ascTurns]
   )
+  const hasPlanRevisions = useMemo(
+    () => ascTurns.some((t) => (t.plan_revision_count ?? 0) > 0),
+    [ascTurns]
+  )
 
   const gameData: TrendDatum[] = useMemo(
     () =>
@@ -215,6 +219,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           values: {
             turn_total_s: Number(((t.turn_total_duration_ms ?? 0) / 1000).toFixed(2)),
             thinking_s: Number(((t.thinking_duration_ms ?? 0) / 1000).toFixed(2)),
+            plan_revisions: t.plan_revision_count ?? 0,
             token_speed: speed.value,
             peak_tokens_k: Number((peakTokens / 1000).toFixed(2)),
             strategy_loaded: t.strategy_loaded_count ?? 0,
@@ -322,6 +327,18 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
         kind: 'line',
         unit: 's',
       },
+      ...(hasPlanRevisions
+        ? [
+            {
+              key: 'plan_revisions',
+              label: '思考次数',
+              color: '#22D3EE',
+              axis: 'right' as const,
+              kind: 'line' as const,
+              unit: ' 次',
+            },
+          ]
+        : []),
       ...(hasTokenSpeed
         ? [
             {
@@ -392,7 +409,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           ]
         : []),
     ],
-    [hasTurnTotalDuration, hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
+    [hasTurnTotalDuration, hasPlanRevisions, hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
   )
 
   // Game summary KPIs
@@ -446,6 +463,20 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
   }
   const maxTurnTotalMs = maxTurnTotalTurn?.turn_total_duration_ms ?? 0
 
+  const planRevisionSamples = effectiveAgentTurns
+    .map((t) => t.plan_revision_count ?? 0)
+    .filter((n) => n > 0)
+  const avgPlanRevisions = planRevisionSamples.length
+    ? planRevisionSamples.reduce((a, b) => a + b, 0) / planRevisionSamples.length
+    : 0
+  let maxPlanRevisionTurn = effectiveAgentTurns[0]
+  for (const t of effectiveAgentTurns) {
+    if ((t.plan_revision_count ?? 0) > (maxPlanRevisionTurn?.plan_revision_count ?? 0)) {
+      maxPlanRevisionTurn = t
+    }
+  }
+  const maxPlanRevisions = maxPlanRevisionTurn?.plan_revision_count ?? 0
+
   const speedSamples = effectiveAgentTurns.map((t) => getTokenSpeed(t).value).filter((v) => v > 0)
   const avgSpeed = speedSamples.length
     ? speedSamples.reduce((a, b) => a + b, 0) / speedSamples.length
@@ -491,7 +522,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           <p className="mt-0.5 text-[12px] text-muted">
             {activeTab === 'game'
               ? '悬停指标卡或图例高亮曲线，点击显隐、双击单看，拖动底部滑块缩放回合范围'
-              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、Token 速度、上下文峰值与策略/经验加载数'}
+              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、思考次数、Token 速度、上下文峰值与策略/经验加载数'}
           </p>
         </div>
 
@@ -651,12 +682,12 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           onRangeChange={(s, e) => setRange([s, e])}
           showRangeBrush
           leftAxisLabel="左轴 · 耗时 s / 速度 tok/s / 上下文 k"
-          rightAxisLabel="右轴 · 策略 / 经验条数"
+          rightAxisLabel="右轴 · 思考次数 / 策略 / 经验条数"
           height={272}
           focusedKeys={focusedKeys}
           onFocusKeysChange={setFocusedKeys}
           statsStrip={
-            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-5">
+            <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 lg:grid-cols-6">
               <StatCell
                 label="回合总耗时"
                 value={avgTurnTotalMs > 0 ? formatDurationMs(avgTurnTotalMs) : '—'}
@@ -682,6 +713,19 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
                 active={isAnyFocused(['thinking_s'])}
                 onMouseEnter={() => setFocusedKeys(['thinking_s'])}
                 onMouseLeave={() => setFocusedKeys([])}
+              />
+              <StatCell
+                label="思考次数"
+                value={avgPlanRevisions > 0 ? `${formatAvgCount(avgPlanRevisions)} 次` : '—'}
+                sub={
+                  maxPlanRevisions > 0
+                    ? `均值 · 峰值 ${maxPlanRevisions} 次${maxPlanRevisionTurn ? ` (T${maxPlanRevisionTurn.turn_number})` : ''}`
+                    : '暂无规划记录'
+                }
+                accent="#22D3EE"
+                active={isAnyFocused(['plan_revisions'])}
+                onMouseEnter={hasPlanRevisions ? () => setFocusedKeys(['plan_revisions']) : undefined}
+                onMouseLeave={hasPlanRevisions ? () => setFocusedKeys([]) : undefined}
               />
               <StatCell
                 label={hasOutputSpeed ? 'Token 生成速度' : 'Token 吞吐速度'}
