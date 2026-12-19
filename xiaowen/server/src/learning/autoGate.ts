@@ -311,15 +311,26 @@ export function pickAutoGateCandidates(
 }
 
 async function getReplayableEvalWatermark(ruleset: string): Promise<string> {
-  const row = await queryOne<{ eval_count: number; latest_plan_at: string }>(
-    `SELECT COUNT(*)::int AS eval_count,
-            COALESCE(MAX(p.created_at), to_timestamp(0))::text AS latest_plan_at
-     FROM turn_evaluations e
-     JOIN decision_plans p ON p.id = e.plan_id
-     WHERE ($1 = 'ALL' OR e.ruleset = $1) AND e.evaluator_version=$2 AND jsonb_array_length(p.steps_json) > 0`,
-    [ruleset,EVALUATOR_VERSION],
+  // Key on distinct replayable openings (matching runAutoGateForLesson's eligibility query)
+  // so advancing turns on the same opening never re-trigger inconclusive gate runs.
+  const row = await queryOne<{ opening_count: number; opening_hash: string }>(
+    `WITH eligible AS (
+       SELECT DISTINCT COALESCE(NULLIF(m.save_identity,''),NULLIF(m.experiment_group,''),NULLIF(m.spawn_fingerprint,''),m.id) AS opening
+       FROM turn_evaluations e
+       JOIN decision_plans p ON p.id = e.plan_id
+       JOIN matches m ON m.id = e.match_id
+       WHERE ($1 = 'ALL' OR e.ruleset = $1)
+         AND e.evaluator_version = $2
+         AND e.horizon_settled >= 1
+         AND p.action_mode <> 'advise_only'
+         AND jsonb_array_length(p.steps_json) > 0
+     )
+     SELECT COUNT(*)::int AS opening_count,
+            COALESCE(md5(string_agg(opening, ',' ORDER BY opening)), '') AS opening_hash
+     FROM eligible`,
+    [ruleset, EVALUATOR_VERSION],
   )
-  return `${row?.eval_count ?? 0}:${row?.latest_plan_at ?? ''}`
+  return `openings:${row?.opening_count ?? 0}:${row?.opening_hash ?? ''}`
 }
 
 export async function runAutoGateForLesson(

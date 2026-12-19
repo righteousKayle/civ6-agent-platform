@@ -143,6 +143,6 @@ systemctl --user enable --now civ6-advisor-mcp.service civ6-xiaowen.service
 ## 7. 更多设计文档
 
 - [小文总体架构与演进路线](xiaowen-vision.md) — 目标能力定义、六大子系统边界与迭代路线图
-- [自进化复盘与学习说明](xiaowen-learning.md) — 四维评分、阶段宏观审计、离线盲评门禁与多轮对照实验
+- [自进化复盘与学习说明](xiaowen-learning.md) — v0.0.2 六维决策分、十维国力分、城市增长/宜居跨档算子、GEPA 多候选演化、版本回滚、双盲离线门禁与冻结同档对照实验
 - [执行可靠性专项评审](xiaowen-architecture.md) — 观测一致性、一步一确认执行器与基线诊断 SQL
 - [外交交互阻塞实机排障记录](development-log-diplomacy-blocker.md) — 外交弹窗与回合结算边界的真实案例沉淀
