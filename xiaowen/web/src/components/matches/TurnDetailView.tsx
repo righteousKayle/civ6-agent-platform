@@ -55,6 +55,7 @@ export function TurnDetailView({
 }: TurnDetailViewProps) {
   const [mobilePane, setMobilePane] = useState<'thinking' | 'resources'>('thinking')
   const [mapFocus, setMapFocus] = useState<MapFocusRequest | null>(null)
+  const [mapCollapsed, setMapCollapsed] = useState(false)
 
   const handleFocusCoord = (x: number, y: number) => {
     setMapFocus((prev) => ({ x, y, seq: (prev?.seq ?? 0) + 1 }))
@@ -161,6 +162,7 @@ export function TurnDetailView({
         syncingTurn={syncingTurn}
         focusRequest={mapFocus}
         onSyncTurn={onSyncTurn}
+        onCollapsedChange={setMapCollapsed}
       />
 
       {/* Mobile Pane Switcher */}
@@ -176,12 +178,26 @@ export function TurnDetailView({
         />
       </div>
 
-      {/* 12-Col Split: Left ResourcePanel (5 cols) + Right ThinkingChainPanel (7 cols) */}
-      <div className="grid grid-cols-1 gap-5 xl:grid-cols-12">
-        <div className={`xl:col-span-5 ${mobilePane === 'resources' ? 'block' : 'hidden xl:block'}`}>
+      {/* 12-Col Split: Left ResourcePanel (5 cols, independent scroll) + Right ThinkingChainPanel (7 cols, chat scroll) */}
+      <div
+        className={`grid grid-cols-1 gap-5 xl:grid-cols-12 ${
+          mapCollapsed
+            ? 'xl:h-[calc(100vh-270px)] xl:min-h-[520px]'
+            : 'xl:h-[calc(100vh-148px)] xl:min-h-[580px]'
+        }`}
+      >
+        <div
+          className={`xl:col-span-5 xl:h-full xl:overflow-y-auto xl:pr-1 ${
+            mobilePane === 'resources' ? 'block' : 'hidden xl:block'
+          }`}
+        >
           <ResourcePanel turn={turn} onFocusCoord={handleFocusCoord} />
         </div>
-        <div className={`xl:col-span-7 ${mobilePane === 'thinking' ? 'block' : 'hidden xl:block'}`}>
+        <div
+          className={`xl:col-span-7 xl:h-full xl:min-h-0 ${
+            mobilePane === 'thinking' ? 'block' : 'hidden xl:block'
+          }`}
+        >
           <ThinkingChainPanel
             turnNumber={turn.turn_number}
             thinkingDurationMs={turn.thinking_duration_ms}

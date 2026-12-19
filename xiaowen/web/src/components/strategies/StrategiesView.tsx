@@ -1,8 +1,9 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { Layers, Plus, Search, ShieldCheck, Trash2, X } from 'lucide-react'
 import { STRATEGY_CATEGORIES } from '../../content'
 import type { StrategyItem } from '../../types'
 import { LibraryTransfer } from '../LibraryTransfer'
+import { Pagination } from '../Pagination'
 import { Switch } from '../Switch'
 
 interface StrategiesViewProps {
@@ -24,6 +25,8 @@ export function StrategiesView({
 }: StrategiesViewProps) {
   const [category, setCategory] = useState('all')
   const [query, setQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(12)
   const [selected, setSelected] = useState<StrategyItem | null>(null)
   const [createOpen, setCreateOpen] = useState(false)
 
@@ -35,18 +38,31 @@ export function StrategiesView({
   const [abandon, setAbandon] = useState('')
   const [desc, setDesc] = useState('')
 
-  const filtered = strategies.filter((s) => {
-    if (category !== 'all' && s.category !== category) return false
-    if (query.trim()) {
-      const q = query.trim().toLowerCase()
-      return (
-        s.title.toLowerCase().includes(q) ||
-        s.description.toLowerCase().includes(q) ||
-        s.trigger_condition.toLowerCase().includes(q)
-      )
-    }
-    return true
-  })
+  const filtered = useMemo(() => {
+    return strategies.filter((s) => {
+      if (category !== 'all' && s.category !== category) return false
+      if (query.trim()) {
+        const q = query.trim().toLowerCase()
+        return (
+          s.title.toLowerCase().includes(q) ||
+          s.description.toLowerCase().includes(q) ||
+          s.trigger_condition.toLowerCase().includes(q)
+        )
+      }
+      return true
+    })
+  }, [strategies, category, query])
+
+  useEffect(() => {
+    setPage(1)
+  }, [category, query, pageSize])
+
+  const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize))
+  const safePage = Math.min(page, totalPages)
+  const pagedStrategies = useMemo(() => {
+    const start = (safePage - 1) * pageSize
+    return filtered.slice(start, start + pageSize)
+  }, [filtered, safePage, pageSize])
 
   const enabledCount = strategies.filter((s) => s.enabled).length
 
@@ -139,62 +155,81 @@ export function StrategiesView({
 
       {/* Strategy List */}
       <div className="overflow-hidden rounded-[16px] border border-line bg-panel">
-        {filtered.map((s, idx) => (
-          <div
-            key={s.id}
-            className={`flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-raised/40 md:flex-row md:items-center md:justify-between ${
-              idx > 0 ? 'border-t border-line' : ''
-            }`}
-          >
-            <button
-              type="button"
-              onClick={() => setSelected(s)}
-              className="min-w-0 flex-1 text-left"
-            >
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="font-mono text-[11px] rounded-md bg-raised px-2 py-0.5 text-lime num">
-                  P{s.priority}
-                </span>
-                <span className="text-[14px] font-semibold text-text hover:text-lime transition-colors">
-                  {s.title}
-                </span>
-                <span className="rounded-full border border-line bg-ink px-2 py-0.5 text-[11px] text-muted">
-                  {STRATEGY_CATEGORIES.find((c) => c.id === s.category)?.label || s.category}
-                </span>
-                <span className="font-mono text-[11px] text-faint num">
-                  可信度 {Math.round(s.confidence * 100)}%
-                </span>
-              </div>
-              <p className="mt-1 line-clamp-1 text-[12px] text-muted">{s.description}</p>
-              <p className="mt-1 line-clamp-1 text-[11px] text-faint">
-                触发时机：{s.trigger_condition || '未填写'}
-              </p>
-            </button>
-
-            <div className="flex shrink-0 items-center gap-4">
-              <button
-                type="button"
-                onClick={() => setSelected(s)}
-                className="text-[12px] text-muted hover:text-lime"
+        {filtered.length === 0 ? (
+          <div className="px-5 py-10 text-center text-[13px] text-muted">
+            当前筛选条件下没有匹配的策略条目。
+          </div>
+        ) : (
+          <>
+            {pagedStrategies.map((s, idx) => (
+              <div
+                key={s.id}
+                className={`flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-raised/40 md:flex-row md:items-center md:justify-between ${
+                  idx > 0 ? 'border-t border-line' : ''
+                }`}
               >
-                详情
-              </button>
-              <Switch
-                checked={s.enabled}
-                onChange={(next) => onToggleStrategy(s.id, next)}
-                label={`启用或停用策略 ${s.title}`}
+                <button
+                  type="button"
+                  onClick={() => setSelected(s)}
+                  className="min-w-0 flex-1 text-left"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-[11px] rounded-md bg-raised px-2 py-0.5 text-lime num">
+                      P{s.priority}
+                    </span>
+                    <span className="text-[14px] font-semibold text-text hover:text-lime transition-colors">
+                      {s.title}
+                    </span>
+                    <span className="rounded-full border border-line bg-ink px-2 py-0.5 text-[11px] text-muted">
+                      {STRATEGY_CATEGORIES.find((c) => c.id === s.category)?.label || s.category}
+                    </span>
+                    <span className="font-mono text-[11px] text-faint num">
+                      可信度 {Math.round(s.confidence * 100)}%
+                    </span>
+                  </div>
+                  <p className="mt-1 line-clamp-1 text-[12px] text-muted">{s.description}</p>
+                  <p className="mt-1 line-clamp-1 text-[11px] text-faint">
+                    触发时机：{s.trigger_condition || '未填写'}
+                  </p>
+                </button>
+
+                <div className="flex shrink-0 items-center gap-4">
+                  <button
+                    type="button"
+                    onClick={() => setSelected(s)}
+                    className="text-[12px] text-muted hover:text-lime"
+                  >
+                    详情
+                  </button>
+                  <Switch
+                    checked={s.enabled}
+                    onChange={(next) => onToggleStrategy(s.id, next)}
+                    label={`启用或停用策略 ${s.title}`}
+                  />
+                </div>
+              </div>
+            ))}
+            <div className="border-t border-line bg-ink/40 px-5 py-3">
+              <Pagination
+                page={safePage}
+                pageSize={pageSize}
+                totalItems={filtered.length}
+                onPageChange={setPage}
+                onPageSizeChange={setPageSize}
+                pageSizeOptions={[12, 24, 50]}
+                itemLabel="条策略"
               />
             </div>
-          </div>
-        ))}
+          </>
+        )}
       </div>
 
       {/* Strategy Detail Drawer */}
       {selected && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div className="fixed inset-0 bg-black/55" onClick={() => setSelected(null)} />
-          <aside className="relative z-10 flex h-full w-full max-w-[460px] flex-col border-l border-line bg-raised p-6 overflow-y-auto">
-            <div className="flex items-start justify-between gap-3 border-b border-line pb-4">
+          <aside className="relative z-10 flex h-full w-full max-w-[460px] flex-col overflow-hidden border-l border-line bg-raised">
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-6 py-5">
               <div>
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-lime" />
@@ -213,7 +248,7 @@ export function StrategiesView({
               </button>
             </div>
 
-            <div className="mt-4 flex-1 space-y-4 text-[13px]">
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4 text-[13px]">
               <div>
                 <div className="text-[11px] uppercase tracking-wider text-faint">策略说明</div>
                 <p className="mt-1 leading-relaxed text-text">{selected.description}</p>
@@ -236,7 +271,7 @@ export function StrategiesView({
               </div>
             </div>
 
-            <div className="mt-6 flex items-center justify-between border-t border-line pt-4">
+            <div className="flex shrink-0 items-center justify-between border-t border-line px-6 py-4">
               <button
                 type="button"
                 onClick={async () => {
@@ -266,16 +301,16 @@ export function StrategiesView({
           <div className="fixed inset-0 bg-black/60" onClick={() => setCreateOpen(false)} />
           <form
             onSubmit={handleCreate}
-            className="relative z-10 w-full max-w-[480px] rounded-[16px] border border-line-strong bg-raised p-6 shadow-xl"
+            className="relative z-10 flex max-h-[90dvh] w-full max-w-[480px] flex-col overflow-hidden rounded-[16px] border border-line-strong bg-raised shadow-xl"
           >
-            <div className="flex items-center justify-between border-b border-line pb-3">
+            <div className="flex shrink-0 items-center justify-between border-b border-line px-6 py-4">
               <h3 className="font-display text-[17px] font-semibold text-text">新增策略条目</h3>
               <button type="button" onClick={() => setCreateOpen(false)} className="text-muted hover:text-text">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="mt-4 space-y-3 text-[13px]">
+            <div className="flex-1 space-y-3 overflow-y-auto px-6 py-4 text-[13px]">
               <div>
                 <label className="mb-1 block text-muted">策略名称</label>
                 <input
@@ -347,7 +382,7 @@ export function StrategiesView({
               </div>
             </div>
 
-            <div className="mt-5 flex justify-end gap-2.5">
+            <div className="flex shrink-0 justify-end gap-2.5 border-t border-line px-6 py-4">
               <button
                 type="button"
                 onClick={() => setCreateOpen(false)}

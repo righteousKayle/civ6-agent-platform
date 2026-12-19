@@ -3,13 +3,11 @@ import { BookOpen, ExternalLink, RefreshCw, Search, X } from 'lucide-react'
 import { api } from '../../api'
 import { WIKI_CATEGORIES } from '../../content'
 import type { WikiEntry } from '../../types'
+import { Pagination } from '../Pagination'
 
 interface WikiViewProps {
-  entries: WikiEntry[]
   onSyncWiki: (pullRemote?: boolean) => Promise<void>
 }
-
-const PAGE_SIZE = 48
 
 function renderMarkdownBlocks(md: string) {
   const lines = md.split('\n')
@@ -29,7 +27,10 @@ function renderMarkdownBlocks(md: string) {
     }
 
     // Markdown table block
-    if (line.trim().startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|---') || (line.trim().startsWith('|') && i + 1 < lines.length && /^\|\s*-+/.test(lines[i + 1].trim()))) {
+    if (
+      (line.trim().startsWith('|') && i + 1 < lines.length && lines[i + 1].trim().startsWith('|---')) ||
+      (line.trim().startsWith('|') && i + 1 < lines.length && /^\|\s*-+/.test(lines[i + 1].trim()))
+    ) {
       const headers = line
         .trim()
         .replace(/^\||\|$/g, '')
@@ -114,42 +115,74 @@ function renderMarkdownBlocks(md: string) {
   return nodes
 }
 
-export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
+export function WikiView({ onSyncWiki }: WikiViewProps) {
   const [category, setCategory] = useState('all')
   const [query, setQuery] = useState('')
-  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE)
+  const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(18)
+  const [reloadTick, setReloadTick] = useState(0)
+
+  const [items, setItems] = useState<WikiEntry[]>([])
+  const [total, setTotal] = useState(0)
+  const [categories, setCategories] = useState<Array<{ category: string; count: number }>>([])
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState('')
+
   const [syncing, setSyncing] = useState(false)
   const [selected, setSelected] = useState<WikiEntry | null>(null)
   const [loadingDetail, setLoadingDetail] = useState(false)
   const [detailCache, setDetailCache] = useState<Record<number, WikiEntry>>({})
 
-  const categoryCounts = useMemo(() => {
-    const counts: Record<string, number> = { all: entries.length }
-    for (const e of entries) {
-      counts[e.category] = (counts[e.category] || 0) + 1
-    }
-    return counts
-  }, [entries])
-
-  const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase()
-    return entries.filter((e) => {
-      if (category !== 'all' && e.category !== category) return false
-      if (!q) return true
-      if (e.title.toLowerCase().includes(q)) return true
-      if (e.summary.toLowerCase().includes(q)) return true
-      if ((e.entity_code || '').toLowerCase().includes(q)) return true
-      if ((e.tags || []).some((t) => t.toLowerCase().includes(q))) return true
-      if (e.content_md && e.content_md.toLowerCase().includes(q)) return true
-      return false
-    })
-  }, [entries, category, query])
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query.trim()), 200)
+    return () => clearTimeout(timer)
+  }, [query])
 
   useEffect(() => {
-    setVisibleCount(PAGE_SIZE)
-  }, [category, query])
+    setPage(1)
+  }, [category, debouncedQuery, pageSize])
 
-  const visibleEntries = useMemo(() => filtered.slice(0, visibleCount), [filtered, visibleCount])
+  useEffect(() => {
+    const controller = new AbortController()
+    setLoading(true)
+    setLoadError('')
+    api
+      .getWiki(
+        {
+          brief: true,
+          category,
+          q: debouncedQuery || undefined,
+          page,
+          page_size: pageSize,
+        },
+        controller.signal
+      )
+      .then((res) => {
+        if (controller.signal.aborted) return
+        setItems(res.items)
+        setTotal(res.total ?? res.items.length)
+        setCategories(res.categories || [])
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setLoadError(err instanceof Error ? err.message : '加载知识库失败')
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [category, debouncedQuery, page, pageSize, reloadTick])
+
+  const categoryCounts = useMemo(() => {
+    const map: Record<string, number> = { all: 0 }
+    for (const row of categories) {
+      map[row.category] = row.count
+      map.all += row.count
+    }
+    return map
+  }, [categories])
 
   const handleSelectEntry = async (entry: WikiEntry) => {
     const cached = detailCache[entry.id]
@@ -175,6 +208,7 @@ export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
     try {
       await onSyncWiki(false)
       setDetailCache({})
+      setReloadTick((t) => t + 1)
     } finally {
       setSyncing(false)
     }
@@ -191,7 +225,7 @@ export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
           <div>
             <h2 className="font-display text-[18px] font-semibold text-text">文明 6 知识与百科全书</h2>
             <p className="text-[12px] text-muted">
-              覆盖官方《风云变幻》及全 DLC 单位、世界与自然奇观、文明领袖、科技市政、区域建筑、政策政体、城邦、资源、总督与伟人（共 {entries.length} 篇词条）
+              覆盖官方《风云变幻》及全 DLC 单位、世界与自然奇观、文明领袖、科技市政、区域建筑、政策政体、城邦、资源、总督与伟人（共 {categoryCounts.all} 篇词条）
             </p>
           </div>
         </div>
@@ -251,13 +285,16 @@ export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
       {/* Result Count Hint */}
       <div className="flex items-center justify-between text-[12px] text-faint">
         <span>
-          当前匹配 <strong className="font-mono text-text">{filtered.length}</strong> 篇词条
-          {filtered.length > visibleEntries.length ? `（已展示前 ${visibleEntries.length} 篇）` : ''}
+          当前匹配 <strong className="font-mono text-text">{total}</strong> 篇词条
+          {loading ? '（加载中…）' : ''}
         </span>
-        {query && (
+        {(query || category !== 'all') && (
           <button
             type="button"
-            onClick={() => setQuery('')}
+            onClick={() => {
+              setQuery('')
+              setCategory('all')
+            }}
             className="text-lime hover:underline"
           >
             清除筛选
@@ -265,69 +302,87 @@ export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
         )}
       </div>
 
-      {/* Encyclopedia Cards Grid */}
-      <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
-        {visibleEntries.map((entry) => {
-          const catLabel = WIKI_CATEGORIES.find((c) => c.id === entry.category)?.label || entry.category
-          const isCurated = entry.source_kind === 'curated'
-          return (
-            <button
-              key={entry.id}
-              type="button"
-              onClick={() => handleSelectEntry(entry)}
-              className="group flex flex-col justify-between rounded-[16px] border border-line bg-panel p-5 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-lime/50"
-            >
-              <div>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="rounded-full bg-raised px-2.5 py-0.5 text-[11px] text-lime">
-                    {catLabel}
-                  </span>
-                  <span className="font-mono text-[10px] text-faint truncate max-w-[160px]">
-                    {isCurated ? '玩法导览' : entry.entity_code || '官方规则库'}
-                  </span>
-                </div>
-                <h3 className="mt-3 font-display text-[16px] font-semibold text-text group-hover:text-lime transition-colors">
-                  {entry.title}
-                </h3>
-                <p className="mt-2 line-clamp-3 text-[13px] leading-relaxed text-muted">
-                  {entry.summary}
-                </p>
-              </div>
-
-              <div className="mt-4 flex flex-wrap gap-1.5 border-t border-line pt-3">
-                {(entry.tags || []).slice(0, 3).map((tag) => (
-                  <span
-                    key={tag}
-                    className="rounded-md border border-line bg-ink px-2 py-0.5 text-[11px] text-faint"
-                  >
-                    #{tag}
-                  </span>
-                ))}
-              </div>
-            </button>
-          )
-        })}
-      </div>
-
-      {/* Pagination Load More */}
-      {visibleEntries.length < filtered.length && (
-        <div className="flex justify-center pt-2">
-          <button
-            type="button"
-            onClick={() => setVisibleCount((n) => n + PAGE_SIZE)}
-            className="rounded-[10px] border border-line-strong bg-panel px-5 py-2.5 text-[13px] font-medium text-text hover:border-lime hover:text-lime"
-          >
-            加载更多（剩余 {filtered.length - visibleEntries.length} 篇）
-          </button>
+      {loadError && (
+        <div className="rounded-[12px] border border-amber/40 bg-amber/10 px-4 py-3 text-[13px] text-amber">
+          {loadError}
         </div>
       )}
 
-      {/* Encyclopedia Reader Drawer */}
+      {/* Encyclopedia Cards Grid */}
+      {!loading && items.length === 0 ? (
+        <div className="rounded-[16px] border border-line bg-panel px-6 py-12 text-center text-[13px] text-muted">
+          当前筛选条件下没有匹配的百科词条。
+        </div>
+      ) : (
+        <div
+          className={`grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3 transition-opacity ${
+            loading ? 'opacity-60' : 'opacity-100'
+          }`}
+        >
+          {items.map((entry) => {
+            const catLabel = WIKI_CATEGORIES.find((c) => c.id === entry.category)?.label || entry.category
+            const isCurated = entry.source_kind === 'curated'
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                onClick={() => handleSelectEntry(entry)}
+                className="group flex flex-col justify-between rounded-[16px] border border-line bg-panel p-5 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-lime/50"
+              >
+                <div>
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="rounded-full bg-raised px-2.5 py-0.5 text-[11px] text-lime">
+                      {catLabel}
+                    </span>
+                    <span className="font-mono text-[10px] text-faint truncate max-w-[160px]">
+                      {isCurated ? '玩法导览' : entry.entity_code || '官方规则库'}
+                    </span>
+                  </div>
+                  <h3 className="mt-3 font-display text-[16px] font-semibold text-text group-hover:text-lime transition-colors">
+                    {entry.title}
+                  </h3>
+                  <p className="mt-2 line-clamp-3 text-[13px] leading-relaxed text-muted">
+                    {entry.summary}
+                  </p>
+                </div>
+
+                <div className="mt-4 flex flex-wrap gap-1.5 border-t border-line pt-3">
+                  {(entry.tags || []).slice(0, 3).map((tag) => (
+                    <span
+                      key={tag}
+                      className="rounded-md border border-line bg-ink px-2 py-0.5 text-[11px] text-faint"
+                    >
+                      #{tag}
+                    </span>
+                  ))}
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      )}
+
+      {/* Standard Pagination Bar */}
+      {total > 0 && (
+        <div className="rounded-[14px] border border-line bg-panel px-5 py-3">
+          <Pagination
+            page={page}
+            pageSize={pageSize}
+            totalItems={total}
+            onPageChange={setPage}
+            onPageSizeChange={setPageSize}
+            pageSizeOptions={[18, 36, 72]}
+            itemLabel="篇词条"
+          />
+        </div>
+      )}
+
+      {/* Encyclopedia Reader Drawer (Fixed Header & Footer, Scrollable Body) */}
       {selected && (
         <div className="fixed inset-0 z-50 flex justify-end">
           <div className="fixed inset-0 bg-black/60" onClick={() => setSelected(null)} />
-          <aside className="relative z-10 flex h-full w-full max-w-[600px] flex-col border-l border-line bg-raised p-6 overflow-y-auto">
-            <div className="flex items-start justify-between gap-3 border-b border-line pb-4">
+          <aside className="relative z-10 flex h-full w-full max-w-[600px] flex-col overflow-hidden border-l border-line bg-raised">
+            <div className="flex shrink-0 items-start justify-between gap-3 border-b border-line px-6 py-5">
               <div>
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded-full bg-[rgba(198,255,61,0.12)] px-2.5 py-0.5 text-[11px] text-lime">
@@ -352,7 +407,7 @@ export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
               </button>
             </div>
 
-            <div className="mt-4 flex-1 space-y-4">
+            <div className="flex-1 space-y-4 overflow-y-auto px-6 py-4">
               <p className="rounded-[12px] border border-line bg-panel p-3.5 text-[13px] leading-relaxed text-text">
                 {selected.summary}
               </p>
@@ -367,7 +422,7 @@ export function WikiView({ entries, onSyncWiki }: WikiViewProps) {
             </div>
 
             {selected.source_url && (
-              <div className="mt-6 border-t border-line pt-4">
+              <div className="shrink-0 border-t border-line px-6 py-4">
                 <a
                   href={selected.source_url}
                   target="_blank"

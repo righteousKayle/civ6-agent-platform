@@ -16,6 +16,7 @@ import {
   Swords,
   UserCheck,
 } from 'lucide-react'
+import { HoverTooltip } from '../HoverTooltip'
 import type {
   MatchTurn,
   TurnCity,
@@ -53,34 +54,38 @@ function MetricCompactTile({
   detail?: string
 }) {
   return (
-    <div className="group relative" tabIndex={0}>
-      <div
-        className={`flex min-w-[92px] cursor-default flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-colors ${
-          warn
-            ? 'border-[rgba(255,181,71,0.45)] bg-[rgba(255,181,71,0.08)] hover:border-amber'
-            : 'border-line bg-ink/70 hover:border-line-strong'
-        }`}
-      >
-        <span className="text-[10px] text-faint">{label}</span>
-        <div className="mt-1 flex items-baseline gap-1 font-mono num">
-          <span
-            className={`truncate max-w-[116px] text-[13px] font-semibold ${
-              warn ? 'text-amber' : accent ? 'text-lime' : 'text-text'
-            }`}
-          >
-            {value}
-          </span>
-          {sub && <span className="text-[10px] text-muted">{sub}</span>}
+    <HoverTooltip
+      width={240}
+      trigger={
+        <div
+          className={`flex min-w-[92px] cursor-default flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-colors ${
+            warn
+              ? 'border-[rgba(255,181,71,0.45)] bg-[rgba(255,181,71,0.08)] hover:border-amber'
+              : 'border-line bg-ink/70 hover:border-line-strong'
+          }`}
+        >
+          <span className="text-[10px] text-faint">{label}</span>
+          <div className="mt-1 flex items-baseline gap-1 font-mono num">
+            <span
+              className={`truncate max-w-[116px] text-[13px] font-semibold ${
+                warn ? 'text-amber' : accent ? 'text-lime' : 'text-text'
+              }`}
+            >
+              {value}
+            </span>
+            {sub && <span className="text-[10px] text-muted">{sub}</span>}
+          </div>
         </div>
-      </div>
-
-      {detail && (
-        <div className="pointer-events-none invisible absolute left-0 bottom-full z-40 mb-2 w-[240px] rounded-[10px] border border-line-strong bg-raised p-2.5 text-[11px] text-text opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100">
-          <div className="font-semibold text-lime">{label}</div>
-          <div className="mt-1 leading-relaxed text-muted whitespace-pre-line">{detail}</div>
-        </div>
-      )}
-    </div>
+      }
+      content={
+        detail ? (
+          <div className="text-[11px] text-text">
+            <div className="font-semibold text-lime">{label}</div>
+            <div className="mt-1 leading-relaxed text-muted whitespace-pre-line">{detail}</div>
+          </div>
+        ) : null
+      }
+    />
   )
 }
 
@@ -98,97 +103,101 @@ function UnitCompactTile({
   const hasPromo = Boolean(unit.available_promotions && unit.available_promotions.length > 0)
 
   return (
-    <div className="group relative" tabIndex={0}>
-      <div
-        onClick={() => onFocusCoord?.(unit.x, unit.y)}
-        title="点击在 2D 战略地图中定位"
-        className={`flex min-w-[96px] ${onFocusCoord ? 'cursor-pointer' : 'cursor-default'} flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-all duration-150 ${
-          hasUpgrade || hasPromo
-            ? 'border-[rgba(198,255,61,0.5)] bg-raised/95 hover:border-lime'
-            : hasMoves
-            ? 'border-line-strong bg-raised/90 hover:border-lime/70'
-            : 'border-line bg-ink/70 hover:border-line-strong'
-        }`}
-      >
-        <div className="flex items-center justify-between gap-1.5">
-          <span className="flex items-center gap-1.5 text-[12px] font-semibold text-text">
-            {civilian ? (
-              <Hammer className="h-3.5 w-3.5 shrink-0 text-lime" strokeWidth={1.75} />
-            ) : (
-              <Swords className="h-3.5 w-3.5 shrink-0 text-lime" strokeWidth={1.75} />
-            )}
-            <span className="truncate max-w-[68px]">{unit.type}</span>
-          </span>
-          <div className="flex items-center gap-1">
-            {(hasUpgrade || hasPromo) && (
-              <span className="rounded bg-[rgba(198,255,61,0.16)] px-1 text-[9px] font-semibold text-lime">
-                {hasUpgrade ? '升' : '晋'}
-              </span>
-            )}
-            <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${hasMoves ? 'bg-lime' : 'bg-faint'}`} />
+    <HoverTooltip
+      width={260}
+      trigger={
+        <div
+          onClick={() => onFocusCoord?.(unit.x, unit.y)}
+          title="点击在 2D 战略地图中定位"
+          className={`flex min-w-[96px] ${onFocusCoord ? 'cursor-pointer' : 'cursor-default'} flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-all duration-150 ${
+            hasUpgrade || hasPromo
+              ? 'border-[rgba(198,255,61,0.5)] bg-raised/95 hover:border-lime'
+              : hasMoves
+              ? 'border-line-strong bg-raised/90 hover:border-lime/70'
+              : 'border-line bg-ink/70 hover:border-line-strong'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="flex items-center gap-1.5 text-[12px] font-semibold text-text">
+              {civilian ? (
+                <Hammer className="h-3.5 w-3.5 shrink-0 text-lime" strokeWidth={1.75} />
+              ) : (
+                <Swords className="h-3.5 w-3.5 shrink-0 text-lime" strokeWidth={1.75} />
+              )}
+              <span className="truncate max-w-[68px]">{unit.type}</span>
+            </span>
+            <div className="flex items-center gap-1">
+              {(hasUpgrade || hasPromo) && (
+                <span className="rounded bg-[rgba(198,255,61,0.16)] px-1 text-[9px] font-semibold text-lime">
+                  {hasUpgrade ? '升' : '晋'}
+                </span>
+              )}
+              <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${hasMoves ? 'bg-lime' : 'bg-faint'}`} />
+            </div>
+          </div>
+
+          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-muted num">
+            <span>({unit.x},{unit.y})</span>
+            <span>MP {unit.mp}/{unit.max_mp}</span>
+          </div>
+
+          <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full bg-line">
+            <div
+              className={`h-full rounded-full ${hpPct < 50 ? 'bg-amber' : 'bg-lime'}`}
+              style={{ width: `${hpPct}%` }}
+            />
           </div>
         </div>
-
-        <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] text-muted num">
-          <span>({unit.x},{unit.y})</span>
-          <span>MP {unit.mp}/{unit.max_mp}</span>
-        </div>
-
-        <div className="mt-1.5 h-[3px] w-full overflow-hidden rounded-full bg-line">
-          <div
-            className={`h-full rounded-full ${hpPct < 50 ? 'bg-amber' : 'bg-lime'}`}
-            style={{ width: `${hpPct}%` }}
-          />
-        </div>
-      </div>
-
-      <div className="pointer-events-none invisible absolute left-0 bottom-full z-40 mb-2 w-[260px] rounded-[12px] border border-line-strong bg-raised p-3 opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[13px] font-semibold text-text">{unit.name}</span>
-          <span className="rounded-full bg-panel px-2 py-0.5 font-mono text-[10px] text-lime">
-            {unit.type}
-          </span>
-        </div>
-        <div className="mt-2 space-y-1.5 text-[11px]">
-          <div className="flex items-center justify-between text-muted">
-            <span className="inline-flex items-center gap-1">
-              <MapPin className="h-3 w-3 text-lime" />
-              坐标 / 位置
-            </span>
-            <span className="font-mono text-text num">
-              ({unit.x}, {unit.y}) · {unit.territory}
+      }
+      content={
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-text">{unit.name}</span>
+            <span className="rounded-full bg-panel px-2 py-0.5 font-mono text-[10px] text-lime">
+              {unit.type}
             </span>
           </div>
-          <div className="flex items-center justify-between text-muted">
-            <span>生命值 (HP)</span>
-            <span className="font-mono text-text num">{unit.hp} / {unit.max_hp}</span>
-          </div>
-          <div className="flex items-center justify-between text-muted">
-            <span>移动力 (MP)</span>
-            <span className="font-mono text-text num">{unit.mp} / {unit.max_mp}</span>
-          </div>
-          {hasUpgrade && (
-            <div className="flex items-center justify-between rounded-[7px] bg-[rgba(198,255,61,0.1)] px-2 py-1 text-lime">
+          <div className="mt-2 space-y-1.5 text-[11px]">
+            <div className="flex items-center justify-between text-muted">
               <span className="inline-flex items-center gap-1">
-                <ArrowUpCircle className="h-3 w-3" />
-                可立即升级
+                <MapPin className="h-3 w-3 text-lime" />
+                坐标 / 位置
               </span>
-              <span className="font-mono font-semibold">
-                {unit.can_upgrade_to}（{unit.upgrade_gold ?? '?'} 金）
+              <span className="font-mono text-text num">
+                ({unit.x}, {unit.y}) · {unit.territory}
               </span>
             </div>
-          )}
-          {hasPromo && (
-            <div className="rounded-[7px] bg-[rgba(125,211,252,0.12)] px-2 py-1 text-sky-300">
-              可晋升：{unit.available_promotions!.join(' / ')}
+            <div className="flex items-center justify-between text-muted">
+              <span>生命值 (HP)</span>
+              <span className="font-mono text-text num">{unit.hp} / {unit.max_hp}</span>
             </div>
-          )}
-          <div className="mt-1.5 rounded-[8px] border border-line bg-ink/80 px-2 py-1.5 text-[11px] text-text">
-            {unit.status}
+            <div className="flex items-center justify-between text-muted">
+              <span>移动力 (MP)</span>
+              <span className="font-mono text-text num">{unit.mp} / {unit.max_mp}</span>
+            </div>
+            {hasUpgrade && (
+              <div className="flex items-center justify-between rounded-[7px] bg-[rgba(198,255,61,0.1)] px-2 py-1 text-lime">
+                <span className="inline-flex items-center gap-1">
+                  <ArrowUpCircle className="h-3 w-3" />
+                  可立即升级
+                </span>
+                <span className="font-mono font-semibold">
+                  {unit.can_upgrade_to}（{unit.upgrade_gold ?? '?'} 金）
+                </span>
+              </div>
+            )}
+            {hasPromo && (
+              <div className="rounded-[7px] bg-[rgba(125,211,252,0.12)] px-2 py-1 text-sky-300">
+                可晋升：{unit.available_promotions!.join(' / ')}
+              </div>
+            )}
+            <div className="mt-1.5 rounded-[8px] border border-line bg-ink/80 px-2 py-1.5 text-[11px] text-text">
+              {unit.status}
+            </div>
           </div>
-        </div>
-      </div>
-    </div>
+        </>
+      }
+    />
   )
 }
 
@@ -204,164 +213,177 @@ function CityCompactTile({
   const canLocate = Boolean(onFocusCoord && typeof city.x === 'number' && typeof city.y === 'number')
 
   return (
-    <div className="group relative" tabIndex={0}>
-      <div
-        onClick={() => canLocate && onFocusCoord?.(city.x!, city.y!)}
-        title={canLocate ? '点击在 2D 战略地图中定位' : undefined}
-        className={`flex min-w-[132px] ${canLocate ? 'cursor-pointer' : 'cursor-default'} flex-col justify-between rounded-[10px] border border-line-strong bg-raised/85 px-2.5 py-2 transition-colors hover:border-lime/70`}
-      >
-        <div className="flex items-center justify-between gap-1.5">
-          <span className="flex items-center gap-1 text-[12px] font-semibold text-text">
-            {city.is_capital && <Crown className="h-3 w-3 shrink-0 text-lime" />}
-            <span className="truncate max-w-[78px]">{city.name}</span>
-          </span>
-          <span className="font-mono text-[10px] text-muted num">人{city.population}</span>
-        </div>
-        <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] num">
-          <span className="truncate max-w-[82px] text-muted">{city.production_item}</span>
-          <span className="text-lime">{city.turns_left}T</span>
-        </div>
-        {(hasWonderCand || (city.districts && city.districts.length > 0)) && (
-          <div className="mt-1 flex items-center gap-1.5 text-[9.5px] font-mono text-faint">
-            {city.districts && city.districts.length > 0 && <span>区 {city.districts.length}</span>}
-            {hasWonderCand && <span className="text-lime">奇观可选 {city.wonder_candidates!.length}</span>}
+    <HoverTooltip
+      width={285}
+      trigger={
+        <div
+          onClick={() => canLocate && onFocusCoord?.(city.x!, city.y!)}
+          title={canLocate ? '点击在 2D 战略地图中定位' : undefined}
+          className={`flex min-w-[132px] ${canLocate ? 'cursor-pointer' : 'cursor-default'} flex-col justify-between rounded-[10px] border border-line-strong bg-raised/85 px-2.5 py-2 transition-colors hover:border-lime/70`}
+        >
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="flex items-center gap-1 text-[12px] font-semibold text-text">
+              {city.is_capital && <Crown className="h-3 w-3 shrink-0 text-lime" />}
+              <span className="truncate max-w-[78px]">{city.name}</span>
+            </span>
+            <span className="font-mono text-[10px] text-muted num">人{city.population}</span>
           </div>
-        )}
-      </div>
-
-      <div className="pointer-events-none invisible absolute left-0 bottom-full z-40 mb-2 w-[285px] rounded-[12px] border border-line-strong bg-raised p-3 opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
-            <span className="text-[13px] font-semibold text-text">{city.name}</span>
-            {city.is_capital && (
-              <span className="rounded-full bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 text-[10px] text-lime">
-                首都
-              </span>
-            )}
+          <div className="mt-1.5 flex items-center justify-between gap-2 font-mono text-[10px] num">
+            <span className="truncate max-w-[82px] text-muted">{city.production_item}</span>
+            <span className="text-lime">{city.turns_left}T</span>
           </div>
-          <span className="inline-flex items-center gap-1 font-mono text-[10px] text-muted num">
-            <Shield className="h-3 w-3 text-faint" />
-            城防 {city.defense}
-          </span>
-        </div>
-        <div className="mt-2 flex items-center justify-between rounded-[8px] bg-ink/80 px-2.5 py-1.5 text-[11px]">
-          <span className="text-muted">
-            正在建造：<strong className="font-medium text-text">{city.production_item}</strong>
-          </span>
-          <span className="font-mono text-lime num">剩余 {city.turns_left} T</span>
-        </div>
-        <div className="mt-2 flex flex-wrap gap-2.5 font-mono text-[10px] text-muted num">
-          <span>人口 {city.population}</span>
-          <span>粮 {city.food}</span>
-          <span>锤 {city.production}</span>
-          <span>科 {city.science}</span>
-          <span>金 {city.gold}</span>
-          <span>忠诚 {city.loyalty}%</span>
-        </div>
-        {city.districts && city.districts.length > 0 && (
-          <div className="mt-2 border-t border-line pt-2 text-[10.5px]">
-            <span className="text-faint">已建区域：</span>
-            <span className="text-text">{city.districts.join('、')}</span>
-          </div>
-        )}
-        {hasWonderCand && (
-          <div className="mt-1.5 text-[10.5px]">
-            <div className="text-lime font-medium">可建奇观（已验证合法地块）：</div>
-            <div className="mt-0.5 space-y-0.5 text-muted">
-              {city.wonder_candidates!.slice(0, 4).map((w) => (
-                <div key={w.code} className="flex justify-between gap-2 font-mono">
-                  <span className="truncate text-text">{w.name}</span>
-                  <span>
-                    {w.turns}T · {w.tiles[0]}
-                  </span>
-                </div>
-              ))}
+          {(hasWonderCand || (city.districts && city.districts.length > 0)) && (
+            <div className="mt-1 flex items-center gap-1.5 text-[9.5px] font-mono text-faint">
+              {city.districts && city.districts.length > 0 && <span>区 {city.districts.length}</span>}
+              {hasWonderCand && <span className="text-lime">奇观可选 {city.wonder_candidates!.length}</span>}
             </div>
+          )}
+        </div>
+      }
+      content={
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-[13px] font-semibold text-text">{city.name}</span>
+              {city.is_capital && (
+                <span className="rounded-full bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 text-[10px] text-lime">
+                  首都
+                </span>
+              )}
+            </div>
+            <span className="inline-flex items-center gap-1 font-mono text-[10px] text-muted num">
+              <Shield className="h-3 w-3 text-faint" />
+              城防 {city.defense}
+            </span>
           </div>
-        )}
-        {hasDistCand && (
-          <div className="mt-1.5 text-[10.5px] text-muted">
-            <span className="text-faint">可拍区域：</span>
-            {city.district_candidates!.slice(0, 4).map((d) => `${d.name}${d.tiles[0]}`).join(' · ')}
+          <div className="mt-2 flex items-center justify-between rounded-[8px] bg-ink/80 px-2.5 py-1.5 text-[11px]">
+            <span className="text-muted">
+              正在建造：<strong className="font-medium text-text">{city.production_item}</strong>
+            </span>
+            <span className="font-mono text-lime num">剩余 {city.turns_left} T</span>
           </div>
-        )}
-      </div>
-    </div>
+          <div className="mt-2 flex flex-wrap gap-2.5 font-mono text-[10px] text-muted num">
+            <span>人口 {city.population}</span>
+            <span>粮 {city.food}</span>
+            <span>锤 {city.production}</span>
+            <span>科 {city.science}</span>
+            <span>金 {city.gold}</span>
+            <span>忠诚 {city.loyalty}%</span>
+          </div>
+          {city.districts && city.districts.length > 0 && (
+            <div className="mt-2 border-t border-line pt-2 text-[10.5px]">
+              <span className="text-faint">已建区域：</span>
+              <span className="text-text">{city.districts.join('、')}</span>
+            </div>
+          )}
+          {hasWonderCand && (
+            <div className="mt-1.5 text-[10.5px]">
+              <div className="text-lime font-medium">可建奇观（已验证合法地块）：</div>
+              <div className="mt-0.5 space-y-0.5 text-muted">
+                {city.wonder_candidates!.slice(0, 4).map((w) => (
+                  <div key={w.code} className="flex justify-between gap-2 font-mono">
+                    <span className="truncate text-text">{w.name}</span>
+                    <span>
+                      {w.turns}T · {w.tiles[0]}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+          {hasDistCand && (
+            <div className="mt-1.5 text-[10.5px] text-muted">
+              <span className="text-faint">可拍区域：</span>
+              {city.district_candidates!.slice(0, 4).map((d) => `${d.name}${d.tiles[0]}`).join(' · ')}
+            </div>
+          )}
+        </>
+      }
+    />
   )
 }
 
 function PlanCompactTile({ plan }: { plan: TurnPlan }) {
   return (
-    <div className="group relative" tabIndex={0}>
-      <div className="flex min-w-[136px] max-w-[200px] cursor-default flex-col justify-between rounded-[10px] border border-line bg-ink/75 px-2.5 py-2 transition-colors hover:border-lime/60">
-        <div className="flex items-center justify-between gap-1.5">
-          <span className="truncate text-[12px] font-semibold text-text">{plan.title}</span>
-          <span className="shrink-0 rounded-full bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 font-mono text-[10px] text-lime num">
-            {plan.progress}
-          </span>
+    <HoverTooltip
+      width={260}
+      trigger={
+        <div className="flex min-w-[136px] max-w-[200px] cursor-default flex-col justify-between rounded-[10px] border border-line bg-ink/75 px-2.5 py-2 transition-colors hover:border-lime/60">
+          <div className="flex items-center justify-between gap-1.5">
+            <span className="truncate text-[12px] font-semibold text-text">{plan.title}</span>
+            <span className="shrink-0 rounded-full bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 font-mono text-[10px] text-lime num">
+              {plan.progress}
+            </span>
+          </div>
+          <div className="mt-1 truncate text-[10px] text-faint">{plan.next_step}</div>
         </div>
-        <div className="mt-1 truncate text-[10px] text-faint">{plan.next_step}</div>
-      </div>
-
-      <div className="pointer-events-none invisible absolute left-0 bottom-full z-40 mb-2 w-[260px] rounded-[12px] border border-line-strong bg-raised p-3 opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[13px] font-semibold text-text">{plan.title}</span>
-          <span className="rounded-full bg-[rgba(198,255,61,0.12)] px-2 py-0.5 font-mono text-[10px] text-lime num">
-            {plan.progress}
-          </span>
-        </div>
-        <div className="mt-2 text-[11px] text-muted">
-          <span className="text-faint">条件/预留：</span>
-          {plan.reservation}
-        </div>
-        <div className="mt-1 text-[11px] leading-relaxed text-text">
-          <span className="text-faint">下一步：</span>
-          {plan.next_step}
-        </div>
-      </div>
-    </div>
+      }
+      content={
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-text">{plan.title}</span>
+            <span className="rounded-full bg-[rgba(198,255,61,0.12)] px-2 py-0.5 font-mono text-[10px] text-lime num">
+              {plan.progress}
+            </span>
+          </div>
+          <div className="mt-2 text-[11px] text-muted">
+            <span className="text-faint">条件/预留：</span>
+            {plan.reservation}
+          </div>
+          <div className="mt-1 text-[11px] leading-relaxed text-text">
+            <span className="text-faint">下一步：</span>
+            {plan.next_step}
+          </div>
+        </>
+      }
+    />
   )
 }
 
 function HostileCompactTile({ faction }: { faction: TurnFactionHostile }) {
   return (
-    <div className="group relative" tabIndex={0}>
-      <div className="flex min-w-[104px] cursor-default flex-col justify-between rounded-[10px] border border-[rgba(255,181,71,0.4)] bg-[rgba(255,181,71,0.08)] px-2.5 py-2 transition-colors hover:border-amber">
-        <div className="flex items-center gap-1.5">
-          <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber" strokeWidth={1.75} />
-          <span className="truncate max-w-[96px] text-[12px] font-semibold text-text">
-            {faction.name}
-          </span>
-        </div>
-        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px]">
-          <span className="text-amber">威胁:{faction.threat}</span>
-          <span className="text-muted">{faction.distance}</span>
-        </div>
-      </div>
-
-      <div className="pointer-events-none invisible absolute left-0 bottom-full z-40 mb-2 w-[260px] rounded-[12px] border border-[rgba(255,181,71,0.45)] bg-raised p-3 opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[13px] font-semibold text-text">{faction.name}</span>
-          <span className="rounded-full bg-[rgba(255,181,71,0.16)] px-2 py-0.5 font-mono text-[10px] text-amber">
-            {faction.relation} · 威胁 {faction.threat}
-          </span>
-        </div>
-        <div className="mt-1.5 font-mono text-[11px] text-muted">距离：{faction.distance}</div>
-        {faction.units_spotted?.length > 0 && (
-          <div className="mt-2 flex flex-wrap gap-1">
-            {faction.units_spotted.map((u) => (
-              <span
-                key={u}
-                className="rounded-md border border-line-strong bg-ink px-1.5 py-0.5 font-mono text-[10px] text-text"
-              >
-                {u}
-              </span>
-            ))}
+    <HoverTooltip
+      width={260}
+      borderClassName="border-[rgba(255,181,71,0.45)]"
+      trigger={
+        <div className="flex min-w-[104px] cursor-default flex-col justify-between rounded-[10px] border border-[rgba(255,181,71,0.4)] bg-[rgba(255,181,71,0.08)] px-2.5 py-2 transition-colors hover:border-amber">
+          <div className="flex items-center gap-1.5">
+            <ShieldAlert className="h-3.5 w-3.5 shrink-0 text-amber" strokeWidth={1.75} />
+            <span className="truncate max-w-[96px] text-[12px] font-semibold text-text">
+              {faction.name}
+            </span>
           </div>
-        )}
-        {faction.note && <p className="mt-2 text-[11px] leading-relaxed text-muted">{faction.note}</p>}
-      </div>
-    </div>
+          <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px]">
+            <span className="text-amber">威胁:{faction.threat}</span>
+            <span className="text-muted">{faction.distance}</span>
+          </div>
+        </div>
+      }
+      content={
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-text">{faction.name}</span>
+            <span className="rounded-full bg-[rgba(255,181,71,0.16)] px-2 py-0.5 font-mono text-[10px] text-amber">
+              {faction.relation} · 威胁 {faction.threat}
+            </span>
+          </div>
+          <div className="mt-1.5 font-mono text-[11px] text-muted">距离：{faction.distance}</div>
+          {faction.units_spotted?.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1">
+              {faction.units_spotted.map((u) => (
+                <span
+                  key={u}
+                  className="rounded-md border border-line-strong bg-ink px-1.5 py-0.5 font-mono text-[10px] text-text"
+                >
+                  {u}
+                </span>
+              ))}
+            </div>
+          )}
+          {faction.note && <p className="mt-2 text-[11px] leading-relaxed text-muted">{faction.note}</p>}
+        </>
+      }
+    />
   )
 }
 
@@ -370,72 +392,76 @@ function NeutralCompactTile({ faction }: { faction: TurnFactionNeutral }) {
   const isFriend = faction.diplomacy_flags?.includes('已宣友')
 
   return (
-    <div className="group relative" tabIndex={0}>
-      <div
-        className={`flex min-w-[108px] cursor-default flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-colors ${
-          hasIncomingDeal
-            ? 'border-[rgba(255,181,71,0.55)] bg-[rgba(255,181,71,0.08)] hover:border-amber'
-            : isFriend
-            ? 'border-[rgba(198,255,61,0.35)] bg-ink/80 hover:border-lime'
-            : 'border-line bg-ink/70 hover:border-line-strong'
-        }`}
-      >
-        <div className="flex items-center gap-1.5">
-          <Handshake
-            className={`h-3.5 w-3.5 shrink-0 ${hasIncomingDeal ? 'text-amber' : isFriend ? 'text-lime' : 'text-muted'}`}
-            strokeWidth={1.75}
-          />
-          <span className="truncate max-w-[116px] text-[12px] font-medium text-text">
-            {faction.name}
-          </span>
+    <HoverTooltip
+      width={275}
+      trigger={
+        <div
+          className={`flex min-w-[108px] cursor-default flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-colors ${
+            hasIncomingDeal
+              ? 'border-[rgba(255,181,71,0.55)] bg-[rgba(255,181,71,0.08)] hover:border-amber'
+              : isFriend
+              ? 'border-[rgba(198,255,61,0.35)] bg-ink/80 hover:border-lime'
+              : 'border-line bg-ink/70 hover:border-line-strong'
+          }`}
+        >
+          <div className="flex items-center gap-1.5">
+            <Handshake
+              className={`h-3.5 w-3.5 shrink-0 ${hasIncomingDeal ? 'text-amber' : isFriend ? 'text-lime' : 'text-muted'}`}
+              strokeWidth={1.75}
+            />
+            <span className="truncate max-w-[116px] text-[12px] font-medium text-text">
+              {faction.name}
+            </span>
+          </div>
+          <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-faint">
+            <span className={`truncate ${hasIncomingDeal ? 'text-amber' : ''}`}>{faction.relation}</span>
+            {faction.gold !== undefined ? (
+              <span className="text-muted">{faction.gold}金</span>
+            ) : (
+              faction.distance && <span>{faction.distance}</span>
+            )}
+          </div>
         </div>
-        <div className="mt-1 flex items-center justify-between gap-2 font-mono text-[10px] text-faint">
-          <span className={`truncate ${hasIncomingDeal ? 'text-amber' : ''}`}>{faction.relation}</span>
-          {faction.gold !== undefined ? (
-            <span className="text-muted">{faction.gold}金</span>
-          ) : (
-            faction.distance && <span>{faction.distance}</span>
+      }
+      content={
+        <>
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[13px] font-semibold text-text">{faction.name}</span>
+            <span className="rounded-full bg-panel px-2 py-0.5 text-[10px] text-muted">
+              {faction.relation}
+            </span>
+          </div>
+          <div className="mt-1.5 text-[11px] text-muted">
+            {faction.attitude || (faction.suzerain ? `宗主国：${faction.suzerain}` : faction.kind)}
+          </div>
+          {faction.diplomacy_flags && faction.diplomacy_flags.length > 0 && (
+            <div className="mt-1.5 flex flex-wrap gap-1">
+              {faction.diplomacy_flags.map((flag) => (
+                <span
+                  key={flag}
+                  className="rounded-md bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 text-[10px] text-lime"
+                >
+                  {flag}
+                </span>
+              ))}
+            </div>
           )}
-        </div>
-      </div>
-
-      <div className="pointer-events-none invisible absolute left-0 bottom-full z-40 mb-2 w-[275px] rounded-[12px] border border-line-strong bg-raised p-3 opacity-0 shadow-[0_10px_28px_rgba(0,0,0,0.55)] transition-all duration-150 group-hover:visible group-hover:opacity-100 group-focus:visible group-focus:opacity-100">
-        <div className="flex items-center justify-between gap-2">
-          <span className="text-[13px] font-semibold text-text">{faction.name}</span>
-          <span className="rounded-full bg-panel px-2 py-0.5 text-[10px] text-muted">
-            {faction.relation}
-          </span>
-        </div>
-        <div className="mt-1.5 text-[11px] text-muted">
-          {faction.attitude || (faction.suzerain ? `宗主国：${faction.suzerain}` : faction.kind)}
-        </div>
-        {faction.diplomacy_flags && faction.diplomacy_flags.length > 0 && (
-          <div className="mt-1.5 flex flex-wrap gap-1">
-            {faction.diplomacy_flags.map((flag) => (
-              <span
-                key={flag}
-                className="rounded-md bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 text-[10px] text-lime"
-              >
-                {flag}
-              </span>
-            ))}
-          </div>
-        )}
-        {faction.incoming_deal && (
-          <div className="mt-2 rounded-[7px] border border-[rgba(255,181,71,0.4)] bg-[rgba(255,181,71,0.1)] px-2 py-1 text-[10.5px] text-amber">
-            待回应报价：{faction.incoming_deal}
-          </div>
-        )}
-        {faction.available_actions && faction.available_actions.length > 0 && (
-          <div className="mt-2 text-[10.5px] text-faint">
-            可执行外交：
-            <span className="text-text/90">{faction.available_actions.join(' / ')}</span>
-          </div>
-        )}
-        {faction.bonus && <div className="mt-1 text-[11px] text-lime">{faction.bonus}</div>}
-        {faction.note && <p className="mt-1.5 text-[11px] leading-relaxed text-faint">{faction.note}</p>}
-      </div>
-    </div>
+          {faction.incoming_deal && (
+            <div className="mt-2 rounded-[7px] border border-[rgba(255,181,71,0.4)] bg-[rgba(255,181,71,0.1)] px-2 py-1 text-[10.5px] text-amber">
+              待回应报价：{faction.incoming_deal}
+            </div>
+          )}
+          {faction.available_actions && faction.available_actions.length > 0 && (
+            <div className="mt-2 text-[10.5px] text-faint">
+              可执行外交：
+              <span className="text-text/90">{faction.available_actions.join(' / ')}</span>
+            </div>
+          )}
+          {faction.bonus && <div className="mt-1 text-[11px] text-lime">{faction.bonus}</div>}
+          {faction.note && <p className="mt-1.5 text-[11px] leading-relaxed text-faint">{faction.note}</p>}
+        </>
+      }
+    />
   )
 }
 

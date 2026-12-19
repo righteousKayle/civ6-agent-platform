@@ -57,7 +57,7 @@ export function SettingsDrawer({
           </button>
         </div>
 
-        <div className="mt-5 flex-1 space-y-5">
+        <div className="mt-5 flex-1 space-y-5 overflow-y-auto pr-1">
           <div className="flex items-center justify-between gap-4">
             <div>
               <div className="text-[14px] font-medium text-text">图表与数字动画</div>

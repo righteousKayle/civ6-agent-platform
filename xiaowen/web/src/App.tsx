@@ -19,7 +19,6 @@ import type {
   NavSection,
   OverviewResponse,
   StrategyItem,
-  WikiEntry,
 } from './types'
 
 export default function App() {
@@ -28,7 +27,6 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null)
   const [matches, setMatches] = useState<MatchSummary[]>([])
   const [strategies, setStrategies] = useState<StrategyItem[]>([])
-  const [wikiEntries, setWikiEntries] = useState<WikiEntry[]>([])
 
   const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null)
   const [matchDetail, setMatchDetail] = useState<{
@@ -70,16 +68,14 @@ export default function App() {
 
   const loadBootstrap = useCallback(async () => {
     try {
-      const [ov, mRes, sRes, wRes] = await Promise.all([
+      const [ov, mRes, sRes] = await Promise.all([
         api.getOverview(),
         api.getMatches(),
         api.getStrategies(),
-        api.getWiki({ brief: true }),
       ])
       setOverview(ov)
       setMatches(mRes.items)
       setStrategies(sRes.items)
-      setWikiEntries(wRes.items)
     } catch (err) {
       notify(err instanceof Error ? err.message : '加载数据失败', 'amber')
     }
@@ -388,8 +384,6 @@ export default function App() {
 
   const handleSyncWiki = async (pullRemote = false) => {
     const res = await api.syncWiki(pullRemote)
-    const wRes = await api.getWiki({ brief: true })
-    setWikiEntries(wRes.items)
     await loadBootstrap()
     notify(`${res.live_note}（共 ${res.total} 篇）`)
   }
@@ -449,7 +443,7 @@ export default function App() {
       pageSubtitle={pageMeta.subtitle}
       ongoingCount={overview?.counts.ongoing_matches ?? matches.filter((m) => m.status === 'ongoing').length}
       strategyCount={overview?.counts.total_strategies ?? strategies.length}
-      wikiCount={overview?.counts.wiki_entries ?? wikiEntries.length}
+      wikiCount={overview?.counts.wiki_entries ?? 0}
       onOpenSettings={() => setSettingsOpen(true)}
     >
       {nav === 'matches' && !matchDetail && (
@@ -517,7 +511,7 @@ export default function App() {
       )}
 
       {nav === 'wiki' && (
-        <WikiView entries={wikiEntries} onSyncWiki={handleSyncWiki} />
+        <WikiView onSyncWiki={handleSyncWiki} />
       )}
 
       <SettingsDrawer

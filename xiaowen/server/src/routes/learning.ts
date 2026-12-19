@@ -129,8 +129,8 @@ export async function handleLearningRoutes(req: http.IncomingMessage, res: http.
     const [rawLessons, rulesets, gateRuns, reflections] = await Promise.all([
       listAllLessons(requestedRuleset),
       listAvailableLessonRulesets(),
-      listAutoGateRuns(requestedRuleset, 35),
-      listGlobalReflectionLogs(requestedRuleset, 40),
+      listAutoGateRuns(requestedRuleset, 200),
+      listGlobalReflectionLogs(requestedRuleset, 200),
     ])
     const dynamicLessons = await enrichLessonsWithProvenance(rawLessons)
     sendJson(res, 200, {

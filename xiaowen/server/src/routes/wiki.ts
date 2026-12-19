@@ -41,20 +41,56 @@ export async function handleWikiRoutes(
       ? `id, slug, category, entity_type, entity_code, title, summary, '' AS content_md, tags, source_kind, source_url, ruleset, created_at, updated_at`
       : `id, slug, category, entity_type, entity_code, title, summary, content_md, tags, data_json, source_kind, source_url, ruleset, created_at, updated_at`
 
-    const items = await queryAll(
-      `SELECT ${selectCols}
-       FROM wiki_entries
-       ${whereSql}
-       ORDER BY CASE WHEN source_kind = 'curated' THEN 0 ELSE 1 END, id ASC`,
-      params
-    )
+    const rawPage = url.searchParams.get('page')
+    const rawPageSize = url.searchParams.get('page_size')
+    const usePagination = rawPage !== null || rawPageSize !== null
 
-    const catStats = await queryAll<{ category: string; count: string }>(
+    const catStatsPromise = queryAll<{ category: string; count: string }>(
       `SELECT category, COUNT(*) AS count FROM wiki_entries GROUP BY category ORDER BY category ASC`
     )
 
+    if (usePagination) {
+      const pageNum = Math.max(1, Number(rawPage || 1) || 1)
+      const pageSize = Math.max(1, Math.min(200, Number(rawPageSize || 18) || 18))
+      const offset = (pageNum - 1) * pageSize
+
+      const [countRow, items, catStats] = await Promise.all([
+        queryOne<{ total: string }>(`SELECT COUNT(*) AS total FROM wiki_entries ${whereSql}`, params),
+        queryAll(
+          `SELECT ${selectCols}
+           FROM wiki_entries
+           ${whereSql}
+           ORDER BY CASE WHEN source_kind = 'curated' THEN 0 ELSE 1 END, id ASC
+           LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+          [...params, pageSize, offset]
+        ),
+        catStatsPromise,
+      ])
+
+      sendJson(res, 200, {
+        items,
+        total: Number(countRow?.total ?? items.length),
+        page: pageNum,
+        page_size: pageSize,
+        categories: catStats.map((r) => ({ category: r.category, count: Number(r.count) })),
+      })
+      return true
+    }
+
+    const [items, catStats] = await Promise.all([
+      queryAll(
+        `SELECT ${selectCols}
+         FROM wiki_entries
+         ${whereSql}
+         ORDER BY CASE WHEN source_kind = 'curated' THEN 0 ELSE 1 END, id ASC`,
+        params
+      ),
+      catStatsPromise,
+    ])
+
     sendJson(res, 200, {
       items,
+      total: items.length,
       categories: catStats.map((r) => ({ category: r.category, count: Number(r.count) })),
     })
     return true

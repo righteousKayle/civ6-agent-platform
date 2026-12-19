@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Check, Cpu, Info, Save } from 'lucide-react'
+import { useEffect, useMemo, useState } from 'react'
+import { Check, Cpu, Info, Save, Search } from 'lucide-react'
 import {
   ACTION_MODES,
   BRAND,
@@ -22,7 +22,19 @@ export function MatchConfigTab({ config, strategies, modelPreset, onSave, confir
   const [draft, setDraft] = useState<MatchConfig>(config)
   const [styleTagsInput, setStyleTagsInput] = useState(config.style_tags.join(', '))
   const [constraintsInput, setConstraintsInput] = useState(config.hard_constraints.join('\n'))
+  const [strategyQuery, setStrategyQuery] = useState('')
   const [saving, setSaving] = useState(false)
+
+  const filteredStrategies = useMemo(() => {
+    const q = strategyQuery.trim().toLowerCase()
+    if (!q) return strategies
+    return strategies.filter(
+      (st) =>
+        st.title.toLowerCase().includes(q) ||
+        st.trigger_condition.toLowerCase().includes(q) ||
+        st.category.toLowerCase().includes(q)
+    )
+  }, [strategies, strategyQuery])
 
   useEffect(() => {
     setDraft(config)
@@ -278,8 +290,23 @@ export function MatchConfigTab({ config, strategies, modelPreset, onSave, confir
               />
             </div>
 
-            <div className="mt-3 max-h-[300px] space-y-2 overflow-y-auto pr-1">
-              {strategies.map((st) => {
+            <div className="mt-3 flex items-center justify-between gap-2">
+              <div className="relative flex-1">
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+                <input
+                  value={strategyQuery}
+                  onChange={(e) => setStrategyQuery(e.target.value)}
+                  placeholder="快速筛选策略名称或触发条件…"
+                  className="w-full rounded-[9px] border border-line bg-ink py-1.5 pl-8 pr-2.5 text-[12px] text-text placeholder:text-faint"
+                />
+              </div>
+              <span className="shrink-0 font-mono text-[11px] text-faint num">
+                {filteredStrategies.length} / {strategies.length}
+              </span>
+            </div>
+
+            <div className="mt-2.5 max-h-[300px] space-y-2 overflow-y-auto pr-1">
+              {filteredStrategies.map((st) => {
                 const isDisabledInMatch = draft.disabled_strategy_ids.includes(st.id)
                 const active = draft.load_all_strategies ? !isDisabledInMatch && st.enabled : false
                 return (
@@ -308,8 +335,8 @@ export function MatchConfigTab({ config, strategies, modelPreset, onSave, confir
         </div>
       </div>
 
-      {/* Save Bar */}
-      <div className="flex justify-end">
+      {/* Sticky Save Bar */}
+      <div className="sticky bottom-0 z-10 -mx-1 flex justify-end rounded-[12px] border border-line/80 bg-[rgba(11,15,20,0.9)] px-4 py-3 backdrop-blur-md">
         <button
           type="button"
           onClick={() => void handleSave()}

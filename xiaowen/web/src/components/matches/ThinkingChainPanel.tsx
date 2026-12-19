@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import {
+  ArrowDown,
   ArrowRight,
   BookOpen,
   Bot,
@@ -7,6 +8,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Layers,
   Loader2,
@@ -540,7 +542,7 @@ function ToolCallStepCard({
       )}
 
       {expanded && step.payload && (
-        <pre className="mt-2.5 overflow-x-auto rounded-[8px] border border-line bg-ink p-2.5 font-mono text-[11px] text-muted">
+        <pre className="mt-2.5 max-h-[260px] overflow-auto rounded-[8px] border border-line bg-ink p-2.5 font-mono text-[11px] text-muted">
           {JSON.stringify(step.payload, null, 2)}
         </pre>
       )}
@@ -564,7 +566,11 @@ export function ThinkingChainPanel({
 }: ThinkingChainPanelProps) {
   const [inputText, setInputText] = useState('')
   const [liveExpanded, setLiveExpanded] = useState(true)
+  const [stepsCollapsed, setStepsCollapsed] = useState(false)
+  const [showJumpBottom, setShowJumpBottom] = useState(false)
   const liveScrollRef = useRef<HTMLDivElement | null>(null)
+  const chatScrollRef = useRef<HTMLDivElement | null>(null)
+  const pinnedToBottomRef = useRef(true)
   const pendingCount = unitFinalActions.filter((a) => a.execution_status === 'awaiting_confirm').length
   const executedCount = unitFinalActions.filter(
     (a) => a.execution_status !== 'awaiting_confirm' && a.execution_status !== 'advised_only'
@@ -656,18 +662,53 @@ export function ThinkingChainPanel({
     }
   }, [isStreamingHere, liveStream?.reasoning, liveStream?.content])
 
+  // Reset scroll pin when switching turns
+  useEffect(() => {
+    pinnedToBottomRef.current = true
+    setShowJumpBottom(false)
+    const el = chatScrollRef.current
+    if (el) {
+      el.scrollTop = el.scrollHeight
+    }
+  }, [turnNumber])
+
+  // Keep chat feed pinned to bottom when new steps or streaming output arrive (unless user scrolled up)
+  useEffect(() => {
+    const el = chatScrollRef.current
+    if (!el || !pinnedToBottomRef.current) return
+    el.scrollTop = el.scrollHeight
+  }, [steps.length, isStreamingHere, liveStream?.reasoning, liveStream?.content])
+
+  const handleChatScroll = () => {
+    const el = chatScrollRef.current
+    if (!el) return
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const nearBottom = distanceToBottom <= 64
+    pinnedToBottomRef.current = nearBottom
+    setShowJumpBottom(!nearBottom && el.scrollHeight > el.clientHeight + 80)
+  }
+
+  const scrollChatToBottom = () => {
+    const el = chatScrollRef.current
+    if (!el) return
+    pinnedToBottomRef.current = true
+    setShowJumpBottom(false)
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
+  }
+
   const submitChat = async (mode: 'ask' | 'rethink') => {
     const trimmed = inputText.trim()
     if (!trimmed || !onChatTurn || chatSubmitting) return
     setInputText('')
+    pinnedToBottomRef.current = true
     await onChatTurn(trimmed, mode)
   }
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-4 xl:h-full xl:min-h-0">
       {/* 1. COMPACT MULTI-COLUMN TURN ACTION STEPS + SINGLE "下一步" BUTTON */}
       <section
-        className="rounded-[16px] border border-[rgba(198,255,61,0.4)] bg-panel p-5"
+        className="shrink-0 rounded-[16px] border border-[rgba(198,255,61,0.4)] bg-panel p-4 md:p-5"
         style={{
           backgroundImage:
             'radial-gradient(640px circle at 15% 0%, rgba(198,255,61,0.11), transparent 65%)',
@@ -688,7 +729,7 @@ export function ThinkingChainPanel({
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2">
             <span className="rounded-full bg-[rgba(198,255,61,0.14)] px-3 py-1 font-mono text-[11px] font-semibold text-lime num">
               {hasMultiplePhases
                 ? `${phaseGroups.length} 段 · ${
@@ -711,10 +752,28 @@ export function ThinkingChainPanel({
                 <ArrowRight className="h-4 w-4" strokeWidth={2.2} />
               </button>
             )}
+            <button
+              type="button"
+              onClick={() => setStepsCollapsed((v) => !v)}
+              className="inline-flex h-8 items-center gap-1 rounded-[9px] border border-line bg-raised px-2.5 text-[11px] text-muted hover:border-line-strong hover:text-text"
+            >
+              {stepsCollapsed ? (
+                <>
+                  <ChevronDown className="h-3.5 w-3.5" />
+                  展开
+                </>
+              ) : (
+                <>
+                  <ChevronUp className="h-3.5 w-3.5" />
+                  收起
+                </>
+              )}
+            </button>
           </div>
         </div>
 
-        <div className="mt-4">
+        {!stepsCollapsed && (
+        <div className="mt-3.5 max-h-[220px] overflow-y-auto pr-1">
           {unitFinalActions.length === 0 ? (
             <div className="rounded-[12px] border border-line bg-ink/70 px-4 py-4 text-center text-[13px] text-muted">
               当前暂无待执行步骤，点击右上角「重新思考」或在下方输入框下达指令。
@@ -876,11 +935,12 @@ export function ThinkingChainPanel({
             )
           })()}
         </div>
+        )}
       </section>
 
       {/* 2. Agent Conversation & Highlighted Thinking Chain + Interactive Input */}
-      <section className="rounded-[16px] border border-line bg-panel p-5">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line pb-4">
+      <section className="relative flex flex-col rounded-[16px] border border-line bg-panel p-4 md:p-5 xl:min-h-0 xl:flex-1">
+        <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line pb-3.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-raised text-lime">
               <Bot className="h-4 w-4" strokeWidth={1.75} />
@@ -934,7 +994,11 @@ export function ThinkingChainPanel({
           </div>
         </div>
 
-        <div className="mt-4 space-y-3">
+        <div
+          ref={chatScrollRef}
+          onScroll={handleChatScroll}
+          className="relative mt-3.5 flex-1 min-h-[280px] max-h-[60vh] xl:min-h-0 xl:max-h-none overflow-y-auto pr-1.5 space-y-3"
+        >
           {steps.map((step, idx) => {
             if (step.role === 'system') {
               return (
@@ -1160,9 +1224,22 @@ export function ThinkingChainPanel({
           )}
         </div>
 
+        {showJumpBottom && (
+          <div className="pointer-events-none flex justify-end -mt-10 mb-2 pr-3 relative z-10">
+            <button
+              type="button"
+              onClick={scrollChatToBottom}
+              className="pointer-events-auto inline-flex items-center gap-1 rounded-full border border-lime/50 bg-raised/95 px-3 py-1 text-[11px] font-medium text-lime shadow-[0_6px_18px_rgba(0,0,0,0.45)] backdrop-blur-sm hover:bg-lime hover:text-ink transition-colors"
+            >
+              <ArrowDown className="h-3 w-3" />
+              回到底部
+            </button>
+          </div>
+        )}
+
         {/* Interactive Chat & Directed Re-Think Composer */}
         {onChatTurn && (
-          <div className="mt-5 border-t border-line pt-4">
+          <div className="mt-3.5 shrink-0 border-t border-line pt-3.5">
             <div className="rounded-[12px] border border-line-strong bg-ink p-3 focus-within:border-lime/70 transition-colors">
               <textarea
                 rows={2}

@@ -349,11 +349,11 @@ export function ExperimentsPanel({
                   ? '各轮最新快照，取样回合可能不同。'
                   : `对照各轮 ${milestoneKey} 的快照，缺少该回合记录时显示快照状态。`}
               </p>
-              <div className="overflow-x-auto rounded-lg border border-line">
+              <div className="max-h-[380px] overflow-auto rounded-lg border border-line">
                 <table aria-label="各轮回合快照" className="w-full whitespace-nowrap text-right text-xs num">
-                  <thead className="bg-ink text-muted">
+                  <thead className="sticky top-0 z-10 bg-ink text-muted">
                     <tr>
-                      <th scope="col" className="sticky left-0 bg-ink px-2.5 py-2 text-left">
+                      <th scope="col" className="sticky left-0 z-20 bg-ink px-2.5 py-2 text-left">
                         轮次
                       </th>
                       {[
@@ -427,9 +427,9 @@ export function ExperimentsPanel({
 
               <details className="text-xs" open>
                 <summary className="cursor-pointer py-1 text-muted hover:text-text">各轮汇总指标</summary>
-                <div className="mt-2 overflow-x-auto rounded-lg border border-line">
+                <div className="mt-2 max-h-[380px] overflow-auto rounded-lg border border-line">
                   <table aria-label="各轮汇总指标" className="w-full whitespace-nowrap text-left num">
-                    <thead className="bg-ink text-muted">
+                    <thead className="sticky top-0 z-10 bg-ink text-muted">
                       <tr>
                         {[
                           '轮次',
@@ -512,7 +512,7 @@ export function ExperimentsPanel({
                   {producedLessons.length === 0 ? (
                     <p className="text-xs text-muted">本组尚未沉淀新全局经验。</p>
                   ) : (
-                    <div className="space-y-1.5">
+                    <div className="max-h-[320px] space-y-1.5 overflow-y-auto pr-1">
                       {producedLessons.map((l) => {
                         const badge = statusBadge[l.status]
                         const origin = originBadge[l.origin]
@@ -547,7 +547,7 @@ export function ExperimentsPanel({
                   {appliedOnlyLessons.length === 0 ? (
                     <p className="text-xs text-muted">暂无其他全局经验命中记录。</p>
                   ) : (
-                    <div className="space-y-1.5">
+                    <div className="max-h-[320px] space-y-1.5 overflow-y-auto pr-1">
                       {appliedOnlyLessons.map((l) => {
                         const badge = statusBadge[l.status]
                         return (

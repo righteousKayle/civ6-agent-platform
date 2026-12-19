@@ -85,6 +85,7 @@ export interface MatchSummary {
   experiment_group?: string
   run_index?: number
   spawn_fingerprint?: string
+  save_identity?: string
   group_run_count?: number
 }
 

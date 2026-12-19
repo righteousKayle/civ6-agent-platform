@@ -45,9 +45,9 @@ export function AppShell({
   ]
 
   return (
-    <div className="min-h-screen bg-ink text-text lg:grid lg:grid-cols-[248px_1fr] md:grid md:grid-cols-[72px_1fr]">
+    <div className="min-h-screen md:h-screen md:overflow-hidden bg-ink text-text lg:grid lg:grid-cols-[248px_1fr] md:grid md:grid-cols-[72px_1fr]">
       {/* Desktop / Tablet Sidebar */}
-      <aside className="hidden md:flex sticky top-0 h-screen flex-col border-r border-line bg-ink px-3 lg:px-4 py-5 select-none">
+      <aside className="hidden md:flex h-full flex-col overflow-y-auto border-r border-line bg-ink px-3 lg:px-4 py-5 select-none">
         {/* Brand mark */}
         <div className="flex items-center gap-2.5 px-1">
           <svg width="28" height="28" viewBox="0 0 28 28" fill="none" className="shrink-0">
@@ -128,9 +128,9 @@ export function AppShell({
       </aside>
 
       {/* Main Content Column */}
-      <div className="flex min-w-0 flex-col pb-20 md:pb-0">
-        {/* Sticky 72px Frosted TopBar */}
-        <header className="sticky top-0 z-30 flex min-h-[72px] items-center justify-between gap-4 border-b border-line bg-[rgba(11,15,20,0.78)] px-4 md:px-8 backdrop-blur-md">
+      <div className="flex min-w-0 flex-col md:h-full md:overflow-hidden pb-20 md:pb-0">
+        {/* Sticky / Fixed 72px Frosted TopBar */}
+        <header className="sticky top-0 md:static shrink-0 z-30 flex min-h-[72px] items-center justify-between gap-4 border-b border-line bg-[rgba(11,15,20,0.84)] px-4 md:px-8 backdrop-blur-md">
           <div className="min-w-0 py-2">
             <div className="flex items-center gap-2.5">
               <h1 className="truncate font-display text-[20px] md:text-[22px] font-semibold tracking-tight text-text">
@@ -144,16 +144,18 @@ export function AppShell({
           </div>
         </header>
 
-        {/* Main Workspace Container */}
-        <main className="mx-auto w-full max-w-[1320px] flex-1 px-4 py-5 md:px-8 md:py-7">
-          {children}
+        {/* Main Workspace Scroll Container */}
+        <main className="flex-1 min-h-0 md:overflow-y-auto">
+          <div className="mx-auto w-full max-w-[1360px] px-4 py-5 md:px-8 md:py-6">
+            {children}
 
-          {/* Footer Strip */}
-          <footer className="mt-8 flex flex-col gap-2 border-t border-line pt-4 text-[12px] text-faint sm:flex-row sm:items-center sm:justify-between">
-            <div>
-              {BRAND.name} · {BRAND.subtitle}
-            </div>
-          </footer>
+            {/* Footer Strip */}
+            <footer className="mt-8 flex flex-col gap-2 border-t border-line pt-4 text-[12px] text-faint sm:flex-row sm:items-center sm:justify-between">
+              <div>
+                {BRAND.name} · {BRAND.subtitle}
+              </div>
+            </footer>
+          </div>
         </main>
       </div>
 

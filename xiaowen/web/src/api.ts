@@ -162,15 +162,24 @@ export const api = {
       method: 'DELETE',
     }),
 
-  getWiki: (params?: { category?: string; q?: string; brief?: boolean }) => {
+  getWiki: (
+    params?: { category?: string; q?: string; brief?: boolean; page?: number; page_size?: number },
+    signal?: AbortSignal
+  ) => {
     const usp = new URLSearchParams()
     if (params?.category && params.category !== 'all') usp.set('category', params.category)
     if (params?.q) usp.set('q', params.q)
     if (params?.brief) usp.set('brief', '1')
+    if (params?.page !== undefined) usp.set('page', String(params.page))
+    if (params?.page_size !== undefined) usp.set('page_size', String(params.page_size))
     const qs = usp.toString()
-    return request<{ items: WikiEntry[]; categories: Array<{ category: string; count: number }> }>(
-      qs ? `/api/wiki?${qs}` : '/api/wiki'
-    )
+    return request<{
+      items: WikiEntry[]
+      total?: number
+      page?: number
+      page_size?: number
+      categories: Array<{ category: string; count: number }>
+    }>(qs ? `/api/wiki?${qs}` : '/api/wiki', { signal })
   },
 
   getWikiEntry: (id: number) =>

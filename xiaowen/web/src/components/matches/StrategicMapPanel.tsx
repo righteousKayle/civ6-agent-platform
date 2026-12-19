@@ -44,6 +44,7 @@ interface StrategicMapPanelProps {
   syncingTurn: boolean
   focusRequest?: MapFocusRequest | null
   onSyncTurn?: () => Promise<void>
+  onCollapsedChange?: (collapsed: boolean) => void
 }
 
 interface CameraState {
@@ -97,8 +98,19 @@ export function StrategicMapPanel({
   syncingTurn,
   focusRequest,
   onSyncTurn,
+  onCollapsedChange,
 }: StrategicMapPanelProps) {
-  const [collapsed, setCollapsed] = useState(false)
+  const [collapsed, setCollapsedState] = useState(false)
+  const setCollapsed = useCallback(
+    (next: boolean | ((prev: boolean) => boolean)) => {
+      setCollapsedState((prev) => {
+        const resolved = typeof next === 'function' ? next(prev) : next
+        onCollapsedChange?.(resolved)
+        return resolved
+      })
+    },
+    [onCollapsedChange]
+  )
   const [fullscreen, setFullscreen] = useState(false)
   const [layers, setLayers] = useState<MapLayerOptions>(DEFAULT_LAYERS)
   const [hoveredHex, setHoveredHex] = useState<{ x: number; y: number } | null>(null)
@@ -716,7 +728,7 @@ export function StrategicMapPanel({
       {!collapsed && (
         <div
           className={`grid grid-cols-1 lg:grid-cols-12 ${
-            fullscreen ? 'min-h-0 flex-1' : 'h-[430px]'
+            fullscreen ? 'min-h-0 flex-1' : 'h-[360px]'
           }`}
         >
           {/* Left: Interactive 2D Hex Canvas */}

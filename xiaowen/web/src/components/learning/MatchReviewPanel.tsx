@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { ChevronRight, RefreshCw, Sparkles, Swords } from 'lucide-react'
 import type { MatchSummary } from '../../types'
+import { Pagination } from '../Pagination'
 import {
   buttonCls,
   dimLabel,
@@ -65,12 +66,56 @@ export function MatchReviewPanel({
 }) {
   const [subTab, setSubTab] = useState<'turns' | 'reflections'>('turns')
   const [onlyLow, setOnlyLow] = useState(false)
+  const [turnJump, setTurnJump] = useState('')
+  const [turnPage, setTurnPage] = useState(1)
+  const [turnPageSize, setTurnPageSize] = useState(15)
+  const [reflectionPage, setReflectionPage] = useState(1)
+  const [reflectionPageSize, setReflectionPageSize] = useState(10)
 
   const turnRecords = data?.turns ?? []
   const evaluatedTurns = turnRecords.filter((t) => t.evaluation !== null)
   const reflections = data?.reflections ?? []
   const latest = turnRecords.at(-1)
   const timings = turnRecords.flatMap((r) => (r.duration === null ? [] : [r.duration]))
+
+  useEffect(() => {
+    setTurnPage(1)
+    setReflectionPage(1)
+  }, [selectedMatchId])
+
+  useEffect(() => {
+    setTurnPage(1)
+  }, [onlyLow, turnPageSize])
+
+  const filteredTurnRecords = useMemo(() => {
+    return [...turnRecords]
+      .reverse()
+      .filter((r) => !onlyLow || (r.evaluation && (r.evaluation.overallScore < 75 || r.evaluation.severeIncident)))
+  }, [turnRecords, onlyLow])
+
+  const totalTurnPages = Math.max(1, Math.ceil(filteredTurnRecords.length / turnPageSize))
+  const safeTurnPage = Math.min(turnPage, totalTurnPages)
+  const pagedTurnRecords = useMemo(() => {
+    const start = (safeTurnPage - 1) * turnPageSize
+    return filteredTurnRecords.slice(start, start + turnPageSize)
+  }, [filteredTurnRecords, safeTurnPage, turnPageSize])
+
+  const totalReflectionPages = Math.max(1, Math.ceil(reflections.length / reflectionPageSize))
+  const safeReflectionPage = Math.min(reflectionPage, totalReflectionPages)
+  const pagedReflections = useMemo(() => {
+    const start = (safeReflectionPage - 1) * reflectionPageSize
+    return reflections.slice(start, start + reflectionPageSize)
+  }, [reflections, safeReflectionPage, reflectionPageSize])
+
+  const handleJumpTurn = (e: React.FormEvent) => {
+    e.preventDefault()
+    const num = Number(turnJump.trim().replace(/^t/i, ''))
+    if (!Number.isFinite(num)) return
+    const idx = filteredTurnRecords.findIndex((r) => r.turn === num)
+    if (idx >= 0) {
+      setTurnPage(Math.floor(idx / turnPageSize) + 1)
+    }
+  }
 
   const lessonById = useMemo(
     () => new Map((data?.dynamicLessons ?? []).map((l) => [l.id, l])),
@@ -285,25 +330,44 @@ export function MatchReviewPanel({
                     <p className="text-sm text-muted">
                       最新 T{latest.turn}　{statsText(latest.metrics)}
                     </p>
-                    <label className="text-xs">
-                      <input
-                        type="checkbox"
-                        className="mr-2 accent-lime"
-                        checked={onlyLow}
-                        onChange={(e) => setOnlyLow(e.target.checked)}
-                      />
-                      仅看低分（&lt;75）或事故回合
-                    </label>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <form onSubmit={handleJumpTurn} className="flex items-center gap-1">
+                        <input
+                          value={turnJump}
+                          onChange={(e) => setTurnJump(e.target.value)}
+                          placeholder="定位 T__"
+                          aria-label="定位复盘回合号"
+                          className="w-20 rounded-lg border border-line bg-ink px-2 py-1 font-mono text-xs text-text placeholder:text-faint"
+                        />
+                        <button
+                          type="submit"
+                          disabled={!turnJump.trim()}
+                          className={buttonCls + ' py-1'}
+                        >
+                          定位
+                        </button>
+                      </form>
+                      <label className="text-xs">
+                        <input
+                          type="checkbox"
+                          className="mr-2 accent-lime"
+                          checked={onlyLow}
+                          onChange={(e) => setOnlyLow(e.target.checked)}
+                        />
+                        仅看低分（&lt;75）或事故回合
+                      </label>
+                    </div>
                   </div>
                   <p className="text-xs text-muted">
                     系统自动按执行、战术、经济与中长期节奏（T+5 / T+15 延迟回写）四维打分；低分/事故回合与你的纠偏意见会在空闲时自动沉淀到「全局经验库」。
                   </p>
-                  {[...turnRecords]
-                    .reverse()
-                    .filter(
-                      (r) => !onlyLow || (r.evaluation && (r.evaluation.overallScore < 75 || r.evaluation.severeIncident)),
-                    )
-                    .map((r) => {
+                  {filteredTurnRecords.length === 0 ? (
+                    <div className={panelCls + ' py-6 text-center text-xs text-muted'}>
+                      当前筛选条件下没有低分或事故回合。
+                    </div>
+                  ) : (
+                    <>
+                      {pagedTurnRecords.map((r) => {
                       const ev = r.evaluation
                       return (
                         <details className={panelCls + ' group'} key={r.id}>
@@ -395,6 +459,19 @@ export function MatchReviewPanel({
                         </details>
                       )
                     })}
+                      <div className={panelCls + ' py-3'}>
+                        <Pagination
+                          page={safeTurnPage}
+                          pageSize={turnPageSize}
+                          totalItems={filteredTurnRecords.length}
+                          onPageChange={setTurnPage}
+                          onPageSizeChange={setTurnPageSize}
+                          pageSizeOptions={[15, 30, 50]}
+                          itemLabel="个回合"
+                        />
+                      </div>
+                    </>
+                  )}
                 </>
               )}
             </div>
@@ -409,37 +486,50 @@ export function MatchReviewPanel({
               {!reflections.length ? (
                 <div className={panelCls + ' text-xs text-muted'}>本局尚无复盘或意见归纳记录。</div>
               ) : (
-                reflections.map((rf) => (
-                  <div key={rf.id} className={panelCls + ' space-y-2'}>
-                    <div className="flex items-center justify-between text-xs text-muted">
-                      <span className="font-mono text-lime">{rf.turn_range}</span>
-                      <span className={rf.trigger_kind === 'user_feedback' ? 'text-purple-300' : ''}>
-                        {triggerLabel[rf.trigger_kind] || rf.trigger_kind}
-                      </span>
+                <>
+                  {pagedReflections.map((rf) => (
+                    <div key={rf.id} className={panelCls + ' space-y-2'}>
+                      <div className="flex items-center justify-between text-xs text-muted">
+                        <span className="font-mono text-lime">{rf.turn_range}</span>
+                        <span className={rf.trigger_kind === 'user_feedback' ? 'text-purple-300' : ''}>
+                          {triggerLabel[rf.trigger_kind] || rf.trigger_kind}
+                        </span>
+                      </div>
+                      <p className="text-sm">{rf.summary}</p>
+                      <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+                        <span>产出 / 更新全局经验：</span>
+                        {rf.lesson_ids.length ? (
+                          rf.lesson_ids.map((lid) => {
+                            const l = lessonById.get(lid)
+                            return (
+                              <button
+                                key={lid}
+                                type="button"
+                                onClick={() => onOpenLesson(lid)}
+                                className="rounded border border-line bg-ink px-2 py-0.5 text-[11px] text-text hover:border-lime hover:text-lime"
+                              >
+                                {l?.title || lid}
+                              </button>
+                            )
+                          })
+                        ) : (
+                          <span>未新增（已有覆盖或一次性操作）</span>
+                        )}
+                      </div>
                     </div>
-                    <p className="text-sm">{rf.summary}</p>
-                    <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
-                      <span>产出 / 更新全局经验：</span>
-                      {rf.lesson_ids.length ? (
-                        rf.lesson_ids.map((lid) => {
-                          const l = lessonById.get(lid)
-                          return (
-                            <button
-                              key={lid}
-                              type="button"
-                              onClick={() => onOpenLesson(lid)}
-                              className="rounded border border-line bg-ink px-2 py-0.5 text-[11px] text-text hover:border-lime hover:text-lime"
-                            >
-                              {l?.title || lid}
-                            </button>
-                          )
-                        })
-                      ) : (
-                        <span>未新增（已有覆盖或一次性操作）</span>
-                      )}
-                    </div>
+                  ))}
+                  <div className={panelCls + ' py-3'}>
+                    <Pagination
+                      page={safeReflectionPage}
+                      pageSize={reflectionPageSize}
+                      totalItems={reflections.length}
+                      onPageChange={setReflectionPage}
+                      onPageSizeChange={setReflectionPageSize}
+                      pageSizeOptions={[10, 20, 50]}
+                      itemLabel="条复盘"
+                    />
                   </div>
-                ))
+                </>
               )}
             </div>
           )}
