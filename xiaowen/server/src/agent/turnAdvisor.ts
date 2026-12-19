@@ -1,4 +1,13 @@
-import { parseCommitments, parseMonitored, type Commitment, type MonitorDomain } from "../learning/monitoring.js"
+import {
+  parseCommitments,
+  parseMonitored,
+  parsePlanUpdates,
+  type Commitment,
+  type CommitmentReconciliation,
+  type MonitorDomain,
+  type PlanUpdate,
+} from "../learning/monitoring.js"
+import type { buildTurnStrategicContext } from './strategicPlanner.js'
 import { cityHealth, compareHousingOptions, estimateEmpireAmenityDelta } from "../domain/cityHealth.js"
 import { chooseTurnStrategies, type StrategySelection } from './strategySelection.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
@@ -72,6 +81,8 @@ export interface LocalModelTurnAdvice {
   turn_summary: string
   monitored_domains?: MonitorDomain[]
   commitments?: Commitment[]
+  plan_updates?: PlanUpdate[]
+  request_strategy_refresh?: boolean
   unit_final_actions: TurnActionStep[]
   defer_end_turn?: boolean
   continuation_note?: string
@@ -159,12 +170,18 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 判断保护关系，非可操作单位不能下令。唯一守军生命不超过 35 时避免冒险近战，近三回合有近城威胁时不要让唯一守军自动探索。生产时评估近期损失。
 14. 策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
+16. 长期战略与跨回合连续性：
+    - 若输入包含 strategic_plan（当前生效的本局长期战略，含阶段主线、可检验里程碑进度、科技/市政奔袭目标、各城职能定位与资源预留）或 active_commitments（前几回合尚未兑现的承诺）：必须优先围绕这些既定目标协调本回合行动，避免在无新危机或前提未失效时反复更换城市生产队列或花掉已预留资源。
+    - 若输入包含 strategic_plan.resumable_after_crisis，说明危机刚解除，应优先核对原暂缓目标是否仍有效，并衔接恢复或明确说明放弃理由。
+    - 若本回合需要暂停/恢复/完成/放弃某条里程碑或承诺（尤其是出现 stale_reason 或突发危机时），或增减资源预留，在可选字段 "plan_updates" 中输出（每项含 target_kind: "commitment"|"milestone"|"reservation", target_id, op: "pause"|"resume"|"complete"|"abandon"|"add_reservation"|"release_reservation", reason, 可选 resume_condition）；无需调整则输出空数组 []。仅当本局长期战略前提已重大失效且需要重算时设 "request_strategy_refresh": true，常规回合为 false。
 严格输出单个 JSON 对象：
 {
   "thought_process": "简要中文决策依据与预期结果",
   "turn_summary": "一句话总结本批待执行步骤（不超过 45 字）",
   "monitored_domains": ["cities","victory","military","economy","technology","diplomacy"],
   "commitments": [{"action_code":"set_production","parameters":{"city_id":1,"item":"DISTRICT_CAMPUS"},"due_turn":12}],
+  "plan_updates": [],
+  "request_strategy_refresh": false,
   "defer_end_turn": false,
   "continuation_note": "仅当 defer_end_turn=true 时填写下阶段待续计划（如：待下段建造者加速后切回原队列），否则留空字符串",
   "steps": [
@@ -228,6 +245,7 @@ export interface TurnPlanningInput {
   learning?: {
     sites?: Site[]
     memory: Memory
+    commitments?: CommitmentReconciliation
     lessons: Array<{
       rule: string
       title?: string
@@ -240,6 +258,7 @@ export interface TurnPlanningInput {
     }>
   }
   riskFeedback?: string[]
+  strategicPlan?: ReturnType<typeof buildTurnStrategicContext> | null
   userInstruction?: string
   sameTurnContext?: SameTurnContext
   onDelta?: (ev: StreamDeltaEvent) => void
@@ -388,6 +407,13 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const userPayload = {
     turn: inspect.turn,
     match_meta: inspect.match_meta || null,
+    ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
+    ...(params.learning?.commitments?.active?.length
+      ? { active_commitments: params.learning.commitments.active }
+      : {}),
+    ...(params.learning?.commitments?.recently_overdue?.length
+      ? { recently_overdue_commitments: params.learning.commitments.recently_overdue }
+      : {}),
     leader_plan: leaderPlan(inspect, params.learning?.sites, [...exposedBuilderIds]),
     my_identity: knowledgePack?.my_identity || null,
     game_modes: inspect.game_modes || inspect.match_meta?.game_modes || [],
@@ -2241,6 +2267,8 @@ export function normalizeTurnAdviceFromModelStream(
     turn_summary: turnSummary,
     monitored_domains:parseMonitored(parsed.monitored_domains),
     commitments:parseCommitments(parsed.commitments,inspect.turn),
+    plan_updates:parsePlanUpdates(parsed.plan_updates,inspect.turn),
+    request_strategy_refresh:parsed.request_strategy_refresh === true,
     unit_final_actions: finalOrdered,
     defer_end_turn: shouldDeferEndTurn,
     continuation_note: shouldDeferEndTurn && rawContinuationNote ? rawContinuationNote : undefined,

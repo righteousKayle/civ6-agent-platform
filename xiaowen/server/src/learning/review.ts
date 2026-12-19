@@ -7,6 +7,7 @@ import { frozenProtocol } from "./experimentProtocol.js"
 import { matchLessonCondition, selectMatchingLessonsFromList, selectLessonsForTurn, type LearnedLesson } from './lessonsStore.js'
 import { settleLessonApplications } from './lifecycle.js'
 import { analyzeMacroState, macroInputFromWorld, scaledTurn } from './macroPacing.js'
+import { reconcileCommitments } from './monitoring.js'
 import { memory, metrics, risks, VERSION, type Frame } from './policy.js'
 
 export async function frames(matchId: string, current?: WorldState): Promise<Frame[]> {
@@ -15,6 +16,7 @@ export async function frames(matchId: string, current?: WorldState): Promise<Fra
     SELECT p.id, p.match_id AS "matchId", o.world_json AS world, p.summary, p.model_preset AS model,
       p.user_instruction AS instruction, p.action_mode AS "actionMode",
       p.learning_json->'monitoredDomains' AS "monitoredDomains", p.learning_json->'commitments' AS "commitments",
+      p.learning_json->'planUpdates' AS "planUpdates",
       p.learning_json->>'protocolKey' AS "protocolKey", p.learning_json->>'protocolModel' AS "protocolModel", p.steps_json AS steps, p.learning_json->'memory' AS previous,
       coalesce(p.learning_json->>'version','legacy') AS version,
       coalesce(p.learning_json->'applied','[]') AS applied,
@@ -187,8 +189,11 @@ export async function learn(match: string, w: WorldState, victory: string, enabl
     ? await selectLessonsForTurn(w.ruleset, w, m, victory, CONFIG.turnLessonLimit)
     : []
 
+  const commitmentState = reconcileCommitments(w, rows)
+
   return {
     memory: m,
+    commitments: commitmentState,
     sites: w.matchMeta?.leader_type === 'LEADER_QIN' ? confirmedSites(rows) : undefined,
     selectedLessons,
     lessons: selectedLessons.map((l) => ({

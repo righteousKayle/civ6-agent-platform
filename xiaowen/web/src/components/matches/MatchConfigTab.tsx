@@ -272,6 +272,20 @@ export function MatchConfigTab({ config, strategies, modelPreset, onSave, confir
                 })}
               </div>
             </div>
+
+            <div className="mt-5 flex items-center justify-between gap-4 border-t border-line pt-4">
+              <div>
+                <div className="text-[13px] font-medium text-text">启用本局持久化长期战略规划</div>
+                <div className="mt-0.5 text-[11.5px] text-muted">
+                  维护跨回合阶段目标、里程碑、资源预留与十回合承诺回流（关闭时回退为 v0.0.2 基线，便于同档 A/B 对照）
+                </div>
+              </div>
+              <Switch
+                checked={draft.enable_long_term_plan !== false}
+                onChange={(checked) => setDraft({ ...draft, enable_long_term_plan: checked })}
+                label="启用长期战略规划"
+              />
+            </div>
           </section>
 
           {/* Strategy Default Load All + Per-Strategy Override */}

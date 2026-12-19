@@ -100,7 +100,8 @@ export async function configureExperiment(matchId: string, input: {
       disabled_strategy_ids=$3::jsonb->'disabled_strategy_ids',style_tags=$3::jsonb->'style_tags',
       hard_constraints=$3::jsonb->'hard_constraints',thinking_scope=$3::jsonb->'thinking_scope',
       thinking_intensity=$3::jsonb->>'thinking_intensity',action_mode=$3::jsonb->>'action_mode',
-      load_all_strategies=($3::jsonb->>'load_all_strategies')::boolean WHERE match_id=$1`,
+      load_all_strategies=($3::jsonb->>'load_all_strategies')::boolean,
+      enable_long_term_plan=COALESCE(($3::jsonb->>'enable_long_term_plan')::boolean, TRUE) WHERE match_id=$1`,
       [matchId,input.checkpoint,JSON.stringify(config)])
     await client.query('COMMIT')
     return protocol.rows[0]

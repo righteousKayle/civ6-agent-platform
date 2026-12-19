@@ -7,7 +7,21 @@ import { buildMapPayloadFromLive, buildTurnPayloadFromLive } from '../bridge/sna
 import { fetchLiveMapSnapshot } from '../bridge/mcpClient.js'
 import { captureTrustedWorldState, persistObservation, restoreInspect, type WorldState } from '../domain/world.js'
 import { confirmedSites, leaderPlan } from '../agent/leaderPlan.js'
+import {
+  applyPlanUpdatesToDoc,
+  evaluateStrategicProgress,
+  generateStrategicPlan,
+  getLatestStrategicPlan,
+  getLatestStrategicPlanForMatch,
+  listStrategicPlanHistory,
+  saveStrategicPlanVersion,
+  updateStrategicPlanInPlace,
+  type StrategicPlanDoc,
+  type StrategicPlanRecord,
+} from '../agent/strategicPlanner.js'
 import { frames } from '../learning/review.js'
+import { parsePlanUpdates, reconcileCommitments } from '../learning/monitoring.js'
+import { defender } from '../learning/policy.js'
 import { executeVerifiedAction } from '../execution/executor.js'
 import { mergeTurnContextUsage, type TurnContextUsage } from '../agent/llmClient.js'
 import { invokeLocalModelForQuestion } from '../agent/turnAdvisor.js'
@@ -133,8 +147,9 @@ export async function handleMatchesRoutes(
       await client.query(
         `INSERT INTO match_configs (
            match_id, load_all_strategies, disabled_strategy_ids, victory_goal, intent_style,
-           style_tags, hard_constraints, thinking_intensity, thinking_scope, action_mode
-         ) VALUES ($1,$2,$3::jsonb,$4,$5,$6::jsonb,$7::jsonb,$8,$9::jsonb,$10)`,
+           style_tags, hard_constraints, thinking_intensity, thinking_scope, action_mode,
+           enable_long_term_plan
+         ) VALUES ($1,$2,$3::jsonb,$4,$5,$6::jsonb,$7::jsonb,$8,$9::jsonb,$10,$11)`,
         [
           id,
           body.load_all_strategies !== false,
@@ -146,6 +161,7 @@ export async function handleMatchesRoutes(
           thinkingIntensity,
           JSON.stringify(parseCsvOrArray(body.thinking_scope ?? ['tactical', 'economy', 'diplomacy', 'grand_strategy'])),
           actionMode,
+          body.enable_long_term_plan !== false,
         ]
       )
 
@@ -1043,12 +1059,15 @@ export async function handleMatchesRoutes(
       const actionMode = VALID_ACTION_MODES.has(String(body.action_mode))
         ? String(body.action_mode)
         : 'manual'
+      const enableLongTermPlan =
+        typeof body.enable_long_term_plan === 'boolean' ? body.enable_long_term_plan : true
 
       const updated = await queryOne(
         `INSERT INTO match_configs (
            match_id, load_all_strategies, disabled_strategy_ids, victory_goal, intent_style,
-           style_tags, hard_constraints, thinking_intensity, thinking_scope, action_mode, updated_at
-         ) VALUES ($1,$2,$3::jsonb,$4,$5,$6::jsonb,$7::jsonb,$8,$9::jsonb,$10,NOW())
+           style_tags, hard_constraints, thinking_intensity, thinking_scope, action_mode,
+           enable_long_term_plan, updated_at
+         ) VALUES ($1,$2,$3::jsonb,$4,$5,$6::jsonb,$7::jsonb,$8,$9::jsonb,$10,$11,NOW())
          ON CONFLICT (match_id) DO UPDATE SET
            load_all_strategies = EXCLUDED.load_all_strategies,
            disabled_strategy_ids = EXCLUDED.disabled_strategy_ids,
@@ -1059,6 +1078,7 @@ export async function handleMatchesRoutes(
            thinking_intensity = EXCLUDED.thinking_intensity,
            thinking_scope = EXCLUDED.thinking_scope,
            action_mode = EXCLUDED.action_mode,
+           enable_long_term_plan = EXCLUDED.enable_long_term_plan,
            updated_at = NOW()
          RETURNING *`,
         [
@@ -1072,6 +1092,7 @@ export async function handleMatchesRoutes(
           thinkingIntensity,
           JSON.stringify(thinkingScope),
           actionMode,
+          enableLongTermPlan,
         ]
       )
       await pool.query(`UPDATE matches SET updated_at = NOW() WHERE id = $1`, [matchId])
@@ -1176,7 +1197,22 @@ export async function handleMatchesRoutes(
          ORDER BY ord DESC LIMIT 1),
         0
       )
-    ELSE 0 END AS knowledge_loaded_count
+    ELSE 0 END AS knowledge_loaded_count,
+    (SELECT sp.version
+     FROM match_strategic_plans sp
+     WHERE sp.match_id = match_turns.match_id AND sp.turn_number <= match_turns.turn_number
+     ORDER BY sp.turn_number DESC, sp.version DESC
+     LIMIT 1) AS strategic_plan_version,
+    (SELECT sp.plan_json->>'phase_name'
+     FROM match_strategic_plans sp
+     WHERE sp.match_id = match_turns.match_id AND sp.turn_number <= match_turns.turn_number
+     ORDER BY sp.turn_number DESC, sp.version DESC
+     LIMIT 1) AS strategic_phase_name,
+    (SELECT sp.plan_json->>'grand_thesis'
+     FROM match_strategic_plans sp
+     WHERE sp.match_id = match_turns.match_id AND sp.turn_number <= match_turns.turn_number
+     ORDER BY sp.turn_number DESC, sp.version DESC
+     LIMIT 1) AS strategic_grand_thesis
   `
 
   const turnsListMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/turns$/)
@@ -1197,6 +1233,298 @@ export async function handleMatchesRoutes(
     )
     sendJson(res, 200, { items: turns })
     return true
+  }
+
+  // GET / PATCH /api/matches/:id/strategic-plan and POST /api/matches/:id/strategic-plan/refresh
+  const strategicRefreshMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/strategic-plan\/refresh$/)
+  if (strategicRefreshMatch && req.method === 'POST') {
+    const matchId = decodeURIComponent(strategicRefreshMatch[1])
+    const body = await readJsonBody<{ user_note?: string }>(req)
+    const match = await queryOne<{
+      id: string
+      status: string
+      external_match_id: string
+      ruleset: string
+      current_turn: number
+    }>(`SELECT id, status, external_match_id, ruleset, current_turn FROM matches WHERE id = $1`, [matchId])
+    if (!match) {
+      sendError(res, 404, '未找到对局')
+      return true
+    }
+    const cfg = await queryOne<{
+      victory_goal: string
+      intent_style: string
+      hard_constraints: string[]
+      enable_long_term_plan: boolean
+    }>(`SELECT victory_goal, intent_style, hard_constraints, enable_long_term_plan FROM match_configs WHERE match_id = $1`, [matchId])
+
+    // Prefer live observation when ongoing; otherwise use the latest trusted observation from DB
+    let world: WorldState | null = null
+    let inspect = null as ReturnType<typeof restoreInspect> | null
+    if (match.status === 'ongoing') {
+      const liveObs = await captureTrustedWorldState({ maxAttempts: 2, retryDelayMs: 250, snapshotRecoveryWaitMs: 0 })
+      if (liveObs.ok && (!match.external_match_id || liveObs.world.session === match.external_match_id)) {
+        world = liveObs.world
+        inspect = liveObs.rawInspect
+        await persistObservation(world, matchId)
+      }
+    }
+    if (!world) {
+      const obsRow = await queryOne<{ world_json: WorldState }>(
+        `SELECT world_json FROM observations
+         WHERE match_id = $1 AND quality = 'trusted'
+         ORDER BY turn_number DESC, observed_at DESC
+         LIMIT 1`,
+        [matchId],
+      )
+      if (!obsRow?.world_json) {
+        sendError(res, 400, '尚无可信局势观测，请先同步实机回合')
+        return true
+      }
+      world = obsRow.world_json
+      inspect = restoreInspect(world)
+    }
+
+    const branchRows = await frames(matchId, world)
+    const commitments = reconcileCommitments(world, branchRows)
+    const latestPlan = await getLatestStrategicPlan(matchId, {
+      session: world.session,
+      player: world.player,
+      ruleset: world.ruleset,
+      maxTurn: world.turn,
+    })
+    const guardCount = Object.values(world.units || {}).filter(defender).length
+    const isCrisis = world.visibleHostiles.some((h) => (h.distance_to_own_city ?? 99) <= 3) && guardCount <= 1
+    const prevProgress = latestPlan
+      ? evaluateStrategicProgress(world, latestPlan.plan_json, {
+          victoryGoal: cfg?.victory_goal || '科技胜利',
+          crisis: isCrisis,
+        }).progress
+      : null
+
+    const userNote = typeof body.user_note === 'string' && body.user_note.trim() ? body.user_note.trim() : undefined
+    const generated = await generateStrategicPlan({
+      world,
+      inspect: inspect!,
+      triggerReason: 'user_edit',
+      triggerDetail: userNote ? `玩家要求重算战略：${userNote}` : '玩家手动触发战略重算',
+      config: {
+        victory_goal: cfg?.victory_goal || '科技胜利',
+        intent_style: cfg?.intent_style || '稳健开局 · 防守反击',
+        hard_constraints: cfg?.hard_constraints || [],
+      },
+      previousPlan: latestPlan,
+      previousProgress: prevProgress,
+      commitments,
+      sites: world.matchMeta?.leader_type === 'LEADER_QIN' ? confirmedSites(branchRows) : undefined,
+      userNote,
+    })
+    if (!generated.doc) {
+      sendError(res, 502, '模型未能生成合法的长期战略 JSON，已保留原有战略')
+      return true
+    }
+
+    const freshEval = evaluateStrategicProgress(world, generated.doc, {
+      victoryGoal: cfg?.victory_goal || '科技胜利',
+      crisis: isCrisis,
+    })
+    const saved = await saveStrategicPlanVersion({
+      matchId,
+      session: world.session,
+      player: world.player,
+      ruleset: world.ruleset,
+      turnNumber: world.turn,
+      triggerReason: 'user_edit',
+      victoryGoal: cfg?.victory_goal || '科技胜利',
+      lockedByUser: latestPlan?.locked_by_user ?? false,
+      plan: freshEval.updatedDoc,
+      progress: freshEval.progress,
+    })
+    broadcastMatchEvent(matchId, 'strategic_plan_updated', {
+      version: saved.version,
+      turnNumber: world.turn,
+    })
+    const history = await listStrategicPlanHistory(matchId, {
+      session: world.session,
+      player: world.player,
+      ruleset: world.ruleset,
+    })
+    sendJson(res, 200, {
+      enabled: cfg?.enable_long_term_plan ?? true,
+      current: saved,
+      history,
+      commitments,
+      elapsed_ms: generated.elapsedMs,
+    })
+    return true
+  }
+
+  const strategicPlanMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/strategic-plan$/)
+  if (strategicPlanMatch) {
+    const matchId = decodeURIComponent(strategicPlanMatch[1])
+    const match = await queryOne<{ id: string; external_match_id: string; ruleset: string }>(
+      `SELECT id, external_match_id, ruleset FROM matches WHERE id = $1`,
+      [matchId],
+    )
+    if (!match) {
+      sendError(res, 404, '未找到对局')
+      return true
+    }
+    const cfg = await queryOne<{ victory_goal: string; enable_long_term_plan: boolean }>(
+      `SELECT victory_goal, enable_long_term_plan FROM match_configs WHERE match_id = $1`,
+      [matchId],
+    )
+
+    if (req.method === 'GET') {
+      const turnParamRaw = url.searchParams.get('turn')
+      const turnParam =
+        turnParamRaw !== null && turnParamRaw.trim() !== '' && Number.isInteger(Number(turnParamRaw))
+          ? Number(turnParamRaw)
+          : null
+
+      const obsRow = turnParam !== null
+        ? await queryOne<{ world_json: WorldState }>(
+            `SELECT world_json FROM observations
+             WHERE match_id = $1 AND quality = 'trusted' AND turn_number <= $2
+             ORDER BY turn_number DESC, observed_at DESC
+             LIMIT 1`,
+            [matchId, turnParam],
+          )
+        : await queryOne<{ world_json: WorldState }>(
+            `SELECT world_json FROM observations
+             WHERE match_id = $1 AND quality = 'trusted'
+             ORDER BY turn_number DESC, observed_at DESC
+             LIMIT 1`,
+            [matchId],
+          )
+      const scopedWorld = obsRow?.world_json ?? null
+      const branch = scopedWorld
+        ? { session: scopedWorld.session, player: scopedWorld.player, ruleset: scopedWorld.ruleset }
+        : match.external_match_id
+          ? { session: match.external_match_id, ruleset: match.ruleset }
+          : undefined
+      const history = await listStrategicPlanHistory(matchId, branch)
+      const latestVersion = history[0]?.version ?? null
+      let current =
+        turnParam !== null && scopedWorld
+          ? await getLatestStrategicPlan(matchId, {
+              session: scopedWorld.session,
+              player: scopedWorld.player,
+              ruleset: scopedWorld.ruleset,
+              maxTurn: turnParam,
+            })
+          : turnParam !== null
+            ? history.find((h) => h.turn_number <= turnParam) ?? null
+            : history[0] ?? (await getLatestStrategicPlanForMatch(matchId))
+
+      // If viewing an early turn before the first plan was generated, keep current null unless queried without turn
+      if (current && scopedWorld && turnParam !== null) {
+        const guardCount = Object.values(scopedWorld.units || {}).filter(defender).length
+        const isCrisis =
+          scopedWorld.visibleHostiles.some((h) => (h.distance_to_own_city ?? 99) <= 3) && guardCount <= 1
+        const evaluated = evaluateStrategicProgress(scopedWorld, current.plan_json, {
+          victoryGoal: cfg?.victory_goal || current.victory_goal,
+          crisis: isCrisis,
+        })
+        current = {
+          ...current,
+          plan_json: evaluated.updatedDoc,
+          progress_json: evaluated.progress,
+        }
+      }
+
+      const commitments = scopedWorld ? reconcileCommitments(scopedWorld, await frames(matchId, scopedWorld)) : null
+      sendJson(res, 200, {
+        enabled: cfg?.enable_long_term_plan ?? true,
+        turn_scoped: turnParam,
+        latest_version: latestVersion,
+        current: current ?? null,
+        history,
+        commitments,
+      })
+      return true
+    }
+
+    if (req.method === 'PATCH') {
+      const body = await readJsonBody<{
+        plan_id?: string
+        locked_by_user?: boolean
+        phase_name?: string
+        grand_thesis?: string
+        plan_updates?: unknown[]
+      }>(req)
+      const current = body.plan_id
+        ? await queryOne<StrategicPlanRecord>(
+            `SELECT * FROM match_strategic_plans WHERE id = $1 AND match_id = $2`,
+            [body.plan_id, matchId],
+          )
+        : await getLatestStrategicPlanForMatch(matchId)
+      if (!current) {
+        sendError(res, 404, '尚无已生成的长期战略版本，请先点击「重新推演本局战略」')
+        return true
+      }
+      let nextDoc: StrategicPlanDoc = { ...current.plan_json }
+      let docChanged = false
+      if (typeof body.phase_name === 'string' && body.phase_name.trim()) {
+        nextDoc.phase_name = body.phase_name.trim().slice(0, 48)
+        docChanged = true
+      }
+      if (typeof body.grand_thesis === 'string' && body.grand_thesis.trim()) {
+        nextDoc.grand_thesis = body.grand_thesis.trim().slice(0, 220)
+        docChanged = true
+      }
+      const parsedUpdates = parsePlanUpdates(body.plan_updates, current.turn_number)
+      if (parsedUpdates.length > 0) {
+        const applied = applyPlanUpdatesToDoc(nextDoc, parsedUpdates, current.turn_number, false)
+        if (applied.changed) {
+          nextDoc = applied.doc
+          docChanged = true
+        }
+      }
+
+      let nextProgress = undefined
+      if (docChanged) {
+        const obsRow = await queryOne<{ world_json: WorldState }>(
+          `SELECT world_json FROM observations
+           WHERE match_id = $1 AND quality = 'trusted'
+           ORDER BY turn_number DESC, observed_at DESC
+           LIMIT 1`,
+          [matchId],
+        )
+        if (obsRow?.world_json) {
+          const w = obsRow.world_json
+          const guardCount = Object.values(w.units || {}).filter(defender).length
+          const isCrisis = w.visibleHostiles.some((h) => (h.distance_to_own_city ?? 99) <= 3) && guardCount <= 1
+          const reEval = evaluateStrategicProgress(w, nextDoc, {
+            victoryGoal: cfg?.victory_goal || current.victory_goal,
+            crisis: isCrisis,
+          })
+          nextDoc = reEval.updatedDoc
+          nextProgress = reEval.progress
+        }
+      }
+
+      const updated = await updateStrategicPlanInPlace(current.id, {
+        ...(docChanged ? { plan: nextDoc } : {}),
+        ...(nextProgress ? { progress: nextProgress } : {}),
+        ...(typeof body.locked_by_user === 'boolean' ? { lockedByUser: body.locked_by_user } : {}),
+      })
+      broadcastMatchEvent(matchId, 'strategic_plan_updated', {
+        version: updated?.version ?? current.version,
+        turnNumber: current.turn_number,
+      })
+      const history = await listStrategicPlanHistory(matchId, {
+        session: current.session,
+        player: current.player,
+        ruleset: current.ruleset,
+      })
+      sendJson(res, 200, {
+        enabled: cfg?.enable_long_term_plan ?? true,
+        current: updated ?? current,
+        history,
+      })
+      return true
+    }
   }
 
   const matchDetailMatch = url.pathname.match(/^\/api\/matches\/([^/]+)$/)

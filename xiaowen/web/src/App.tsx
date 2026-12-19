@@ -47,6 +47,7 @@ export default function App() {
   const [thinkingTurn, setThinkingTurn] = useState(false)
   const [runningNextStep, setRunningNextStep] = useState(false)
   const [chatSubmitting, setChatSubmitting] = useState<'ask' | 'rethink' | null>(null)
+  const [strategicPlanRefreshToken, setStrategicPlanRefreshToken] = useState(0)
 
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [settings, setSettings] = useState<DisplaySettings>(() => ({
@@ -176,12 +177,18 @@ export default function App() {
 
     es.addEventListener('turn_updated', (ev) => {
       if (disposed) return
+      setStrategicPlanRefreshToken((n) => n + 1)
       try {
         const data = JSON.parse((ev as MessageEvent).data) as { turnNumber?: number }
         void refreshMatchAndTurn(data.turnNumber)
       } catch {
         void refreshMatchAndTurn()
       }
+    })
+
+    es.addEventListener('strategic_plan_updated', () => {
+      if (disposed) return
+      setStrategicPlanRefreshToken((n) => n + 1)
     })
 
     return () => {
@@ -472,6 +479,7 @@ export default function App() {
           turnNumbers={selectedTurn?.turnNumbers ?? []}
           agentStatus={agentStatus}
           liveStream={liveStream}
+          strategicPlanRefreshToken={strategicPlanRefreshToken}
           showToolPayloadsByDefault={settings.showToolPayloadsByDefault}
           compactRows={settings.compactRows}
           syncingTurn={syncingTurn}

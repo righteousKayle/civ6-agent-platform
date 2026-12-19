@@ -22,6 +22,22 @@ import { fetchLiveMapSnapshot } from './bridge/mcpClient.js'
 import { captureTrustedWorldState, persistObservation } from './domain/world.js'
 import { reviewedPlan } from './learning/planning.js'
 import { MAX_SAME_TURN_PHASES } from './agent/turnAdvisor.js'
+import {
+  applyPlanUpdatesToDoc,
+  buildTurnStrategicContext,
+  evaluateStrategicProgress,
+  extractPreviouslyCrisis,
+  generateStrategicPlan,
+  getLatestStrategicPlan,
+  saveStrategicPlanVersion,
+  shouldRefreshStrategicPlan,
+  updateStrategicPlanInPlace,
+  type StrategicPlanRecord,
+  type StrategicProgressSnapshot,
+} from './agent/strategicPlanner.js'
+import { mergeTurnContextUsage } from './agent/llmClient.js'
+import { frames } from './learning/review.js'
+import { defender } from './learning/policy.js'
 import { executeVerifiedAction, extractPlannedBaseline } from './execution/executor.js'
 
 export type AgentPhase =
@@ -239,6 +255,7 @@ async function loadMatchConfig(matchId: string) {
     thinking_intensity: string
     thinking_scope: string[]
     action_mode: 'auto' | 'manual' | 'advise_only'
+    enable_long_term_plan: boolean
   }>(`SELECT * FROM match_configs WHERE match_id = $1`, [matchId])
 
   const protocol = await frozenProtocol(matchId)
@@ -254,6 +271,7 @@ async function loadMatchConfig(matchId: string) {
     thinking_intensity: cfg?.thinking_intensity || 'standard',
     thinking_scope: cfg?.thinking_scope ?? ['tactical', 'economy', 'diplomacy', 'grand_strategy'],
     action_mode: (cfg?.action_mode || 'manual') as 'auto' | 'manual' | 'advise_only',
+    enable_long_term_plan: cfg?.enable_long_term_plan ?? true,
   }
 }
 
@@ -720,6 +738,139 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     : [])
   const strategyCandidates = selectStrategies(allStrategies, world, learning.memory)
 
+  // L1 Persistent Strategic Plan: deterministic progress sync + event/periodic refresh
+  let strategicPlanRecord: StrategicPlanRecord | null = null
+  let strategicProgress: StrategicProgressSnapshot | null = null
+  let strategicRefreshNote: {
+    version: number
+    trigger: string
+    detail: string
+    elapsedMs: number
+    phaseName: string
+    grandThesis: string
+  } | null = null
+  let strategicRefreshUsage = undefined as ReturnType<typeof mergeTurnContextUsage>
+
+  if (cfg.enable_long_term_plan) {
+    const branch = {
+      session: world.session,
+      player: world.player,
+      ruleset: world.ruleset,
+      maxTurn: world.turn,
+    }
+    strategicPlanRecord = await getLatestStrategicPlan(matchId, branch)
+    const guardCount = Object.values(world.units || {}).filter(defender).length
+    const isCrisis =
+      learning.memory.atRisk.length > 0 || (learning.memory.recentlyThreatened && guardCount <= 1)
+    const branchHistory = await frames(matchId, world)
+    const previouslyCrisis = extractPreviouslyCrisis(branchHistory, world)
+    const lastPlanReqRow = await queryOne<{ req: boolean }>(
+      `SELECT COALESCE((learning_json->>'requestStrategyRefresh')::boolean, false) AS req
+       FROM decision_plans
+       WHERE match_id = $1 AND session = $2 AND turn_number < $3
+       ORDER BY turn_number DESC, revision DESC
+       LIMIT 1`,
+      [matchId, world.session, world.turn],
+    )
+    const requestedByModel = Boolean(lastPlanReqRow?.req)
+
+    if (strategicPlanRecord) {
+      const evaluated = evaluateStrategicProgress(world, strategicPlanRecord.plan_json, {
+        victoryGoal: cfg.victory_goal,
+        crisis: isCrisis,
+        pantheonChosen: learning.memory.pantheonChosen,
+        previouslyCrisis,
+      })
+      strategicProgress = evaluated.progress
+      strategicPlanRecord = {
+        ...strategicPlanRecord,
+        plan_json: evaluated.updatedDoc,
+        progress_json: evaluated.progress,
+      }
+    }
+
+    const triggerCheck = shouldRefreshStrategicPlan({
+      world,
+      latestPlan: strategicPlanRecord,
+      progress: strategicProgress,
+      victoryGoal: cfg.victory_goal,
+      requestedByModel,
+    })
+
+    if (triggerCheck.shouldRefresh && triggerCheck.reason && !pauseFlags.has(matchId) && state.sameTurnPhases === 0) {
+      updateRuntime(matchId, {
+        running: true,
+        phase: 'thinking',
+        phaseDetail: `正在制定/刷新本局长期战略（${triggerCheck.detail}）...`,
+        turnNumber: payload.turnNumber,
+        actionMode: cfg.action_mode,
+        waitingForHuman: false,
+      })
+      try {
+        const generated = await generateStrategicPlan({
+          world,
+          inspect,
+          triggerReason: triggerCheck.reason,
+          triggerDetail: triggerCheck.detail,
+          config: {
+            victory_goal: cfg.victory_goal,
+            intent_style: cfg.intent_style,
+            hard_constraints: cfg.hard_constraints,
+          },
+          previousPlan: strategicPlanRecord,
+          previousProgress: strategicProgress,
+          commitments: learning.commitments,
+          sites: learning.sites,
+          userNote: userInstruction || undefined,
+        })
+        strategicRefreshUsage = generated.usage
+        if (generated.doc) {
+          const freshEval = evaluateStrategicProgress(world, generated.doc, {
+            victoryGoal: cfg.victory_goal,
+            crisis: isCrisis,
+            pantheonChosen: learning.memory.pantheonChosen,
+            previouslyCrisis,
+          })
+          strategicPlanRecord = await saveStrategicPlanVersion({
+            matchId,
+            session: world.session,
+            player: world.player,
+            ruleset: world.ruleset,
+            turnNumber: world.turn,
+            triggerReason: triggerCheck.reason,
+            victoryGoal: cfg.victory_goal,
+            plan: freshEval.updatedDoc,
+            progress: freshEval.progress,
+          })
+          strategicProgress = freshEval.progress
+          strategicRefreshNote = {
+            version: strategicPlanRecord.version,
+            trigger: triggerCheck.reason,
+            detail: triggerCheck.detail,
+            elapsedMs: generated.elapsedMs,
+            phaseName: freshEval.updatedDoc.phase_name,
+            grandThesis: freshEval.updatedDoc.grand_thesis,
+          }
+          broadcastMatchEvent(matchId, 'strategic_plan_updated', {
+            version: strategicPlanRecord.version,
+            turnNumber: world.turn,
+          })
+        }
+      } catch (err) {
+        console.error('[strategic-plan] refresh failed, falling back to prior plan:', err)
+      }
+    } else if (strategicPlanRecord && strategicProgress) {
+      await updateStrategicPlanInPlace(strategicPlanRecord.id, {
+        plan: strategicPlanRecord.plan_json,
+        progress: strategicProgress,
+      })
+    }
+  }
+  const strategicContextForTurn =
+    strategicPlanRecord && strategicProgress
+      ? buildTurnStrategicContext(strategicPlanRecord, strategicProgress)
+      : null
+
   updateLiveStream(matchId, {
     active: true,
     kind: 'plan',
@@ -826,6 +977,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
         cities: payload.cities,
         config: cfg,
         strategies: strategyCandidates,
+        strategicPlan: strategicContextForTurn,
         userInstruction: userInstruction || undefined,
         sameTurnContext,
         onDelta: (ev) => {
@@ -890,6 +1042,42 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   const reportedLessonIds = [...new Set(plannedSteps.flatMap((step) => step.lesson_ids ?? []))]
   const appliedLessons = learning.selectedLessons.filter((lesson) => reportedLessonIds.includes(lesson.id))
   const strategyIds = advice.strategy_selection?.ids ?? []
+
+  // Apply turn-level lightweight plan_updates (pause/resume/complete/abandon/reservation) onto active strategic plan
+  if (strategicPlanRecord && advice.plan_updates?.length) {
+    const applied = applyPlanUpdatesToDoc(
+      strategicPlanRecord.plan_json,
+      advice.plan_updates,
+      world.turn,
+      strategicPlanRecord.locked_by_user,
+    )
+    if (applied.changed) {
+      const guardCount = Object.values(world.units || {}).filter(defender).length
+      const isCrisis =
+        learning.memory.atRisk.length > 0 || (learning.memory.recentlyThreatened && guardCount <= 1)
+      const reEvaluated = evaluateStrategicProgress(world, applied.doc, {
+        victoryGoal: cfg.victory_goal,
+        crisis: isCrisis,
+        pantheonChosen: learning.memory.pantheonChosen,
+      })
+      strategicPlanRecord =
+        (await updateStrategicPlanInPlace(strategicPlanRecord.id, {
+          plan: reEvaluated.updatedDoc,
+          progress: reEvaluated.progress,
+        })) ?? {
+          ...strategicPlanRecord,
+          plan_json: reEvaluated.updatedDoc,
+          progress_json: reEvaluated.progress,
+        }
+      strategicProgress = reEvaluated.progress
+      broadcastMatchEvent(matchId, 'strategic_plan_updated', {
+        version: strategicPlanRecord.version,
+        turnNumber: world.turn,
+      })
+    }
+  }
+
+  const combinedContextUsage = mergeTurnContextUsage(strategicRefreshUsage, advice.context_usage)
   const trace = {
     version: VERSION,
     protocolKey: protocol?.pairing_key,
@@ -899,6 +1087,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     lessonSnapshot: learning.selectedLessons,
     monitoredDomains: advice.monitored_domains ?? [],
     commitments: advice.commitments ?? [],
+    planUpdates: advice.plan_updates ?? [],
+    requestStrategyRefresh: Boolean(advice.request_strategy_refresh),
+    strategicPlanId: strategicPlanRecord?.id ?? null,
+    strategicPlanVersion: strategicPlanRecord?.version ?? null,
     memory: learning.memory,
     lessons: learning.lessons,
     providedLessons: learning.selectedLessons.map((l) => l.id),
@@ -907,7 +1099,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     strategies: strategyIds,
     strategy_selection: advice.strategy_selection ?? null,
     duration: advice.elapsed_ms,
-    context_usage: advice.context_usage || null,
+    context_usage: combinedContextUsage || null,
     feedback,
     warnings,
   }
@@ -990,6 +1182,20 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
             },
           },
         ]
+
+  if (strategicRefreshNote) {
+    chain.push({
+      id: `strategic-${planId}`,
+      role: 'tool_call',
+      tool_name: 'refresh_strategic_plan',
+      status: 'ok',
+      summary: `已更新本局长期战略 v${strategicRefreshNote.version}（${strategicRefreshNote.phaseName} · ${(strategicRefreshNote.elapsedMs / 1000).toFixed(1)}s）— ${strategicRefreshNote.detail}`,
+      payload: {
+        ...strategicRefreshNote,
+        plan: strategicPlanRecord?.plan_json ?? null,
+      },
+    })
+  }
 
   chain.push({
     id: 'learning-' + planId,
@@ -1093,6 +1299,62 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     },
   })
 
+  const displayPlans: Array<{
+    id: string
+    title: string
+    status: string
+    progress: string
+    reservation: string
+    next_step: string
+  }> = []
+  // Keep urgent live blockers first (dialogue / pantheon)
+  for (const p of payload.plans) {
+    if (p.id === 'plan-dialogue' || p.id === 'plan-pantheon') displayPlans.push(p)
+  }
+  if (strategicPlanRecord && strategicProgress) {
+    const doc = strategicPlanRecord.plan_json
+    displayPlans.push({
+      id: `splan-v${strategicPlanRecord.version}`,
+      title: `长期战略 v${strategicPlanRecord.version} · ${doc.phase_name}`,
+      status: strategicProgress.crisis ? 'paused' : 'in_progress',
+      progress: `T${doc.horizon_turns[0]}–T${doc.horizon_turns[1]} · 里程碑 ${strategicProgress.counts.completed}/${doc.milestones.length}`,
+      reservation:
+        strategicProgress.reservations.filter((r) => !r.expired).map((r) => `${r.resource}:${r.amount}`).join(' / ') ||
+        '无资源预留',
+      next_step: doc.grand_thesis,
+    })
+    for (const ms of strategicProgress.milestones.filter((m) => m.status === 'active' || m.status === 'paused').slice(0, 3)) {
+      displayPlans.push({
+        id: `ms-${ms.id}`,
+        title: ms.title,
+        status: ms.status === 'paused' || ms.temporarily_deferred_by_crisis ? 'paused' : 'in_progress',
+        progress:
+          ms.current_value != null && ms.target_value != null
+            ? `${ms.current_value}/${ms.target_value} · 距T${ms.due_turn}${ms.turns_remaining >= 0 ? `剩${ms.turns_remaining}T` : `逾期${-ms.turns_remaining}T`}`
+            : `目标 T${ms.due_turn}`,
+        reservation: ms.temporarily_deferred_by_crisis
+          ? '危机暂缓'
+          : ms.pause_reason || '持续推进',
+        next_step: ms.resume_condition || `围绕「${doc.phase_name}」按期完成`,
+      })
+    }
+  }
+  for (const c of (learning.commitments?.active || []).slice(0, 2)) {
+    displayPlans.push({
+      id: c.id,
+      title: `承诺 · ${c.action_code}`,
+      status: c.status === 'paused' ? 'paused' : 'in_progress',
+      progress: `T${c.created_turn}→T${c.due_turn}（剩${c.turns_remaining}T）`,
+      reservation: c.stale_reason || JSON.stringify(c.parameters),
+      next_step: c.resume_condition || '到期前确认执行或显式取消',
+    })
+  }
+  for (const p of payload.plans) {
+    if (p.id !== 'plan-dialogue' && p.id !== 'plan-pantheon' && displayPlans.length < 8) {
+      displayPlans.push(p)
+    }
+  }
+
   await pool.query(
     `INSERT INTO match_turns (
        match_id, turn_number, status, summary, action_mode_used, thinking_duration_ms,
@@ -1129,11 +1391,11 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       JSON.stringify(payload.units),
       JSON.stringify(payload.cities),
       JSON.stringify(payload.factions),
-      JSON.stringify(payload.plans),
+      JSON.stringify(displayPlans),
       JSON.stringify(chain),
       JSON.stringify(combinedTurnActions),
       JSON.stringify(mapPayload),
-      JSON.stringify(advice.context_usage || {}),
+      JSON.stringify(combinedContextUsage || {}),
     ]
   )
 

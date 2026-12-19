@@ -383,3 +383,25 @@ ALTER TABLE learned_lessons ADD COLUMN IF NOT EXISTS failure_condition TEXT NOT 
 ALTER TABLE learned_lessons ADD COLUMN IF NOT EXISTS counter_examples_json JSONB NOT NULL DEFAULT '[]'::jsonb;
 
 ALTER TABLE experiment_protocols ADD COLUMN IF NOT EXISTS knowledge_fingerprint TEXT NOT NULL DEFAULT '';
+
+-- V2 Persistent long-term strategic plans (strictly branch-isolated by session/player/ruleset/turn)
+ALTER TABLE match_configs ADD COLUMN IF NOT EXISTS enable_long_term_plan BOOLEAN NOT NULL DEFAULT TRUE;
+
+CREATE TABLE IF NOT EXISTS match_strategic_plans (
+  id TEXT PRIMARY KEY,
+  match_id TEXT NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+  session TEXT NOT NULL,
+  player INT NOT NULL DEFAULT 0,
+  ruleset TEXT NOT NULL DEFAULT 'RULESET_EXPANSION_2',
+  turn_number INT NOT NULL,
+  version INT NOT NULL DEFAULT 1,
+  trigger_reason TEXT NOT NULL DEFAULT 'initial',
+  victory_goal TEXT NOT NULL DEFAULT '',
+  locked_by_user BOOLEAN NOT NULL DEFAULT FALSE,
+  plan_json JSONB NOT NULL,
+  progress_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (match_id, session, player, ruleset, version)
+);
+CREATE INDEX IF NOT EXISTS idx_strategic_plans_branch_turn
+  ON match_strategic_plans(match_id, session, player, ruleset, turn_number DESC, version DESC);

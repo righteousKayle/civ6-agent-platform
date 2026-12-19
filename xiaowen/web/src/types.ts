@@ -48,6 +48,7 @@ export interface MatchConfig {
   thinking_intensity: 'fast' | 'standard' | 'deep'
   thinking_scope: string[]
   action_mode: 'auto' | 'manual' | 'advise_only'
+  enable_long_term_plan?: boolean
   updated_at?: string
 }
 
@@ -472,6 +473,9 @@ export interface MatchTurn {
   lesson_loaded_count?: number
   lesson_applied_count?: number
   knowledge_loaded_count?: number
+  strategic_plan_version?: number | null
+  strategic_phase_name?: string | null
+  strategic_grand_thesis?: string | null
   created_at: string
 }
 
@@ -526,4 +530,137 @@ export interface LiveStreamSnapshot {
   reasoning: string
   content: string
   elapsedMs: number
+}
+
+export interface StrategicMilestone {
+  id: string
+  title: string
+  due_turn: number
+  status: 'active' | 'paused' | 'completed' | 'abandoned'
+  metric_check?: { kind: string; target: number | string }
+  achieved_turn?: number
+  pause_reason?: string
+  resume_condition?: string
+  abandon_reason?: string
+}
+
+export interface StrategicMilestoneProgress {
+  id: string
+  title: string
+  status: 'active' | 'paused' | 'completed' | 'abandoned'
+  due_turn: number
+  turns_remaining: number
+  current_value: number | string | null
+  target_value: number | string | null
+  met: boolean
+  overdue: boolean
+  temporarily_deferred_by_crisis: boolean
+  pause_reason?: string
+  resume_condition?: string
+  achieved_turn?: number
+}
+
+export interface StrategicReservationStatus {
+  id: string
+  resource: 'gold' | 'faith' | 'iron' | 'horses' | 'builder_charge'
+  amount: number
+  purpose: string
+  until_turn: number
+  current_balance: number | null
+  free_balance: number | null
+  shortfall: number | null
+  expired: boolean
+}
+
+export interface StrategicPlanDoc {
+  phase_name: string
+  horizon_turns: [number, number]
+  grand_thesis: string
+  milestones: StrategicMilestone[]
+  tech_focus: Array<{ code: string; reason: string; eureka_plan?: string }>
+  civic_focus: Array<{ code: string; reason: string; inspiration_plan?: string }>
+  city_roles: Array<{ city_id: number; city_name: string; role: string; next_projects: string[] }>
+  diplomacy_stance: Array<{
+    target_player?: number
+    civ_name: string
+    stance: 'ally' | 'peace_trade' | 'cautious' | 'prepare_war' | 'at_war'
+    note: string
+  }>
+  resource_reservations: Array<{
+    id: string
+    resource: 'gold' | 'faith' | 'iron' | 'horses' | 'builder_charge'
+    amount: number
+    purpose: string
+    until_turn: number
+  }>
+  revision_reason: string
+}
+
+export interface StrategicProgressSnapshot {
+  evaluated_turn: number
+  city_count: number
+  era: number | null
+  war_civ_ids: number[]
+  crisis: boolean
+  milestones: StrategicMilestoneProgress[]
+  reservations: StrategicReservationStatus[]
+  resumable_after_crisis: Array<{ id: string; title: string; reason?: string; resume_condition?: string }>
+  counts: {
+    active: number
+    paused: number
+    completed: number
+    abandoned: number
+    overdue_active: number
+  }
+}
+
+export interface StrategicPlanRecord {
+  id: string
+  match_id: string
+  session: string
+  player: number
+  ruleset: string
+  turn_number: number
+  version: number
+  trigger_reason: string
+  victory_goal: string
+  locked_by_user: boolean
+  plan_json: StrategicPlanDoc
+  progress_json: Partial<StrategicProgressSnapshot>
+  created_at: string
+}
+
+export interface ReconciledCommitmentItem {
+  id: string
+  action_code: string
+  parameters: Record<string, string | number>
+  due_turn: number
+  created_turn: number
+  turns_remaining: number
+  status: 'pending' | 'paused'
+  pause_reason?: string
+  resume_condition?: string
+  stale_reason?: string
+}
+
+export interface StrategicPlanResponse {
+  enabled: boolean
+  turn_scoped?: number | null
+  latest_version?: number | null
+  current: StrategicPlanRecord | null
+  history: StrategicPlanRecord[]
+  commitments?: {
+    active: ReconciledCommitmentItem[]
+    recently_overdue: Array<{
+      id: string
+      action_code: string
+      parameters: Record<string, string | number>
+      due_turn: number
+      created_turn: number
+      turns_overdue: number
+      stale_reason?: string
+    }>
+    recently_fulfilled_count: number
+  } | null
+  elapsed_ms?: number
 }

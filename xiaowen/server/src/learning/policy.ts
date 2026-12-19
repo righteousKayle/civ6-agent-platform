@@ -46,6 +46,7 @@ export type Frame = {
   actionMode?: string
   monitoredDomains?: import("./monitoring.js").MonitorDomain[]
   commitments?: import("./monitoring.js").Commitment[]
+  planUpdates?: import("./monitoring.js").PlanUpdate[]
   protocolKey?: string
   protocolModel?: string
   parseFailed?: boolean

@@ -341,7 +341,36 @@ export type MatchLearningPayload = {
   limit: number | null
   turns: TurnRecord[]
   rollups?:TurnEvaluation[]
-  monitoring?:{domains:Array<{domain:string;available:number;reported:number}>;commitments:Array<{action_code:string;parameters:Record<string,unknown>;turn:number;due_turn:number;status:string}>;fulfilled:number;overdue:number;pending:number;fulfillmentRate:number|null}
+  monitoring?: {
+    domains: Array<{ domain: string; available: number; reported: number }>
+    commitments: Array<{
+      id?: string
+      action_code: string
+      parameters: Record<string, unknown>
+      turn: number
+      due_turn: number
+      status: string
+      cancel_reason?: string
+    }>
+    fulfilled: number
+    cancelled?: number
+    overdue: number
+    pending: number
+    fulfillmentRate: number | null
+    strictFulfillmentRate?: number | null
+    productionChurn?: {
+      count: number
+      events: Array<{ turn: number; city_id: number; from_item: string; to_item: string; detail: string }>
+    }
+  }
+  strategicMilestones?: {
+    version: number
+    turn_number: number
+    phase_name: string
+    grand_thesis: string
+    locked_by_user: boolean
+    counts: { active: number; paused: number; completed: number; abandoned: number; overdue_active: number }
+  } | null
   evaluatorVersion?:string
   appliedSummary?: {
     totalApplications: number

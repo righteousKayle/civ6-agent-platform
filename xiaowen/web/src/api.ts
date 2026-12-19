@@ -4,6 +4,7 @@ import type {
   MatchSummary,
   MatchTurn,
   OverviewResponse,
+  StrategicPlanResponse,
   StrategyItem,
   WikiEntry,
 } from './types'
@@ -130,6 +131,35 @@ export const api = {
         body: JSON.stringify(config),
       }
     ),
+
+  getStrategicPlan: (matchId: string, turnNumber?: number) => {
+    const qs = typeof turnNumber === 'number' ? `?turn=${encodeURIComponent(String(turnNumber))}` : ''
+    return request<StrategicPlanResponse>(`/api/matches/${encodeURIComponent(matchId)}/strategic-plan${qs}`)
+  },
+
+  refreshStrategicPlan: (matchId: string, userNote?: string) =>
+    request<StrategicPlanResponse>(
+      `/api/matches/${encodeURIComponent(matchId)}/strategic-plan/refresh`,
+      {
+        method: 'POST',
+        body: JSON.stringify(userNote ? { user_note: userNote } : {}),
+      }
+    ),
+
+  patchStrategicPlan: (
+    matchId: string,
+    payload: {
+      plan_id?: string
+      locked_by_user?: boolean
+      phase_name?: string
+      grand_thesis?: string
+      plan_updates?: Array<Record<string, unknown>>
+    }
+  ) =>
+    request<StrategicPlanResponse>(`/api/matches/${encodeURIComponent(matchId)}/strategic-plan`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
 
   getTurnDetail: (matchId: string, turnNumber: number) =>
     request<{ turn: MatchTurn; turn_numbers: number[] }>(

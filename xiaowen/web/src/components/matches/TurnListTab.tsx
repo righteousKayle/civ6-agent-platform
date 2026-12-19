@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
-import { ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, ShieldAlert, Sparkles } from 'lucide-react'
+import { ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, Compass, ShieldAlert, Sparkles } from 'lucide-react'
 import { ACTION_MODE_LABEL, TURN_STATUS_LABEL } from '../../content'
 import { formatContextPct, formatDurationMs, formatTokenCount } from '../../lib/chart'
 import type { MatchTurn, TurnContextUsage } from '../../types'
@@ -163,6 +163,15 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
                           <span className="text-[14px] font-medium text-text group-hover:text-lime transition-colors">
                             {t.summary}
                           </span>
+                          {t.strategic_phase_name && (
+                            <span
+                              title={t.strategic_grand_thesis || t.strategic_phase_name}
+                              className="inline-flex items-center gap-1 rounded-full border border-lime/30 bg-[rgba(198,255,61,0.08)] px-2 py-0.5 text-[10.5px] font-medium text-lime"
+                            >
+                              <Compass className="h-2.5 w-2.5 shrink-0" />
+                              v{t.strategic_plan_version ?? 1} · {t.strategic_phase_name}
+                            </span>
+                          )}
                           {isHighAlert && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-[rgba(255,181,71,0.14)] px-2 py-0.5 font-mono text-[11px] text-amber">
                               <ShieldAlert className="h-3 w-3" />

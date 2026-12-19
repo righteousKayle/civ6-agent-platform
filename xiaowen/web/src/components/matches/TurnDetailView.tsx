@@ -7,14 +7,17 @@ import { AgentStatusBanner } from './AgentStatusBanner'
 import { ResourcePanel } from './ResourcePanel'
 import { StrategicMapPanel, type MapFocusRequest } from './StrategicMapPanel'
 import { ThinkingChainPanel } from './ThinkingChainPanel'
+import { TurnStrategicPlanCard } from './TurnStrategicPlanCard'
 
 interface TurnDetailViewProps {
   match: MatchSummary
+  victoryGoal?: string
   turn: MatchTurn
   turnNumbers: number[]
   modelPreset?: string
   agentStatus: AgentRuntimeStatus | null
   liveStream: LiveStreamSnapshot | null
+  strategicPlanRefreshToken?: number
   showToolPayloadsByDefault: boolean
   syncingTurn: boolean
   thinkingTurn: boolean
@@ -33,11 +36,13 @@ interface TurnDetailViewProps {
 
 export function TurnDetailView({
   match,
+  victoryGoal,
   turn,
   turnNumbers,
   modelPreset,
   agentStatus,
   liveStream,
+  strategicPlanRefreshToken,
   showToolPayloadsByDefault,
   syncingTurn,
   thinkingTurn,
@@ -163,6 +168,16 @@ export function TurnDetailView({
         focusRequest={mapFocus}
         onSyncTurn={onSyncTurn}
         onCollapsedChange={setMapCollapsed}
+      />
+
+      {/* Per-Turn Active Long-Term Strategic Plan */}
+      <TurnStrategicPlanCard
+        matchId={match.id}
+        matchStatus={match.status}
+        turnNumber={turn.turn_number}
+        isLatestTurn={nextTurn === null}
+        victoryGoal={victoryGoal}
+        refreshToken={strategicPlanRefreshToken}
       />
 
       {/* Mobile Pane Switcher */}

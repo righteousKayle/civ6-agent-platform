@@ -1,6 +1,7 @@
 import { winPredictionReadiness } from "../learning/winPrediction.js"
 import { monitoringReport } from "../learning/monitoring.js"
 import { configureExperiment, compareFrozenExperiments } from "../learning/experimentProtocol.js"
+import { listStrategicPlanHistory, summarizeStrategicMilestonesFromRecords } from "../agent/strategicPlanner.js"
 import type http from 'node:http'
 import { CONFIG } from '../config.js'
 import { pool, queryAll, queryOne } from '../db.js'
@@ -346,6 +347,7 @@ export async function handleLearningRoutes(req: http.IncomingMessage, res: http.
       turns: turnRecords,
       rollups: aggregateTurnEvaluations(evaluations),
       monitoring: monitoringReport(rows),
+      strategicMilestones: summarizeStrategicMilestonesFromRecords(await listStrategicPlanHistory(id)),
       evaluatorVersion: EVALUATOR_VERSION,
       appliedSummary,
       dynamicLessons,

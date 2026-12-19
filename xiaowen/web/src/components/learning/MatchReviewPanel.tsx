@@ -214,11 +214,45 @@ export function MatchReviewPanel({
 
       {data?.monitoring && (
         <div className={panelCls + ' space-y-2'}>
-          <h3 className="text-sm font-medium">局势监测与十回合承诺</h3>
-          <p className="text-xs text-muted">监测字段为模型自报检查 / 有数据回合，承诺仅按已确认游戏动作结算。</p>
-          <div className="flex flex-wrap gap-2 text-xs">{data.monitoring.domains.map(d=><span key={d.domain}>{({cities:'城市',victory:'胜利',military:'军事',economy:'经济',technology:'科技',diplomacy:'外交'} as Record<string,string>)[d.domain]} {d.reported}/{d.available}</span>)}</div>
-          <p className="text-xs">已兑现 {data.monitoring.fulfilled} · 逾期 {data.monitoring.overdue} · 待验证 {data.monitoring.pending} · 兑现率 {data.monitoring.fulfillmentRate==null?'—':Math.round(data.monitoring.fulfillmentRate*100)+'%'}</p>
-          <div className="max-h-40 overflow-auto text-xs text-muted">{data.monitoring.commitments.map((c,i)=><div key={i}>T{c.turn}→T{c.due_turn} {c.action_code} {JSON.stringify(c.parameters)} · {({fulfilled:'已兑现',overdue:'逾期',pending:'待验证'} as Record<string,string>)[c.status]}</div>)}</div>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-medium">局势监测、十回合承诺与计划连续性</h3>
+            {data.strategicMilestones && (
+              <span className="rounded-full border border-lime/35 bg-lime/10 px-2.5 py-0.5 text-[11px] text-lime">
+                战略 v{data.strategicMilestones.version} · {data.strategicMilestones.phase_name} · 里程碑完成{' '}
+                {data.strategicMilestones.counts.completed}/{data.strategicMilestones.counts.completed + data.strategicMilestones.counts.active + data.strategicMilestones.counts.paused + data.strategicMilestones.counts.abandoned}
+              </span>
+            )}
+          </div>
+          <p className="text-xs text-muted">
+            监测字段为模型自报检查 / 有数据回合，承诺仅按已确认游戏动作结算（含合理取消与计划摇摆检测）。
+          </p>
+          <div className="flex flex-wrap gap-2 text-xs">
+            {data.monitoring.domains.map((d) => (
+              <span key={d.domain}>
+                {({ cities: '城市', victory: '胜利', military: '军事', economy: '经济', technology: '科技', diplomacy: '外交' } as Record<string, string>)[d.domain]}{' '}
+                {d.reported}/{d.available}
+              </span>
+            ))}
+          </div>
+          <p className="text-xs">
+            已兑现 {data.monitoring.fulfilled} · 合理取消 {data.monitoring.cancelled ?? 0} · 逾期{' '}
+            {data.monitoring.overdue} · 待验证 {data.monitoring.pending} · 有效兑现率{' '}
+            {data.monitoring.fulfillmentRate == null ? '—' : Math.round(data.monitoring.fulfillmentRate * 100) + '%'}
+            {data.monitoring.productionChurn != null && (
+              <>
+                {' '}· 无危机切产摇摆 <span className={data.monitoring.productionChurn.count > 0 ? 'text-amber' : 'text-lime'}>{data.monitoring.productionChurn.count} 次</span>
+              </>
+            )}
+          </p>
+          <div className="max-h-40 overflow-auto text-xs text-muted">
+            {data.monitoring.commitments.map((c, i) => (
+              <div key={c.id || i}>
+                T{c.turn}→T{c.due_turn} {c.action_code} {JSON.stringify(c.parameters)} ·{' '}
+                {({ fulfilled: '已兑现', cancelled: '已合理取消', overdue: '逾期', pending: '待验证' } as Record<string, string>)[c.status] || c.status}
+                {c.cancel_reason ? `（${c.cancel_reason}）` : ''}
+              </div>
+            ))}
+          </div>
         </div>
       )}
       {data && (

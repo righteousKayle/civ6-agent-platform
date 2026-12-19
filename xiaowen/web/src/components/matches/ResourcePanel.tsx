@@ -313,15 +313,31 @@ function CityCompactTile({
 }
 
 function PlanCompactTile({ plan }: { plan: TurnPlan }) {
+  const isPaused = plan.status === 'paused'
+  const isStrategicRoot = plan.id.startsWith('splan-')
   return (
     <HoverTooltip
-      width={260}
+      width={280}
       trigger={
-        <div className="flex min-w-[136px] max-w-[200px] cursor-default flex-col justify-between rounded-[10px] border border-line bg-ink/75 px-2.5 py-2 transition-colors hover:border-lime/60">
+        <div
+          className={`flex min-w-[144px] max-w-[230px] cursor-default flex-col justify-between rounded-[10px] border px-2.5 py-2 transition-colors ${
+            isPaused
+              ? 'border-[rgba(255,181,71,0.45)] bg-[rgba(255,181,71,0.06)] hover:border-amber'
+              : isStrategicRoot
+              ? 'border-lime/50 bg-[rgba(198,255,61,0.07)] hover:border-lime'
+              : 'border-line bg-ink/75 hover:border-lime/60'
+          }`}
+        >
           <div className="flex items-center justify-between gap-1.5">
             <span className="truncate text-[12px] font-semibold text-text">{plan.title}</span>
-            <span className="shrink-0 rounded-full bg-[rgba(198,255,61,0.12)] px-1.5 py-0.5 font-mono text-[10px] text-lime num">
-              {plan.progress}
+            <span
+              className={`shrink-0 rounded-full px-1.5 py-0.5 font-mono text-[10px] num ${
+                isPaused
+                  ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                  : 'bg-[rgba(198,255,61,0.12)] text-lime'
+              }`}
+            >
+              {isPaused ? '暂停' : plan.progress}
             </span>
           </div>
           <div className="mt-1 truncate text-[10px] text-faint">{plan.next_step}</div>
@@ -331,7 +347,13 @@ function PlanCompactTile({ plan }: { plan: TurnPlan }) {
         <>
           <div className="flex items-center justify-between gap-2">
             <span className="text-[13px] font-semibold text-text">{plan.title}</span>
-            <span className="rounded-full bg-[rgba(198,255,61,0.12)] px-2 py-0.5 font-mono text-[10px] text-lime num">
+            <span
+              className={`rounded-full px-2 py-0.5 font-mono text-[10px] num ${
+                isPaused
+                  ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                  : 'bg-[rgba(198,255,61,0.12)] text-lime'
+              }`}
+            >
               {plan.progress}
             </span>
           </div>

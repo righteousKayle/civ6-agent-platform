@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { ArrowLeft, Brain, ListOrdered, RefreshCw, Settings2, Trash2 } from 'lucide-react'
+import { ArrowLeft, Brain, Compass, ListOrdered, RefreshCw, Settings2, Trash2 } from 'lucide-react'
 import { RULESET_LABEL } from '../../content'
 import type { AgentRuntimeStatus, LiveStreamSnapshot, MatchConfig, MatchSummary, MatchTurn, StrategyItem } from '../../types'
 import { SegmentedControl } from '../SegmentedControl'
 import { AgentStatusBanner } from './AgentStatusBanner'
 import { MatchConfigTab } from './MatchConfigTab'
+import { StrategicPlanTab } from './StrategicPlanTab'
 import { TurnListTab } from './TurnListTab'
 import { TurnDetailView } from './TurnDetailView'
 
@@ -18,6 +19,7 @@ interface MatchDetailViewProps {
   turnNumbers: number[]
   agentStatus: AgentRuntimeStatus | null
   liveStream: LiveStreamSnapshot | null
+  strategicPlanRefreshToken?: number
   showToolPayloadsByDefault: boolean
   compactRows: boolean
   syncingTurn: boolean
@@ -48,6 +50,7 @@ export function MatchDetailView({
   turnNumbers,
   agentStatus,
   liveStream,
+  strategicPlanRefreshToken,
   showToolPayloadsByDefault,
   compactRows,
   syncingTurn,
@@ -67,17 +70,19 @@ export function MatchDetailView({
   onSwitchActionMode,
   onDeleteMatch,
 }: MatchDetailViewProps) {
-  const [tab, setTab] = useState<'turns' | 'config'>('turns')
+  const [tab, setTab] = useState<'turns' | 'strategy' | 'config'>('turns')
 
   if (selectedTurn) {
     return (
       <TurnDetailView
         match={match}
+        victoryGoal={config.victory_goal}
         turn={selectedTurn}
         turnNumbers={turnNumbers}
         modelPreset={modelPreset}
         agentStatus={agentStatus}
         liveStream={liveStream}
+        strategicPlanRefreshToken={strategicPlanRefreshToken}
         showToolPayloadsByDefault={showToolPayloadsByDefault}
         syncingTurn={syncingTurn}
         thinkingTurn={thinkingTurn}
@@ -172,6 +177,7 @@ export function MatchDetailView({
             ariaLabel="对局详情视图切换"
             options={[
               { id: 'turns', label: '回合查看' },
+              { id: 'strategy', label: '长期战略' },
               { id: 'config', label: '对局配置' },
             ]}
           />
@@ -204,6 +210,11 @@ export function MatchDetailView({
             <ListOrdered className="h-3.5 w-3.5 text-lime" />
             <span>进行中的查看界面：每行对应一个回合，点击查看资源属性与 Agent 思考链路</span>
           </>
+        ) : tab === 'strategy' ? (
+          <>
+            <Compass className="h-3.5 w-3.5 text-lime" />
+            <span>长期战略档案：查看跨回合阶段目标、里程碑自动核验、资源预留与十回合承诺回流，支持锁定与手动重算</span>
+          </>
         ) : (
           <>
             <Settings2 className="h-3.5 w-3.5 text-lime" />
@@ -217,6 +228,16 @@ export function MatchDetailView({
       {tab === 'config' ? (
         <div className="md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
           <MatchConfigTab config={config} strategies={strategies} modelPreset={modelPreset} onSave={onSaveConfig} />
+        </div>
+      ) : tab === 'strategy' ? (
+        <div className="md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
+          <StrategicPlanTab
+            matchId={match.id}
+            matchStatus={match.status}
+            currentTurn={match.current_turn}
+            victoryGoal={config.victory_goal}
+            refreshToken={strategicPlanRefreshToken}
+          />
         </div>
       ) : (
         <div className="md:flex-1 md:min-h-0 md:flex md:flex-col md:overflow-hidden">
