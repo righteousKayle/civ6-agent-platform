@@ -740,6 +740,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
          AND parameters_json->>'unit_id' ~ '^[0-9]+$'`,
       [matchId, world.session, world.turn]
     )
+    // Only treat rejections that happened after the latest confirmed action as active blockers;
+    // once a confirmed action changes game state, previously blocked prerequisites may now succeed.
     const blockedRows = await queryAll<{
       action_code: string
       parameters_json: Record<string, unknown>
@@ -748,7 +750,14 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       `SELECT DISTINCT action_code, parameters_json, submit_detail
        FROM action_executions
        WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
-         AND status = 'blocked'`,
+         AND status = 'blocked'
+         AND updated_at > COALESCE((
+           SELECT MAX(updated_at)
+           FROM action_executions
+           WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
+             AND status = 'confirmed'
+             AND action_code <> 'end_turn'
+         ), '-infinity'::timestamptz)`,
       [matchId, world.session, world.turn]
     )
     const blockedActions = blockedRows.map((b) => ({
