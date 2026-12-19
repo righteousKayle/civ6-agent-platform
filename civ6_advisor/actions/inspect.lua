@@ -28,6 +28,36 @@ local function inspect()
         table.insert(units, table.concat({unit:GetID(), row.UnitType, unit:GetX(), unit:GetY(),
             unit:GetMovesRemaining(), unit:GetDamage(), activity}, ","))
     end
+    local function queueItemStats(queue, row, kind)
+        local cost, prog = "", ""
+        if not queue or not row then return cost, prog end
+        local function numOf(fn, ...)
+            if type(fn) ~= "function" then return "" end
+            local ok, v = pcall(fn, ...)
+            if ok and type(v) == "number" and v == v and v >= 0 and v < math.huge then
+                return tostring(math.floor(v * 100 + 0.5) / 100)
+            end
+            return ""
+        end
+        local costMethod = kind == "unit" and "GetUnitCost"
+            or kind == "building" and "GetBuildingCost"
+            or kind == "district" and "GetDistrictCost"
+            or kind == "project" and "GetProjectCost"
+            or nil
+        local progMethod = kind == "unit" and "GetUnitProgress"
+            or kind == "building" and "GetBuildingProgress"
+            or kind == "district" and "GetDistrictProgress"
+            or kind == "project" and "GetProjectProgress"
+            or nil
+        if costMethod and row.Index ~= nil then cost = numOf(queue[costMethod], queue, row.Index) end
+        if cost == "" and costMethod and row.Hash ~= nil then cost = numOf(queue[costMethod], queue, row.Hash) end
+        if cost == "" and row.Hash ~= nil then cost = numOf(queue.GetProductionCost, queue, row.Hash) end
+        if progMethod and row.Index ~= nil then prog = numOf(queue[progMethod], queue, row.Index) end
+        if prog == "" and progMethod and row.Hash ~= nil then prog = numOf(queue[progMethod], queue, row.Hash) end
+        if prog == "" and progMethod then prog = numOf(queue[progMethod], queue) end
+        if prog == "" and row.Hash ~= nil then prog = numOf(queue.GetProductionProgress, queue, row.Hash) end
+        return cost, prog
+    end
     for _, city in player:GetCities():Members() do
         local queue = city:GetBuildQueue()
         local current = queue:GetCurrentProductionTypeHash() or 0
@@ -38,9 +68,9 @@ local function inspect()
             current, itemType}, ","))
         local candidates = {city:GetID()}
         for _, pair in ipairs({
-            {GameInfo.Units, "UnitType", "PARAM_UNIT_TYPE"},
-            {GameInfo.Buildings, "BuildingType", "PARAM_BUILDING_TYPE"},
-            {GameInfo.Projects, "ProjectType", "PARAM_PROJECT_TYPE"},
+            {GameInfo.Units, "UnitType", "PARAM_UNIT_TYPE", "unit"},
+            {GameInfo.Buildings, "BuildingType", "PARAM_BUILDING_TYPE", "building"},
+            {GameInfo.Projects, "ProjectType", "PARAM_PROJECT_TYPE", "project"},
         }) do
             local paramKey = CityOperationTypes and CityOperationTypes[pair[3]]
             for row in pair[1]() do
@@ -55,12 +85,11 @@ local function inspect()
                         table.insert(candidates, row[pair[2]])
                         -- Preserve costs only for operations already proven legal by the existing checks.
                         pcall(function()
-                            local function measure(method)
-                                local ok, val = pcall(queue[method], queue, row.Hash)
-                                return ok and type(val) == "number" and val >= 0 and val < math.huge and tostring(val) or ""
-                            end
+                            local okT, turnsVal = pcall(queue.GetTurnsLeft, queue, row.Hash)
+                            local turnsStr = okT and type(turnsVal) == "number" and turnsVal >= 0 and turnsVal < math.huge and tostring(turnsVal) or ""
+                            local costStr, progStr = queueItemStats(queue, row, pair[4])
                             table.insert(buildOptionRows, table.concat({city:GetID(), row[pair[2]],
-                                measure("GetTurnsLeft"), measure("GetProductionCost"), measure("GetProductionProgress")}, ","))
+                                turnsStr, costStr, progStr}, ","))
                         end)
                     end
                 end
@@ -295,12 +324,44 @@ local function inspect()
             end
             table.insert(growth, loyaltyPerTurn)
             local hash = queue and safeNum(queue.GetCurrentProductionTypeHash, queue) or 0
-            table.insert(growth, hash ~= 0 and optionalNum(queue.GetProductionCost, queue, hash) or "")
-            table.insert(growth, hash ~= 0 and optionalNum(queue.GetProductionProgress, queue, hash) or "")
+            local prodCost, prodProg = "", ""
+            if hash ~= 0 then
+                local curRow, curKind = nil, nil
+                if GameInfo.Units[hash] then curRow, curKind = GameInfo.Units[hash], "unit"
+                elseif GameInfo.Buildings[hash] then curRow, curKind = GameInfo.Buildings[hash], "building"
+                elseif GameInfo.Districts[hash] then curRow, curKind = GameInfo.Districts[hash], "district"
+                elseif GameInfo.Projects[hash] then curRow, curKind = GameInfo.Projects[hash], "project"
+                end
+                prodCost, prodProg = queueItemStats(queue, curRow, curKind)
+            end
+            table.insert(growth, prodCost)
+            table.insert(growth, prodProg)
             local power = nil
             pcall(function() power = city:GetPower() end)
             table.insert(growth, optionalNum(power and power.GetRequiredPower, power))
-            table.insert(growth, optionalNum(power and power.GetSuppliedPower, power))
+            local powerSupplied = ""
+            if power then
+                powerSupplied = optionalNum(power.GetSuppliedPower, power)
+                if powerSupplied == "" then
+                    local sum, any = 0, false
+                    for _, pm in ipairs({"GetFreePower", "GetGeneratedPower", "GetTransmittedPower", "GetTemporaryPower"}) do
+                        local s = optionalNum(power[pm], power)
+                        if s ~= "" then
+                            sum = sum + tonumber(s)
+                            any = true
+                        end
+                    end
+                    if any then powerSupplied = tostring(sum) end
+                end
+                if powerSupplied == "" then
+                    local okFP, fp = pcall(function() return power:IsFullyPowered() end)
+                    if okFP and fp == true then
+                        local req = optionalNum(power.GetRequiredPower, power)
+                        if req ~= "" then powerSupplied = req end
+                    end
+                end
+            end
+            table.insert(growth, powerSupplied)
             table.insert(growth, YieldTypes and optionalNum(city.GetYield, city, YieldTypes.CULTURE) or "")
             table.insert(growth, YieldTypes and optionalNum(city.GetYield, city, YieldTypes.FAITH) or "")
             table.insert(cityMetaList, table.concat({city:GetID(), cname, turnsLeft, food, prod, sci, gold, def, loy,
@@ -1686,16 +1747,22 @@ local function inspect()
     end)
     local cityStatusRows = {}
     pcall(function()
+        local pDists = player.GetDistricts and player:GetDistricts() or nil
         for _, city in player:GetCities():Members() do
             local occupied, underSiege, turnsToRebel = "", "", ""
             local okO, occ = pcall(function() return city:IsOccupied() end)
             if okO and type(occ) == "boolean" then occupied = occ and "1" or "0" end
-            local okS, siege = pcall(function() return city:IsUnderSiege() end)
-            if okS and type(siege) == "boolean" then underSiege = siege and "1" or "0" end
+            local pDist = (pDists and city.GetDistrictID) and pDists:FindID(city:GetDistrictID()) or nil
+            if pDist then
+                local okS, siege = pcall(function() return pDist:IsUnderSiege() end)
+                if okS and type(siege) == "boolean" then underSiege = siege and "1" or "0" end
+            end
             if city.GetCulturalIdentity then
                 local okCI, ci = pcall(city.GetCulturalIdentity, city)
                 if okCI and ci then
-                    turnsToRebel = optionalNum(ci.GetTurnsToDisloyalty, ci)
+                    local tc = optionalNum(ci.GetTurnsToConversion, ci)
+                    if tc == "" then tc = optionalNum(ci.GetTurnsToDisloyalty, ci) end
+                    if tc ~= "" and tonumber(tc) and tonumber(tc) > 0 then turnsToRebel = tc end
                 end
             end
             table.insert(cityStatusRows, table.concat({city:GetID(), occupied, underSiege, turnsToRebel}, ","))
