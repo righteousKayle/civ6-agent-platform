@@ -153,7 +153,7 @@ export function LearningView({
   }, [scope, effectiveMatchId, loadMatch])
 
   async function handleGlobalLessonAction(
-    action: 'status' | 'edit' | 'delete' | 'gate',
+    action: 'status' | 'edit' | 'delete' | 'gate' | 'rollback' | 'evolve',
     body: Record<string, unknown>,
   ) {
     if (busy) return

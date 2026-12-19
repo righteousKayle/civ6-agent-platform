@@ -268,7 +268,16 @@ function CityCompactTile({
             <span>锤 {city.production}</span>
             <span>科 {city.science}</span>
             <span>金 {city.gold}</span>
-            <span>忠诚 {city.loyalty}%</span>
+            <span>忠诚 {city.loyalty == null ? '—' : `${city.loyalty}%`} {city.loyalty_per_turn != null && `(${city.loyalty_per_turn >= 0 ? '+' : ''}${city.loyalty_per_turn}/回)`}</span>
+            <span className={city.housing != null && city.housing-city.population<2 ? 'text-amber' : ''}>住房 {city.population}/{city.housing ?? '—'}</span>
+            <span className={city.amenities != null && city.amenities_needed != null && city.amenities<city.amenities_needed ? 'text-amber' : ''}>宜居 {city.amenities ?? '—'}/{city.amenities_needed ?? '—'}</span>
+            <span>净粮 {city.food_surplus ?? '—'}</span>
+            {city.production_cost != null && city.production_progress != null && <span>已投产能 {city.production_progress}/{city.production_cost}</span>}
+            {city.power_required != null && city.power_supplied != null && <span>供电 {city.power_supplied}/{city.power_required}</span>}
+            {city.occupied != null && city.occupied > 0 && <span className="text-amber">占领中</span>}
+            {city.under_siege != null && city.under_siege > 0 && <span className="text-amber">被围城</span>}
+            {city.turns_to_rebel != null && city.turns_to_rebel > 0 && <span className="text-amber">叛变 {city.turns_to_rebel}T</span>}
+            <span>增长 {city.turns_until_growth == null ? '—' : city.turns_until_growth < 0 ? '停滞' : `${city.turns_until_growth} T`}</span>
           </div>
           {city.districts && city.districts.length > 0 && (
             <div className="mt-2 border-t border-line pt-2 text-[10.5px]">

@@ -90,6 +90,8 @@ export interface MatchSummary {
 }
 
 export interface TurnResources {
+  victory_progress?: Record<string,Record<string,number>>
+  victory_player?: number
   gold: number
   gold_per_turn: number
   science_per_turn: number
@@ -210,7 +212,20 @@ export interface TurnCity {
   production: number
   science: number
   gold: number
-  loyalty: number
+  loyalty: number | null
+  housing?: number | null
+  amenities?: number | null
+  amenities_needed?: number | null
+  food_surplus?: number | null
+  turns_until_growth?: number | null
+  loyalty_per_turn?: number | null
+  production_cost?:number|null
+  production_progress?:number|null
+  power_required?:number|null
+  power_supplied?:number|null
+  occupied?:number|null
+  under_siege?:number|null
+  turns_to_rebel?:number|null
   defense: number
   districts?: string[]
   wonder_candidates?: Array<{

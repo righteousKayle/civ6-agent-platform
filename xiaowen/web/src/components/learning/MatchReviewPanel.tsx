@@ -73,7 +73,7 @@ export function MatchReviewPanel({
   const [reflectionPageSize, setReflectionPageSize] = useState(10)
 
   const turnRecords = data?.turns ?? []
-  const evaluatedTurns = turnRecords.filter((t) => t.evaluation !== null)
+  const evaluatedTurns = data?.rollups ? data.rollups.map(evaluation=>({ evaluation })) : turnRecords.filter((t) => t.evaluation !== null)
   const reflections = data?.reflections ?? []
   const latest = turnRecords.at(-1)
   const timings = turnRecords.flatMap((r) => (r.duration === null ? [] : [r.duration]))
@@ -212,6 +212,15 @@ export function MatchReviewPanel({
         <p className="text-sm text-muted">读取本局评分与复盘数据中…</p>
       ) : null}
 
+      {data?.monitoring && (
+        <div className={panelCls + ' space-y-2'}>
+          <h3 className="text-sm font-medium">局势监测与十回合承诺</h3>
+          <p className="text-xs text-muted">监测字段为模型自报检查 / 有数据回合，承诺仅按已确认游戏动作结算。</p>
+          <div className="flex flex-wrap gap-2 text-xs">{data.monitoring.domains.map(d=><span key={d.domain}>{({cities:'城市',victory:'胜利',military:'军事',economy:'经济',technology:'科技',diplomacy:'外交'} as Record<string,string>)[d.domain]} {d.reported}/{d.available}</span>)}</div>
+          <p className="text-xs">已兑现 {data.monitoring.fulfilled} · 逾期 {data.monitoring.overdue} · 待验证 {data.monitoring.pending} · 兑现率 {data.monitoring.fulfillmentRate==null?'—':Math.round(data.monitoring.fulfillmentRate*100)+'%'}</p>
+          <div className="max-h-40 overflow-auto text-xs text-muted">{data.monitoring.commitments.map((c,i)=><div key={i}>T{c.turn}→T{c.due_turn} {c.action_code} {JSON.stringify(c.parameters)} · {({fulfilled:'已兑现',overdue:'逾期',pending:'待验证'} as Record<string,string>)[c.status]}</div>)}</div>
+        </div>
+      )}
       {data && (
         <>
           {/* Single-Match-Only KPI Cards */}
@@ -302,7 +311,7 @@ export function MatchReviewPanel({
                   : 'border-transparent text-muted hover:text-text')
               }
             >
-              逐回合评分（{turnRecords.length}）
+              计划评分（{turnRecords.length} 份）
             </button>
             <button
               type="button"
@@ -388,6 +397,8 @@ export function MatchReviewPanel({
                                 <span>战 {ev.tacticalScore}</span>
                                 <span>经 {ev.economyScore}</span>
                                 <span>节 {ev.tempoScore ?? '待结算'}</span>
+                                <span>城 {ev.decisionQuality?.cityManagement ?? '—'}</span>
+                                <span>机会 {ev.decisionQuality?.opportunity ?? '—'}</span>
                                 <span className="rounded bg-ink px-1.5 py-0.5">T+{ev.horizonSettled}</span>
                               </span>
                             )}
@@ -535,7 +546,7 @@ export function MatchReviewPanel({
           )}
 
           <p className="text-xs text-muted">
-            本局共 {turnRecords.length} 版计划，平均综合得分 {avgScore}，引用全局经验 {totalApplied} 次。
+            本局共 {turnRecords.length} 版计划，{evaluatedTurns.length} 个已评分回合，平均综合得分 {avgScore}，引用全局经验 {totalApplied} 次。
             {timings.length
               ? '平均推理 ' +
                 (timings.reduce((a, b) => a + b, 0) / timings.length / 1000).toFixed(1) +

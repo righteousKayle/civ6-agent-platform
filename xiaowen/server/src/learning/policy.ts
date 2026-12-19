@@ -1,8 +1,9 @@
+import { cityHealthSummary } from "../domain/cityHealth.js"
 import type { WorldState, WorldUnit } from '../domain/world.js'
 import { UNIT_TYPE_ZH, translateCode } from '../domain/i18n.js'
 import { analyzeMacroState, macroInputFromWorld } from './macroPacing.js'
 
-export const VERSION = 'opening-1'
+export const VERSION = 'learning-2'
 export const lessons = {
   fragile: [
     '唯一守军低血量出击',
@@ -42,6 +43,11 @@ export type Frame = {
   steps: Step[]
   submitted: Step[]
   failures: string[]
+  actionMode?: string
+  monitoredDomains?: import("./monitoring.js").MonitorDomain[]
+  commitments?: import("./monitoring.js").Commitment[]
+  protocolKey?: string
+  protocolModel?: string
   parseFailed?: boolean
   overriddenCount?: number
   blockedCount?: number
@@ -161,8 +167,15 @@ export function metrics(w: WorldState) {
   return {
     turn: w.turn,
     cities: cities.length,
+    cityHealth: cityHealthSummary(cities),
+    victoryProgress: w.victoryProgress ?? null,
+    player: w.player,
     population: cities.reduce((a, c) => a + c.population, 0),
     military: guards(w).length,
+    militaryStrength: w.militaryStrength ?? null,
+    techCount:w.techCount??null,
+    civicCount:w.civicCount??null,
+    diplomaticInfluence: w.cityStates?.reduce((n, c) => n + c.envoys_sent + (c.is_suzerain ? 3 : 0), 0) ?? null,
     builders: builders(w).length,
     settlers: Object.values(w.units || {}).filter((u) => u.type === 'UNIT_SETTLER').length,
     science: w.economy?.science_per_turn ?? null,

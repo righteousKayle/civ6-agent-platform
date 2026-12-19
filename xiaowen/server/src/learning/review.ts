@@ -1,9 +1,10 @@
 import { confirmedSites } from '../agent/leaderPlan.js'
 import { CONFIG } from '../config.js'
-import { queryAll } from '../db.js'
+import { queryAll, queryOne } from '../db.js'
 import type { WorldState } from '../domain/world.js'
 import { persistTurnEvaluations } from './evaluator.js'
-import { selectLessonsForTurn, type LearnedLesson } from './lessonsStore.js'
+import { frozenProtocol } from "./experimentProtocol.js"
+import { matchLessonCondition, selectMatchingLessonsFromList, selectLessonsForTurn, type LearnedLesson } from './lessonsStore.js'
 import { settleLessonApplications } from './lifecycle.js'
 import { analyzeMacroState, macroInputFromWorld, scaledTurn } from './macroPacing.js'
 import { memory, metrics, risks, VERSION, type Frame } from './policy.js'
@@ -12,7 +13,9 @@ export async function frames(matchId: string, current?: WorldState): Promise<Fra
   return queryAll<Frame>(
     `
     SELECT p.id, p.match_id AS "matchId", o.world_json AS world, p.summary, p.model_preset AS model,
-      p.user_instruction AS instruction, p.steps_json AS steps, p.learning_json->'memory' AS previous,
+      p.user_instruction AS instruction, p.action_mode AS "actionMode",
+      p.learning_json->'monitoredDomains' AS "monitoredDomains", p.learning_json->'commitments' AS "commitments",
+      p.learning_json->>'protocolKey' AS "protocolKey", p.learning_json->>'protocolModel' AS "protocolModel", p.steps_json AS steps, p.learning_json->'memory' AS previous,
       coalesce(p.learning_json->>'version','legacy') AS version,
       coalesce(p.learning_json->'applied','[]') AS applied,
       coalesce(p.learning_json->'appliedLessons','[]') AS "appliedLessons",
@@ -43,6 +46,19 @@ export async function frames(matchId: string, current?: WorldState): Promise<Fra
       current?.ruleset ?? null,
     ],
   )
+}
+
+/** Include the latest trusted unplanned turn, for example after an evaluation pause or game end. */
+export async function evaluationFrames(matchId: string): Promise<Frame[]> {
+  const history = await frames(matchId)
+  const last = history.at(-1)
+  if (!last) return history
+  const observation = await queryOne<{ world_json: WorldState }>(
+    `SELECT world_json FROM observations WHERE match_id=$1 AND quality='trusted' AND session=$2
+      AND turn_number=$3 AND player=$4 AND host=$5 AND ruleset=$6 ORDER BY observed_at ASC,id LIMIT 1`,
+    [matchId,last.world.session,last.world.turn+1,last.world.player,last.world.host,last.world.ruleset])
+  return observation ? [...history, { ...last, id:'', world:observation.world_json, steps:[],submitted:[],failures:[],
+    parseFailed:false,overriddenCount:0,blockedCount:0,applied:[],appliedLessons:[] }] : history
 }
 
 function sameBranch(a: WorldState, b: WorldState) {
@@ -159,7 +175,15 @@ export async function learn(match: string, w: WorldState, victory: string, enabl
     await settleLessonApplications(match, w.ruleset)
   }
   const m = memory(w, turns(rows), victory)
-  const selectedLessons: LearnedLesson[] = enabled
+  const protocol = await frozenProtocol(match)
+  const frozenLessons = protocol ? selectMatchingLessonsFromList(protocol.lessons_json,w,m,victory,Math.max(0,CONFIG.turnLessonLimit-1)) : null
+  if (frozenLessons && protocol?.arm==='candidate' &&
+      matchLessonCondition(protocol.candidate_json.condition,w,m,victory).matched) {
+    frozenLessons.push({...protocol.candidate_json,status:'trial'})
+  }
+  const selectedLessons: LearnedLesson[] = frozenLessons
+    ? frozenLessons
+    : enabled
     ? await selectLessonsForTurn(w.ruleset, w, m, victory, CONFIG.turnLessonLimit)
     : []
 

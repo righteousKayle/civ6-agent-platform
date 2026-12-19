@@ -1,3 +1,4 @@
+import { request } from "../../api"
 import { useState } from 'react'
 import { FlaskConical, RefreshCw } from 'lucide-react'
 import {
@@ -12,6 +13,10 @@ import {
   type ExperimentsLearningPayload,
 } from './types'
 
+function formatFlag(flag?: {count:number|null;known:number;total:number}) {
+  return flag?.count == null ? null : `${flag.count}/${flag.known}${flag.known<flag.total ? '（缺测）' : ''}`
+}
+
 type CompareMetric =
   | 'powerScore'
   | 'overallScore'
@@ -23,6 +28,11 @@ type CompareMetric =
   | 'eraScore'
   | 'goldenAgeGap'
   | 'goldPerTurn'
+  | 'cityManagementScore'
+  | 'opportunityScore'
+  | 'militaryStrength'
+  | 'faithPerTurn'
+  | 'diplomaticInfluence'
 
 const metricOptions: Array<{ key: CompareMetric; label: string }> = [
   { key: 'overallScore', label: '决策综合分' },
@@ -35,6 +45,11 @@ const metricOptions: Array<{ key: CompareMetric; label: string }> = [
   { key: 'eraScore', label: '时代分' },
   { key: 'goldenAgeGap', label: '距黄金线' },
   { key: 'goldPerTurn', label: '净金币/回' },
+  { key: 'cityManagementScore', label: '城市经营' },
+  { key: 'opportunityScore', label: '机会成本' },
+  { key: 'militaryStrength', label: '有效战力代理' },
+  { key: 'faithPerTurn', label: '信仰/回' },
+  { key: 'diplomaticInfluence', label: '城邦影响力' },
 ]
 
 const runStrokeColors = ['#94a3b8', '#38bdf8', '#f59e0b', '#a78bfa', '#c6ff3d']
@@ -175,6 +190,26 @@ export function ExperimentsPanel({
   const [compareMetric, setCompareMetric] = useState<CompareMetric>('overallScore')
   const [milestoneKey, setMilestoneKey] = useState<'T10' | 'T20' | 'T30' | 'T50' | 'latest'>('latest')
 
+  const [experimentRun, setExperimentRun] = useState('')
+  const [candidateId, setCandidateId] = useState('')
+  const [arm, setArm] = useState<'control'|'candidate'>('control')
+  const [checkpoint, setCheckpoint] = useState(50)
+  const [templateMatchId,setTemplateMatchId] = useState('')
+  const [protocolMessage,setProtocolMessage] = useState('')
+  const [saving,setSaving] = useState(false)
+  const freeze = async () => {
+    setSaving(true)
+    try {
+      await request(`/api/learning/${encodeURIComponent(experimentRun)}/experiment-protocol`,{
+        method:'POST',body:JSON.stringify({arm,candidateId,checkpoint,templateMatchId:templateMatchId || undefined}),
+      })
+      setProtocolMessage('实验已冻结，请在对局页面启动自动运行。')
+      await onRefresh()
+    } catch(e) {
+      setProtocolMessage(e instanceof Error ? e.message : String(e))
+    } finally {setSaving(false)}
+  }
+
   const exp = data?.experiment
   const profile = exp?.powerProfile
   const relatedLessons = exp?.relatedLessons ?? []
@@ -191,7 +226,7 @@ export function ExperimentsPanel({
             <h2 className="text-sm font-semibold text-text">多轮实验对照（按实验组横向比较）</h2>
           </div>
           <p className="text-xs text-muted">
-            实验组仅用于把同一存档或同配置的多轮对局归组对比；各轮次均共用同一套「全局经验库」，不设实验私有经验。可在「对局记录」中调整对局归组。
+            普通实验组用于同档横向观察。受控实验冻结配置和经验，按同档对照检验单条候选经验。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -222,6 +257,45 @@ export function ExperimentsPanel({
       {exp && exp.groups.length === 0 && (
         <div className={panelCls + ' text-xs text-muted'}>
           暂无已归组的实验记录。重读同一存档接入实机，或在「对局记录」页面点击对局上的「实验组」即可归组对比。
+        </div>
+      )}
+
+      {exp && exp.group && (
+        <div className={panelCls + ' space-y-3'}>
+          <h3 className="text-sm font-semibold">受控实机实验</h3>
+          {data?.predictionReadiness && <p className="text-xs text-muted">胜率训练数据 · 已核验终局 {data.predictionReadiness.verifiedGames} · 独立开局 {data.predictionReadiness.independentSaves} · 胜 {data.predictionReadiness.wins} / 负 {data.predictionReadiness.losses} · {data.predictionReadiness.ready?'可进入按规则集的离线验证':'仍需积累终局'}</p>}
+          <p className="text-xs text-muted">接入同一开局存档的 T1/T2 新对局后，在启动规划前注册。控制组与候选组共享冻结模板，并在检查点自动暂停。</p>
+          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+            <select className="rounded border border-line bg-ink px-2 py-2 text-xs" aria-label="待冻结对局" value={experimentRun} onChange={e=>setExperimentRun(e.target.value)}>
+              <option value="">选择尚未规划的对局</option>
+              {exp.runs.filter(r=>r.currentTurn<=2 && !(data?.controlled?.runs ?? []).some(p=>p.matchId===r.matchId)).map(r=>(
+                <option key={r.matchId} value={r.matchId}>第 {r.runIndex} 轮 · {r.title}</option>
+              ))}
+            </select>
+            <select className="rounded border border-line bg-ink px-2 py-2 text-xs" aria-label="候选经验" value={candidateId} onChange={e=>setCandidateId(e.target.value)}>
+              <option value="">选择候选经验</option>
+              {(data?.testable ?? []).map(l=><option key={l.id} value={l.id}>{l.title} · {l.ruleset}</option>)}
+            </select>
+            <select className="rounded border border-line bg-ink px-2 py-2 text-xs" aria-label="实验组别" value={arm} onChange={e=>setArm(e.target.value as typeof arm)}>
+              <option value="control">控制组</option><option value="candidate">候选组</option>
+            </select>
+            <label className="flex items-center gap-2 text-xs">检查点 T<input type="number" min={16} value={checkpoint} onChange={e=>setCheckpoint(Number(e.target.value))} className="w-24 rounded border border-line bg-ink px-2 py-2" /></label>
+            <input className="rounded border border-line bg-ink px-2 py-2 text-xs" aria-label="跨开局冻结模板" placeholder="已有模板的对局 ID（可选）" value={templateMatchId} onChange={e=>setTemplateMatchId(e.target.value)} />
+            <button type="button" className={buttonCls} disabled={saving||!candidateId||!experimentRun||checkpoint<16} onClick={()=>void freeze()}>{saving?'冻结中…':'冻结实验'}</button>
+          </div>
+          {protocolMessage && <p role="status" className="text-xs text-muted">{protocolMessage}</p>}
+          {(data?.controlled?.pairs ?? []).map((pair,index)=>(
+            <div className="flex flex-wrap items-center gap-3 rounded border border-line bg-ink p-2 text-xs" key={pair.pair+'-'+index}>
+              <button type="button" onClick={()=>onOpenLesson(pair.candidateId)} className="font-medium hover:text-lime">{pair.title}</button>
+              <span>T{pair.checkpoint}</span>
+              <span>控制 {pair.control ? `第${pair.control.runIndex}轮 · ${pair.control.state}` : '待注册'}</span>
+              <span>候选 {pair.candidate ? `第${pair.candidate.runIndex}轮 · ${pair.candidate.state}` : '待注册'}</span>
+              <span>{pair.candidate?.metric?.name ?? pair.control?.metric?.name ?? '主指标'} Δ {pair.delta ?? '—'}</span>
+              <span>事故 Δ {pair.incidentDelta ?? '—'} · 引用已确认 {pair.candidate?.applied ?? 0} 回合</span>
+              {pair.pareto && <span className="text-lime">帕累托前沿</span>}
+              <span className={pair.result==='improved'?'text-lime':pair.result==='regressed'?'text-amber':'text-muted'}>{({pending:'待验证',neutral:'持平',improved:'改善',regressed:'退步'})[pair.result]}</span>
+            </div>
+          ))}
         </div>
       )}
 
@@ -303,15 +377,15 @@ export function ExperimentsPanel({
                   </summary>
                   <p>
                     科研 {profile.weights.science}% · 城市与人口 {profile.weights.growth}% · 产能{' '}
-                    {profile.weights.production}% · 文化 {profile.weights.culture}% · 战斗单位数{' '}
+                    {profile.weights.production}% · 文化 {profile.weights.culture}% · 战力{' '}
                     {profile.weights.military}% · 经济 {profile.weights.economy}% · 时代进度{' '}
-                    {profile.weights.era}%
+                    {profile.weights.era}% · 城市健康 {profile.weights.cityHealth}% · 外交 {profile.weights.diplomacy}% · 信仰 {profile.weights.religion}%
                   </p>
                   <p>
-                    经济看国库与净收入{profile.goal === '宗教胜利' && '，信仰产出占经济分的一半'}。时代进度看时代分与黄金线差距。同组目标不一致时使用均衡权重。
+                    经济看国库与净收入。时代进度看时代分与黄金线差距。按首轮胜利方向固定权重，目标不同的轮次只作描述性比较。
                   </p>
                   <p>
-                    各项差值除以双方绝对值之和，双方均为零时算持平。加权平均后乘以 50，再加 50。仅计算双方都有的指标，可用维度权重不足 60% 或基线缺少该回合时显示 —。
+                    各项差值按双方量级与指标最小尺度归一化。加权平均后乘以 50，再加 50。仅计算双方都有的指标，可用维度权重不足 60% 或基线缺少该回合时显示 —。
                   </p>
                 </details>
               )}
@@ -360,6 +434,14 @@ export function ExperimentsPanel({
                         '快照回合',
                         '国力综合分',
                         '决策综合分',
+                        '评分窗口',
+                        '国力覆盖',
+                        '住房受限',
+                        '宜居不足',
+                        '缺粮',
+                        '忠诚风险',
+                        '目标进度',
+                        '领先对手进度',
                         '城市数',
                         '总人口',
                         '科研/回',
@@ -381,6 +463,14 @@ export function ExperimentsPanel({
                       const cells = [
                         snapshot?.powerScore,
                         snapshot?.overallScore,
+                        snapshot?.horizonSettled == null ? null : `T+${snapshot.horizonSettled}`,
+                        snapshot?.powerCoverage == null ? null : `${snapshot.powerCoverage}%`,
+                        formatFlag(snapshot?.cityHealth?.housingLimited),
+                        formatFlag(snapshot?.cityHealth?.amenityDeficit),
+                        formatFlag(snapshot?.cityHealth?.starving),
+                        formatFlag(snapshot?.cityHealth?.loyaltyRisk),
+                        snapshot?.victory?.own == null ? null : snapshot.victory.unit==='percent'?`${snapshot.victory.own}%`:snapshot.victory.own,
+                        snapshot?.victory?.leadingRival?.score == null ? null : snapshot.victory.unit==='percent'?`${snapshot.victory.leadingRival.score}%`:snapshot.victory.leadingRival.score,
                         snapshot?.cities,
                         snapshot?.population,
                         snapshot?.science,

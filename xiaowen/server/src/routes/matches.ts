@@ -1015,6 +1015,10 @@ export async function handleMatchesRoutes(
 
     if (req.method === 'PUT' || req.method === 'PATCH') {
       const body = await readJsonBody<Record<string, unknown>>(req)
+      if (await queryOne('SELECT match_id FROM experiment_protocols WHERE match_id=$1',[matchId])) {
+        sendError(res,409,'受控实机实验的规划配置已经冻结')
+        return true
+      }
       const exists = await queryOne(`SELECT id FROM matches WHERE id = $1`, [matchId])
       if (!exists) {
         sendError(res, 404, '未找到对局')

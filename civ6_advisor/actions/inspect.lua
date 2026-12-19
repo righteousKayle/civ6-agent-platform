@@ -10,10 +10,12 @@ local function inspect()
         end
     end
     local winner, victory = Game.GetWinningTeam()
+    local finished = (type(winner) == "number" and winner >= 0 and victory ~= nil and victory ~= -1 and victory ~= "") or not player:IsAlive()
     local techs, culture = player:GetTechs(), player:GetCulture()
     local tech = GameInfo.Technologies[techs:GetResearchingTech()]
     local civic = GameInfo.Civics[culture:GetProgressingCivic()]
     local research, civics, units, cities, policies, production, availablePolicies = {}, {}, {}, {}, {}, {}, {}
+    local buildOptionRows = {}
     for row in GameInfo.Technologies() do
         if techs:CanResearch(row.Index) then table.insert(research, row.TechnologyType) end
     end
@@ -51,6 +53,15 @@ local function inspect()
                     end
                     if okOp then
                         table.insert(candidates, row[pair[2]])
+                        -- Preserve costs only for operations already proven legal by the existing checks.
+                        pcall(function()
+                            local function measure(method)
+                                local ok, val = pcall(queue[method], queue, row.Hash)
+                                return ok and type(val) == "number" and val >= 0 and val < math.huge and tostring(val) or ""
+                            end
+                            table.insert(buildOptionRows, table.concat({city:GetID(), row[pair[2]],
+                                measure("GetTurnsLeft"), measure("GetProductionCost"), measure("GetProductionProgress")}, ","))
+                        end)
                     end
                 end
             end
@@ -154,6 +165,23 @@ local function inspect()
         return 0
     end
 
+    -- Empty fields travel through the wire as missing measurements.
+    local function optionalNum(fn, obj, ...)
+        if not fn then return "" end
+        local ok, value = pcall(fn, obj, ...)
+        if ok and type(value) == "number" and value == value and math.abs(value) < math.huge then
+            return tostring(math.floor(value * 100 + 0.5) / 100)
+        end
+        return ""
+    end
+    local function cityGrowthValue(city, method)
+        local ok, value = pcall(function()
+            local growth = city:GetGrowth()
+            return optionalNum(growth[method], growth)
+        end)
+        return ok and value or ""
+    end
+
     local economyStr = ""
     local okEco, ecoVal = pcall(function()
         local treasury = player:GetTreasury()
@@ -252,12 +280,31 @@ local function inspect()
             local gold = YieldTypes and safeNum(city.GetYield, city, YieldTypes.GOLD) or 0
             local def = 0
             if city.GetDefenseStrength then def = safeNum(city.GetDefenseStrength, city) end
-            local loy = 100
+            local loy, loyaltyPerTurn = "", ""
             if city.GetCulturalIdentity then
                 local okCI, ci = pcall(city.GetCulturalIdentity, city)
-                if okCI and ci and ci.GetLoyalty then loy = safeNum(ci.GetLoyalty, ci) end
+                if okCI and ci then
+                    loy = optionalNum(ci.GetLoyalty, ci)
+                    loyaltyPerTurn = optionalNum(ci.GetLoyaltyPerTurn, ci)
+                end
             end
-            table.insert(cityMetaList, table.concat({city:GetID(), cname, turnsLeft, food, prod, sci, gold, def, loy}, ","))
+            local growth = {}
+            for _, method in ipairs({"GetHousing", "GetAmenities", "GetAmenitiesNeeded", "GetFoodSurplus",
+                "GetFood", "GetGrowthThreshold", "GetTurnsUntilGrowth", "GetTurnsUntilStarvation", "GetHappiness"}) do
+                table.insert(growth, cityGrowthValue(city, method))
+            end
+            table.insert(growth, loyaltyPerTurn)
+            local hash = queue and safeNum(queue.GetCurrentProductionTypeHash, queue) or 0
+            table.insert(growth, hash ~= 0 and optionalNum(queue.GetProductionCost, queue, hash) or "")
+            table.insert(growth, hash ~= 0 and optionalNum(queue.GetProductionProgress, queue, hash) or "")
+            local power = nil
+            pcall(function() power = city:GetPower() end)
+            table.insert(growth, optionalNum(power and power.GetRequiredPower, power))
+            table.insert(growth, optionalNum(power and power.GetSuppliedPower, power))
+            table.insert(growth, YieldTypes and optionalNum(city.GetYield, city, YieldTypes.CULTURE) or "")
+            table.insert(growth, YieldTypes and optionalNum(city.GetYield, city, YieldTypes.FAITH) or "")
+            table.insert(cityMetaList, table.concat({city:GetID(), cname, turnsLeft, food, prod, sci, gold, def, loy,
+                table.concat(growth, ",")}, ","))
         end
     end)
 
@@ -1491,9 +1538,203 @@ local function inspect()
             table.insert(techPrerequisites, row.Technology .. ":" .. row.PrereqTech)
         end
     end
+    local militaryStrength = ""
+    pcall(function()
+        local value = 0
+        for _, unit in player:GetUnits():Members() do
+            local row = GameInfo.Units[unit:GetType()]
+            local strength = row and math.max(row.Combat or 0, row.RangedCombat or 0, row.Bombard or 0) or 0
+            local damage = optionalNum(unit.GetDamage, unit)
+            if damage == "" then return end
+            value = value + strength * math.max(0, 100 - tonumber(damage)) / 100
+        end
+        militaryStrength = tostring(value)
+    end)
+    local victoryRows = {}
+    pcall(function()
+        local dip = player:GetDiplomacy()
+        local knownMajors, aliveMajors = {}, 0
+        for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+            local other = Players[oid]
+            if other and other:IsAlive() and other:IsMajor() then
+                aliveMajors = aliveMajors + 1
+                if oid == me or dip:HasMet(oid) then table.insert(knownMajors, oid) end
+            end
+        end
+        local function emit(oid, key, value)
+            local n = tonumber(value)
+            if n and n == n and math.abs(n) < math.huge and n >= 0 then
+                table.insert(victoryRows, table.concat({oid, key, tostring(n)}, ","))
+            end
+        end
+        for _, oid in ipairs(knownMajors) do
+            local other = Players[oid]
+            local ok, team = pcall(other.GetTeam, other)
+            if ok and GameInfo.Victories and Game.GetVictoryProgressForTeam then
+                for row in GameInfo.Victories() do
+                    local enabled, active = pcall(Game.IsVictoryEnabled, row.VictoryType)
+                    if enabled then emit(oid, "enabled_" .. row.VictoryType, active and 1 or 0) end
+                    if enabled and active then
+                        local measured, progress = pcall(Game.GetVictoryProgressForTeam, row.VictoryType, team)
+                        if measured then emit(oid, row.VictoryType, progress) end
+                    end
+                end
+            end
+            -- Independent components for interpreting victory progress. Each probe is optional.
+            pcall(function()
+                local stats = other:GetStats()
+                for key, method in pairs({science_points="GetScienceVictoryPoints", science_needed="GetScienceVictoryPointsTotalNeeded",
+                    science_per_turn="GetScienceVictoryPointsPerTurn", diplomatic_points="GetDiplomaticVictoryPoints",
+                    tourism="GetTourism", military_strength="GetMilitaryStrength", tech_count="GetNumTechsResearched",
+                    civic_count="GetNumCivicsCompleted", religion_cities="GetNumCitiesFollowingReligion"}) do
+                    emit(oid, key, optionalNum(stats[method], stats))
+                end
+                if oid == me then
+                    local measured = optionalNum(stats.GetMilitaryStrength, stats)
+                    if measured ~= "" then militaryStrength = measured end
+                end
+            end)
+            emit(oid, "score", optionalNum(other.GetScore, other))
+            pcall(function()
+                local c = other:GetCulture()
+                emit(oid, "domestic_tourists", optionalNum(c.GetStaycationers, c))
+                local tourists, maxDomestic, complete = 0, 0, #knownMajors == aliveMajors
+                for _, rival in ipairs(knownMajors) do
+                    if rival ~= oid then
+                        local foreign = tonumber(optionalNum(c.GetTouristsFrom, c, rival))
+                        local opponentCulture = Players[rival]:GetCulture()
+                        local domestic = tonumber(optionalNum(opponentCulture.GetStaycationers, opponentCulture))
+                        if not foreign or not domestic then complete = false
+                        else tourists = tourists + foreign; maxDomestic = math.max(maxDomestic, domestic) end
+                    end
+                end
+                if complete and aliveMajors > 1 then
+                    emit(oid, "visiting_tourists", tourists)
+                    emit(oid, "tourists_needed", maxDomestic + 1)
+                end
+            end)
+            pcall(function()
+                local captured = 0
+                for _, city in other:GetCities():Members() do
+                    if city:IsOriginalCapital() then captured = captured + 1 end
+                end
+                emit(oid, "original_capitals", captured)
+                if PlayerManager and PlayerManager.GetWasEverAliveMajorsCount then
+                    local measured, total = pcall(PlayerManager.GetWasEverAliveMajorsCount)
+                    if measured then emit(oid, "capitals_needed", total) end
+                end
+            end)
+            pcall(function()
+                local founded = other:GetReligion():GetReligionTypeCreated()
+                if founded >= 0 then
+                    local converted = 0
+                    for _, rival in ipairs(knownMajors) do
+                        if Players[rival]:GetReligion():GetReligionInMajorityOfCities() == founded then converted = converted + 1 end
+                    end
+                    emit(oid, "known_converted_civs", converted)
+                    emit(oid, "religion_needed", aliveMajors)
+                    if #knownMajors == aliveMajors then emit(oid, "converted_civs", converted) end
+                end
+            end)
+            pcall(function()
+                local limit = GameInfo.GlobalParameters["DIPLOMATIC_VICTORY_POINTS_REQUIRED"]
+                if limit then emit(oid, "diplomatic_needed", limit.Value) end
+            end)
+        end
+    end)
+    local terminal = ""
+    if finished then
+        pcall(function()
+            local ownTeam = player:GetTeam()
+            local victoryName = type(victory) == "number" and GameInfo.Victories and GameInfo.Victories[victory]
+            terminal = table.concat({tostring(ownTeam), tostring(winner or -1),
+                cleanStr(victoryName and victoryName.VictoryType or tostring(victory or "")),
+                player:IsAlive() and "0" or "1"}, ",")
+        end)
+    end
+    local techCount, civicCount = "", ""
+    pcall(function()
+        local total = 0
+        for row in GameInfo.Technologies() do if techs:HasTech(row.Index) then total = total + 1 end end
+        techCount = tostring(total)
+    end)
+    pcall(function()
+        local total = 0
+        for row in GameInfo.Civics() do if culture:HasCivic(row.Index) then total = total + 1 end end
+        civicCount = tostring(total)
+    end)
+    local researchDetails = {}
+    pcall(function()
+        for row in GameInfo.Technologies() do
+            if techs:CanResearch(row.Index) then
+                local ok, boosted = pcall(techs.HasBoostBeenTriggered, techs, row.Index)
+                table.insert(researchDetails, table.concat({row.TechnologyType,
+                    optionalNum(techs.GetResearchProgress, techs, row.Index),
+                    optionalNum(techs.GetResearchCost, techs, row.Index),
+                    ok and type(boosted) == "boolean" and (boosted and "1" or "0") or ""}, ","))
+            end
+        end
+        for row in GameInfo.Civics() do
+            if culture:CanProgress(row.Index) then
+                local ok, boosted = pcall(culture.HasBoostBeenTriggered, culture, row.Index)
+                table.insert(researchDetails, table.concat({row.CivicType,
+                    optionalNum(culture.GetCulturalProgress, culture, row.Index),
+                    optionalNum(culture.GetCultureCost, culture, row.Index),
+                    ok and type(boosted) == "boolean" and (boosted and "1" or "0") or ""}, ","))
+            end
+        end
+    end)
+    local cityStatusRows = {}
+    pcall(function()
+        for _, city in player:GetCities():Members() do
+            local occupied, underSiege, turnsToRebel = "", "", ""
+            local okO, occ = pcall(function() return city:IsOccupied() end)
+            if okO and type(occ) == "boolean" then occupied = occ and "1" or "0" end
+            local okS, siege = pcall(function() return city:IsUnderSiege() end)
+            if okS and type(siege) == "boolean" then underSiege = siege and "1" or "0" end
+            if city.GetCulturalIdentity then
+                local okCI, ci = pcall(city.GetCulturalIdentity, city)
+                if okCI and ci then
+                    turnsToRebel = optionalNum(ci.GetTurnsToDisloyalty, ci)
+                end
+            end
+            table.insert(cityStatusRows, table.concat({city:GetID(), occupied, underSiege, turnsToRebel}, ","))
+        end
+    end)
+    local strategicCtxParts = {"", "", ""}
+    pcall(function()
+        if Game.GetEras then
+            local okE, eras = pcall(Game.GetEras)
+            if okE and eras and eras.GetCurrentEra then
+                strategicCtxParts[1] = optionalNum(eras.GetCurrentEra, eras)
+            end
+        end
+    end)
+    pcall(function()
+        if GameClimate and GameClimate.GetClimateChangeLevel then
+            strategicCtxParts[2] = optionalNum(GameClimate.GetClimateChangeLevel, GameClimate)
+        end
+    end)
+    pcall(function()
+        local dip = player:GetDiplomacy()
+        if dip and dip.GetWarWeariness then
+            local totalWW, seen = 0, false
+            for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                local other = Players[oid]
+                if oid ~= me and other and other:IsMajor() and dip:HasMet(oid) then
+                    local okW, ww = pcall(dip.GetWarWeariness, dip, oid)
+                    if okW and type(ww) == "number" and ww == ww and math.abs(ww) < math.huge then
+                        totalWW = totalWW + ww
+                        seen = true
+                    end
+                end
+            end
+            if seen then strategicCtxParts[3] = tostring(totalWW) end
+        end
+    end)
     local purchaseObserved, purchases, cityBuildings = pcall(inspectPurchases, player)
     return table.concat({"observed", tostring(player:IsTurnActive()), blocking, tostring(UI.CanEndTurn()),
-        tostring((winner ~= nil and winner >= 0 and victory ~= nil and victory >= 0) or not player:IsAlive()),
+        tostring(finished),
         tech and tech.TechnologyType or "", civic and civic.CivicType or "",
         table.concat(research, ","), table.concat(civics, ","), table.concat(units, ";"),
         table.concat(cities, ";"), table.concat(policies, ","), data,
@@ -1513,7 +1754,8 @@ local function inspect()
         table.concat(activeDedications, ","), table.concat(techPrerequisites, ";"),
         purchaseObserved and purchases or "", purchaseObserved and cityBuildings or "",
         table.concat(activeWonderSitesList, ";"), mapInfoStr,
-        table.concat(activeDistrictSitesList, ";")}, "|")
+        table.concat(activeDistrictSitesList, ";"), table.concat(victoryRows, ";"), militaryStrength, terminal, techCount, civicCount, table.concat(buildOptionRows, ";"), table.concat(researchDetails, ";"),
+        table.concat(cityStatusRows, ";"), table.concat(strategicCtxParts, ",")}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end

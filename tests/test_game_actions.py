@@ -162,6 +162,31 @@ while header := sys.stdin.buffer.read(8):
         self.assertEqual(bt["nearby_targets"][0]["distance"], 1)
         self.assertEqual(bt["nearby_targets"][0]["priority"], 2)
 
+    def test_city_telemetry_and_victory_progress_are_optional(self):
+        core = ["true", "NONE", "false", "false", "TECH_MINING", "CIVIC_CODE_OF_LAWS",
+                "", "", "", "65536,56,14,3,0,-", "", "", "", "", "", "", "observed", "", ""]
+        extra = [""] * 29
+        extra[3] = "65536,首都,4,10,8,3,2,15,,4,1,2,4,,16,6,-1,2,-3"
+        extra[15] = "0"
+        extra[24] = "0,VICTORY_TECHNOLOGY,0;3,VICTORY_TECHNOLOGY,25"
+        extra[25] = "32.5"
+        extra[26] = "0,3,VICTORY_TECHNOLOGY,0"
+        extra[27] = "12"
+        extra[28] = "8"
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+        city = inspected["cities"]["65536"]
+        self.assertEqual(city["housing"], 4)
+        self.assertEqual(city["amenities_needed"], 2)
+        self.assertEqual(city["food_surplus"], 4)
+        self.assertNotIn("food_stored", city)
+        self.assertIsNone(city["loyalty"])
+        self.assertEqual(city["loyalty_per_turn"], -3)
+        self.assertEqual(inspected["victory_progress"]["3"]["VICTORY_TECHNOLOGY"], 25)
+        self.assertEqual(inspected["military_strength"], 32.5)
+        self.assertEqual(inspected["terminal"]["winner_team"], 3)
+        self.assertEqual(inspected["tech_count"], 12)
+
     def test_inspect_parses_wonders_diplomacy_governors_gp_religion(self):
         core = [
             "true", "ENDTURN_BLOCKING_PRODUCTION", "false", "false",
@@ -318,4 +343,74 @@ while header := sys.stdin.buffer.read(8):
         self.assertEqual(
             inspected["active_district_sites"],
             [{"city_id": 65536, "item": "DISTRICT_GOVERNMENT", "x": 12, "y": 6}],
+        )
+
+    def test_inspect_parses_city_telemetry_victory_and_option_details(self):
+        core = [
+            "true", "ENDTURN_BLOCKING_UNITS", "false", "false", "TECH_MINING", "CIVIC_CRAFTSMANSHIP",
+            "TECH_POTTERY", "CIVIC_FOREIGN_TRADE",
+            "196608,UNIT_BUILDER,1,16,2,0,-1",
+            "65536,43,17,3,123,BUILDING_GRANARY",
+            "-,-", "", "196608", "65536:BUILDING_GRANARY,DISTRICT_CAMPUS", "", "skip_unit",
+            "observed", "", "",
+        ]
+        # extra[0..30]: index 3 is cityMeta, 24..30 are victory/military/terminal/tech/civic/prod_opts/research_details
+        extra = [""] * 31
+        extra[3] = (
+            "65536,西安,6,8,6,4.5,5,20,,5,2,1,2,10,22,6,-1,3,1.5,65,20,0,0,2.5,1"
+        )
+        extra[15] = "0"
+        extra[24] = "0,enabled_VICTORY_TECHNOLOGY,1;0,science_points,2;0,science_needed,5;1,science_points,1;1,science_needed,5"
+        extra[25] = "142"
+        extra[26] = "0,0,VICTORY_TECHNOLOGY,0"
+        extra[27] = "7"
+        extra[28] = "5"
+        extra[29] = "65536,BUILDING_GRANARY,6,65,20;65536,DISTRICT_CAMPUS,11,88,0"
+        extra[30] = "TECH_POTTERY,12,25,1;CIVIC_FOREIGN_TRADE,10,40,0"
+        extra.extend([
+            "65536,1,0,8",
+            "2,1,15",
+        ])
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        city = inspected["cities"]["65536"]
+        self.assertIsNone(city["loyalty"])
+        self.assertEqual(city["housing"], 5.0)
+        self.assertEqual(city["amenities"], 2.0)
+        self.assertEqual(city["amenities_needed"], 1.0)
+        self.assertEqual(city["food_surplus"], 2.0)
+        self.assertEqual(city["food_stored"], 10.0)
+        self.assertEqual(city["food_threshold"], 22.0)
+        self.assertEqual(city["turns_until_growth"], 6.0)
+        self.assertEqual(city["loyalty_per_turn"], 1.5)
+        self.assertEqual(city["production_cost"], 65.0)
+        self.assertEqual(city["production_progress"], 20.0)
+        self.assertEqual(city["culture"], 2.5)
+        self.assertEqual(city["faith"], 1.0)
+        self.assertEqual(city["occupied"], 1)
+        self.assertEqual(city["under_siege"], 0)
+        self.assertEqual(city["turns_to_rebel"], 8.0)
+        self.assertEqual(inspected["strategic_context"], {"current_era": 2.0, "climate_level": 1.0, "war_weariness": 15.0})
+        self.assertEqual(inspected["victory_progress"]["0"]["science_points"], 2.0)
+        self.assertEqual(inspected["military_strength"], 142.0)
+        self.assertEqual(
+            inspected["terminal"],
+            {"own_team": 0, "winner_team": 0, "victory_type": "VICTORY_TECHNOLOGY", "eliminated": False},
+        )
+        self.assertEqual(inspected["tech_count"], 7)
+        self.assertEqual(inspected["civic_count"], 5)
+        self.assertEqual(
+            inspected["production_options"]["65536"],
+            [
+                {"item": "BUILDING_GRANARY", "turns": 6.0, "cost": 65.0, "progress": 20.0},
+                {"item": "DISTRICT_CAMPUS", "turns": 11.0, "cost": 88.0, "progress": 0.0},
+            ],
+        )
+        self.assertEqual(
+            inspected["research_details"],
+            {
+                "TECH_POTTERY": {"progress": 12.0, "cost": 25.0, "boosted": True},
+                "CIVIC_FOREIGN_TRADE": {"progress": 10.0, "cost": 40.0, "boosted": False},
+            },
         )

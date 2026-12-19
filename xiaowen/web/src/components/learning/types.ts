@@ -1,4 +1,8 @@
+type CityFlag = { count:number|null; known:number; total:number }
+export type CityHealth = { housingLimited:CityFlag; amenityDeficit:CityFlag; starving:CityFlag; loyaltyRisk:CityFlag; total:number }
+export type LessonEvidence = {lessonId:string;horizon:number;opportunities:number;confirmed:number;independentMatches:number}
 export type Stats = {
+  cityHealth?: CityHealth
   turn: number
   cities: number
   population: number
@@ -32,6 +36,8 @@ export type Deduction = {
 
 export type TurnEvaluation = {
   planId: string
+  version?: string
+  decisionQuality?: { cityManagement:number|null; opportunity:number|null; strategy:number|null }
   matchId: string
   turn: number
   session: string
@@ -82,6 +88,16 @@ export type DynamicLesson = {
   condition: Record<string, unknown>
   advice: string
   antiPattern: string
+  expectedOutcome?: string
+  failureCondition?: string
+  counterExamples?: Array<{
+    matchId?: string
+    turn?: number
+    source: 'auto_gate' | 'controlled_experiment' | 'manual'
+    reason: string
+    recordedAt: string
+  }>
+  parentId?: string | null
   status: 'candidate' | 'gating' | 'trial' | 'active' | 'retired' | 'locked_disabled' | 'locked_active'
   stage: LessonStage
   confidence: number
@@ -94,6 +110,8 @@ export type DynamicLesson = {
     gateRuns: number
     gatePasses: number
     lastAppliedTurn?: number
+    controlledWins?: number
+    controlledRegressions?: number
   }
   sourcePlanIds: string[]
   sources?: LessonSourceRef[]
@@ -153,6 +171,16 @@ export type WorkerStatus = {
 }
 
 export type RunTurnPoint = {
+  evaluatorVersion?:string
+  horizonSettled?:number|null
+  powerCoverage?:number
+  cityHealth?:CityHealth
+  cityManagementScore?:number|null
+  opportunityScore?:number|null
+  victory?:{type:string|null;own:number|null;unit?:string;leadingRival:{player:number;score:number|null}|null;observedRivals:number}
+  militaryStrength?:number|null
+  diplomaticInfluence?:number|null
+  faithPerTurn?:number|null
   turn: number
   overallScore: number | null
   executionScore: number | null
@@ -215,7 +243,7 @@ export type ExperimentComparison = {
   groups: { group: string; runCount: number; latestAt: string }[]
   powerProfile: {
     goal: string
-    weights: Record<'science' | 'growth' | 'production' | 'culture' | 'military' | 'economy' | 'era', number>
+    weights: Record<'science' | 'growth' | 'production' | 'culture' | 'military' | 'economy' | 'era' | 'cityHealth' | 'diplomacy' | 'religion', number>
   }
   commonMaxTurn: number
   runs: ExperimentRun[]
@@ -241,6 +269,8 @@ export type ExperimentComparison = {
 }
 
 export type GlobalLearningPayload = {
+  evidence?:LessonEvidence[]
+  evaluatorVersion?:string
   version: string
   ruleset: string
   rulesets: string[]
@@ -250,7 +280,35 @@ export type GlobalLearningPayload = {
   worker: WorkerStatus
 }
 
+export type ControlledRun = {
+  matchId:string;runIndex:number;pair:string;arm:'control'|'candidate';candidateId:string;title:string;checkpoint:number
+  state:'pending'|'invalid'|'complete';metric:{name:string;value:number|null}|null;incidents:number|null;coverage:number;applied:number
+}
+export type ControlledPair = {
+  pair:string;candidateId:string;title:string;checkpoint:number;control:ControlledRun|null;candidate:ControlledRun|null
+  result:'pending'|'improved'|'neutral'|'regressed';delta:number|null;incidentDelta:number|null
+  pareto?:boolean
+  differences?:Record<string,number|null>|null
+}
+export type LessonLineage = {
+  current: DynamicLesson
+  ancestors: DynamicLesson[]
+  descendants: DynamicLesson[]
+  siblings: DynamicLesson[]
+}
+
 export type ExperimentsLearningPayload = {
+  evaluatorVersion?:string
+  controlled?:{
+    runs:ControlledRun[]
+    pairs:ControlledPair[]
+    paretoSummary?:Array<{
+      pair:string;candidateId:string;title:string;save:string;checkpoint:number
+      delta:number|null;incidentDelta:number|null;differences:Record<string,number|null>|null
+    }>
+  }
+  predictionReadiness?:{verifiedGames:number;independentSaves:number;wins:number;losses:number;ready:boolean}
+  testable?:Array<{id:string;title:string;ruleset:string}>
   version: string
   experiment: ExperimentComparison
   worker: WorkerStatus
@@ -280,6 +338,9 @@ export type MatchLearningPayload = {
   }
   limit: number | null
   turns: TurnRecord[]
+  rollups?:TurnEvaluation[]
+  monitoring?:{domains:Array<{domain:string;available:number;reported:number}>;commitments:Array<{action_code:string;parameters:Record<string,unknown>;turn:number;due_turn:number;status:string}>;fulfilled:number;overdue:number;pending:number;fulfillmentRate:number|null}
+  evaluatorVersion?:string
   appliedSummary?: {
     totalApplications: number
     uniqueLessons: number

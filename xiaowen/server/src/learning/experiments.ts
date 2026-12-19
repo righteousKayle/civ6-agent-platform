@@ -1,5 +1,8 @@
+import { cityHealthSummary, victorySummary, type CityTelemetry, type VictoryProgress } from "../domain/cityHealth.js"
+import { EVALUATOR_VERSION, aggregateTurnEvaluations, evaluateTimeline } from "./evaluator.js"
+import { evaluationFrames } from "./review.js"
 import { createHash } from 'node:crypto'
-import { nationalPower, powerProfile } from './nationalPower.js'
+import { nationalPowerBreakdown, powerProfile } from './nationalPower.js'
 import type { PoolClient } from 'pg'
 import { pool, queryAll, queryOne } from '../db.js'
 import type { WorldState } from '../domain/world.js'
@@ -202,6 +205,16 @@ export async function updateMatchExperimentGroup(matchId: string, newGroupRaw: s
 
 export interface RunTurnPoint {
   turn: number
+  evaluatorVersion?: string
+  cityHealth?: ReturnType<typeof cityHealthSummary>
+  victory?: ReturnType<typeof victorySummary>
+  militaryStrength?: number | null
+  powerCoverage?: number
+  diplomaticInfluence?: number | null
+  faithStock?: number | null
+  cityManagementScore?: number | null
+  opportunityScore?: number | null
+  hasSnapshot?: boolean
   overallScore: number | null
   executionScore: number | null
   tacticalScore: number | null
@@ -311,7 +324,9 @@ export function computeCommonTurnDelta(runs: ExperimentRunComparison[]) {
   const latest = runs[runs.length - 1]
   const baseMax = base.series.at(-1)?.turn ?? base.currentTurn
   const latestMax = latest.series.at(-1)?.turn ?? latest.currentTurn
-  const commonTurn = Math.min(baseMax, latestMax)
+  const eligible = new Set(base.series.filter(p => p.hasSnapshot !== false).map(p => p.turn))
+  const commonTurn = Math.max(0, ...latest.series.filter(p => eligible.has(p.turn) && p.hasSnapshot !== false &&
+    p.turn <= Math.min(baseMax, latestMax)).map(p => p.turn))
   if (commonTurn <= 0) return null
 
   const baselineByTurn = new Map(base.series.map((point) => [point.turn, point]))
@@ -319,13 +334,17 @@ export function computeCommonTurnDelta(runs: ExperimentRunComparison[]) {
   for (const point of latest.series) {
     const baseline = baselineByTurn.get(point.turn)
     if (point.turn > commonTurn || point.overallScore == null || baseline?.overallScore == null) continue
-    if (point.horizonSettled !== baseline.horizonSettled) continue
+    if (point.horizonSettled !== baseline.horizonSettled || point.evaluatorVersion !== baseline.evaluatorVersion) continue
     differences.push(point.overallScore - baseline.overallScore)
   }
   const basePt = baselineByTurn.get(commonTurn)
   const latestPt = latest.series.find((point) => point.turn === commonTurn)
-  const baseSevere = base.series.filter((p) => p.turn <= commonTurn && p.severe).length
-  const latestSevere = latest.series.filter((p) => p.turn <= commonTurn && p.severe).length
+  const comparableTurns = new Set(latest.series.filter(p => p.turn <= commonTurn &&
+    p.overallScore != null && baselineByTurn.get(p.turn)?.overallScore != null &&
+    p.horizonSettled === baselineByTurn.get(p.turn)?.horizonSettled && p.evaluatorVersion === baselineByTurn.get(p.turn)?.evaluatorVersion).map(p => p.turn))
+  const baseSevere = base.series.filter(p => comparableTurns.has(p.turn) && p.severe).length
+  const latestSevere = latest.series.filter(p => comparableTurns.has(p.turn) && p.severe).length
+  const shared = new Set(latest.series.filter(p => p.turn <= commonTurn && eligible.has(p.turn)).map(p => p.turn))
 
   return {
     baselineRun: base.runIndex,
@@ -340,8 +359,8 @@ export function computeCommonTurnDelta(runs: ExperimentRunComparison[]) {
       : null,
     severeIncidentsDelta: latestSevere - baseSevere,
     blockedActionsDelta:
-      latest.blockedTurns.filter((turn) => turn <= commonTurn).length -
-      base.blockedTurns.filter((turn) => turn <= commonTurn).length,
+      latest.blockedTurns.filter(turn => shared.has(turn)).length -
+      base.blockedTurns.filter(turn => shared.has(turn)).length,
     citiesDelta: basePt && latestPt ? latestPt.cities - basePt.cities : null,
     populationDelta: basePt && latestPt ? latestPt.population - basePt.population : null,
     scienceDelta:
@@ -426,7 +445,7 @@ export async function buildExperimentComparison(
     [group],
   )
 
-  const profile = powerProfile(matchRows.map((row) => row.victory_goal || ''))
+  const profile = powerProfile([matchRows[0]?.victory_goal || ''])
   const baselineByTurn = new Map<number, RunTurnPoint>()
   const baselineSave = matchRows[0]?.save_identity || ''
   const baselineFp = matchRows[0]?.spawn_fingerprint || ''
@@ -436,6 +455,12 @@ export async function buildExperimentComparison(
     const [turnRows, evalRows, execStats, appStats] = await Promise.all([
       queryAll<{
         turn_number: number
+        city_data: Array<CityTelemetry & { population?: number; loyalty?: number | null }>
+        victory_progress: VictoryProgress | null
+        victory_player: number | null
+        faith_stock: number | null
+        military_strength: number | null
+        diplomatic_influence: number | null
         cities_count: number
         population: number
         units_count: number
@@ -450,7 +475,12 @@ export async function buildExperimentComparison(
         era_score: string | null
         gold_per_turn: number | null
       }>(
-        `SELECT t.turn_number,
+        `SELECT t.turn_number, t.cities_json AS city_data,
+                t.resources_json->'victory_progress' AS victory_progress,
+                (t.resources_json->>'victory_player')::int AS victory_player,
+                (t.resources_json->>'faith')::real AS faith_stock,
+                (t.resources_json->>'military_strength')::real AS military_strength,
+                (t.resources_json->>'diplomatic_influence')::real AS diplomatic_influence,
                 jsonb_array_length(t.cities_json)::int AS cities_count,
                 COALESCE((SELECT sum((c->>'population')::int) FROM jsonb_array_elements(t.cities_json) c), 0)::int AS population,
                 jsonb_array_length(t.units_json)::int AS units_count,
@@ -473,25 +503,15 @@ export async function buildExperimentComparison(
          ORDER BY t.turn_number ASC`,
         [m.id],
       ),
-      queryAll<{
-        turn_number: number
-        overall_score: number
-        execution_score: number
-        tactical_score: number
-        economy_score: number
-        horizon_settled: number
-        tempo_score: number | null
-        severe_incident: boolean
-        metrics_json: { now?: { production?: number; cities?: number; population?: number; science?: number | null; culture?: number | null; gold?: number | null; income?: number | null } }
-      }>(
-        `SELECT DISTINCT ON (turn_number)
-                turn_number, overall_score, execution_score, tactical_score, economy_score, tempo_score,
-                horizon_settled, severe_incident, metrics_json
-         FROM turn_evaluations
-         WHERE match_id = $1
-         ORDER BY turn_number ASC, updated_at DESC`,
-        [m.id],
-      ),
+      evaluationFrames(m.id).then(rows => {
+        const rolls = aggregateTurnEvaluations(evaluateTimeline(rows))
+        return rolls.map(e => ({
+          turn_number: e.turn, version: EVALUATOR_VERSION, overall_score: e.overallScore,
+          execution_score: e.executionScore, tactical_score: e.tacticalScore,
+          economy_score: e.economyScore, tempo_score: e.tempoScore, horizon_settled: e.horizonSettled,
+          severe_incident: e.severeIncident, metrics_json: e.metrics,
+        }))
+      }),
       queryAll<{ turn_number: number }>(
         `SELECT turn_number FROM action_executions
          WHERE match_id = $1 AND status IN ('blocked', 'failed')`,
@@ -514,6 +534,15 @@ export async function buildExperimentComparison(
       const eraScore = readEraScore(t?.era_score_value ?? null, t?.era_score ?? null)
       const point: RunTurnPoint = {
         turn: tn,
+        evaluatorVersion: e?.version,
+        hasSnapshot: Boolean(t),
+        cityHealth: t ? cityHealthSummary(t.city_data) : undefined,
+        victory: t?.victory_player != null ? victorySummary(t.victory_progress ?? undefined, t.victory_player, m.victory_goal || '') : undefined,
+        faithStock: t?.faith_stock ?? null,
+        militaryStrength: t?.military_strength ?? null,
+        diplomaticInfluence: t?.diplomatic_influence ?? null,
+        cityManagementScore: e?.metrics_json.decisionQuality?.cityManagement ?? null,
+        opportunityScore: e?.metrics_json.decisionQuality?.opportunity ?? null,
         overallScore: e ? Number(e.overall_score) : null,
         executionScore: e ? Number(e.execution_score) : null,
         tacticalScore: e ? Number(e.tactical_score) : null,
@@ -528,17 +557,21 @@ export async function buildExperimentComparison(
         powerScore: null,
         science: t?.science ?? em?.science ?? null,
         culture: t?.culture ?? em?.culture ?? null,
-        production: Number(em?.production ?? t?.production ?? 0),
+        production: Number(t?.production ?? em?.production ?? 0),
         gold: t?.gold ?? em?.gold ?? null,
         eraScore,
         goldenAgeGap: goldenAgeGap(eraScore, t?.golden_age_threshold ?? null, t?.era_score ?? null),
         horizonSettled: e?.horizon_settled ?? null,
         goldPerTurn: t?.gold_per_turn ?? em?.income ?? null,
       }
-      if (t || (em?.cities != null && em.population != null && em.production != null)) {
+      if (t) {
         if (runs.length === 0) baselineByTurn.set(tn, point)
         const baseline = baselineByTurn.get(tn)
-        if (baseline) point.powerScore = nationalPower(point, baseline, profile)
+        if (baseline) {
+          const power = nationalPowerBreakdown(point, baseline, profile)
+          point.powerScore = power.score
+          point.powerCoverage = power.coverage
+        }
       }
       return point
     })

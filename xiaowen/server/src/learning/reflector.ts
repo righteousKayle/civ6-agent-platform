@@ -1,3 +1,5 @@
+import { buildExperimentComparison } from "./experiments.js"
+import { nationalPower, powerProfile } from "./nationalPower.js"
 import { extractJsonObject } from '../agent/llmClient.js'
 import { pool, queryAll, queryOne } from '../db.js'
 import { translateCode } from '../domain/i18n.js'
@@ -22,16 +24,17 @@ import {
 import { metrics, type Frame, type Step } from './policy.js'
 
 const REFLECTOR_SYSTEM_PROMPT = `你是《文明 VI》AI「小文」的自动复盘官（Auto-Reflector）。
-你会收到一个低分或发生事故的历史回合（当时的局势摘要、小文做出的决策、系统扣分项、以及后续 1~5 回合的真实结果），以及经验库中已有的相关经验。
+你会收到一个低分或发生事故的历史回合（当时的局势摘要、小文做出的决策、系统扣分项、以及后续 1、5、15 回合的真实结果），以及经验库中已有的相关经验。
 
 你的任务：
 1. 精准归因：判断真正导致失分或事故的决策原因（不要事后诸葛亮编造当时不可见的信息）。
 2. 判断是否需要提炼或更新一条**可复用的通用经验**：
    - 如果问题纯属偶发或现有经验已完整覆盖，输出 "proposals": []。
-   - 否则输出 1~2 条高度具体、可执行的经验。每条经验必须带有结构化的 condition（用于程序精确匹配触发时机，禁止全空 condition）。
+   - 否则输出 1~2 条具有不同适用条件和可验证预期的经验。每条经验必须带有结构化的 condition（用于程序精确匹配触发时机，禁止全空 condition）。
 3. 可用的 condition 字段（仅限以下键，按需填写 1~4 个最关键的）：
    - 数字范围：min_turn, max_turn, min_cities, max_cities, min_defenders, max_defenders, max_campuses, max_holy_sites, max_commercials, max_specialty_districts
    - 布尔状态：has_threats, recently_threatened, has_low_hp_defender, has_exposed_builder, has_exposed_settler, has_builder, has_settler, has_idle_builder, needs_production, needs_research, needs_civic, has_surplus_luxury, has_met_civs, has_diplomacy_dialogue, has_ranged_attack_option, needs_pantheon_faith, has_district_placement, has_unused_trade_route, can_upgrade_government
+   - 城市诊断布尔值：has_housing_bottleneck, has_amenity_deficit, has_food_deficit, has_loyalty_risk
    - 胜利方向数组：victory_goals（例如 ["科技", "征服"]）
 4. 可用的 category：tactical | economy | expansion | production | diplomacy | execution
 
@@ -57,6 +60,8 @@ export interface ReflectionProposal {
   condition: LessonCondition
   advice: string
   antiPattern: string
+  expectedOutcome?: string
+  failureCondition?: string
 }
 
 export interface ReflectionResult {
@@ -146,6 +151,8 @@ export function parseReflectionResponse(raw: string, maxProposals = 2): {
       condition,
       advice: advice.slice(0, 260),
       antiPattern: antiPattern.slice(0, 180),
+      expectedOutcome: typeof rec.expected_outcome === 'string' ? rec.expected_outcome.trim().slice(0, 180) : undefined,
+      failureCondition: typeof rec.failure_condition === 'string' ? rec.failure_condition.trim().slice(0, 180) : undefined,
     })
   }
   return { rootCause, proposals }
@@ -186,6 +193,7 @@ export async function reflectOnEvaluation(args: {
       metrics_now: evaluation.metrics.now,
       metrics_t1: evaluation.metrics.t1 ?? null,
       metrics_t5: evaluation.metrics.t5 ?? null,
+      metrics_t15: evaluation.metrics.t15 ?? null,
       macro_state: {
         districts: macroNow.districts,
         pantheon: macroNow.pantheon.status,
@@ -246,6 +254,8 @@ export async function reflectOnEvaluation(args: {
         condition: p.condition,
         advice: p.advice,
         antiPattern: p.antiPattern,
+        expectedOutcome: p.expectedOutcome,
+        failureCondition: p.failureCondition,
         sourcePlanId: frame.id,
         mergeIntoId: p.mergeIntoId,
       })
@@ -694,6 +704,7 @@ export interface StageMacroAuditDigest {
     holy_sites: number
     commercials: number
     trade: string
+    city_health?: ReturnType<typeof metrics>['cityHealth']
   }>
   city_build_history: Array<{ city: string; pop: number; builds: string[] }>
   current_gaps: string[]
@@ -840,6 +851,7 @@ export function buildMacroAuditDigest(args: {
       holy_sites: m.holySites,
       commercials: m.commercials,
       trade: `${m.tradeUsed}/${m.tradeCapacity}`,
+      city_health:m.cityHealth,
     }
   })
 
@@ -939,59 +951,23 @@ export async function findPeerBestAtTurn(matchId: string, targetTurn: number): P
   )
   if (!cur?.experiment_group) return null
 
-  const peers = await queryAll<{
-    run_index: number
-    turn_number: number
-    cities_count: number
-    population: number
-    science: number | null
-    culture: number | null
-    faith: number | null
-    gold_per_turn: number | null
-    production: number
-  }>(
-    `SELECT DISTINCT ON (m.id)
-            m.run_index,
-            t.turn_number,
-            jsonb_array_length(t.cities_json)::int AS cities_count,
-            COALESCE((SELECT sum((c->>'population')::int) FROM jsonb_array_elements(t.cities_json) c), 0)::int AS population,
-            (t.resources_json->>'science_per_turn')::real AS science,
-            (t.resources_json->>'culture_per_turn')::real AS culture,
-            (t.resources_json->>'faith_per_turn')::real AS faith,
-            (t.resources_json->>'gold_per_turn')::real AS gold_per_turn,
-            COALESCE((SELECT sum(COALESCE((c->>'production_yield')::real,
-                     CASE WHEN jsonb_typeof(c->'production') = 'number' THEN (c->>'production')::real END))
-                     FROM jsonb_array_elements(t.cities_json) c), 0)::real AS production
-     FROM matches m
-     JOIN match_turns t ON t.match_id = m.id
-     WHERE m.experiment_group = $1
-       AND m.id <> $2
-       AND t.turn_number <= $3
-       AND t.turn_number >= GREATEST(1, $3 - 3)
-     ORDER BY m.id, t.turn_number DESC`,
-    [cur.experiment_group, matchId, targetTurn],
-  )
-  if (peers.length === 0) return null
+  const comparison = await buildExperimentComparison(matchId,cur.experiment_group)
+  const current = comparison.runs.find(r=>r.matchId===matchId)
+  const base = current?.series.find(p=>p.turn===targetTurn && p.hasSnapshot!==false)
+  if (!current || !base) return null
+  const profile=powerProfile([current.victoryGoal])
+  const peers=comparison.runs.filter(r=>r.matchId!==matchId && r.sameSpawnAsBaseline && current.sameSpawnAsBaseline &&
+    r.victoryGoal===current.victoryGoal).flatMap(r=>{
+      const p=r.series.find(point=>point.turn===targetTurn && point.hasSnapshot!==false)
+      const score=p?nationalPower(p,base,profile):null
+      return p&&score!=null?[{r,p,score}]:[]
+    }).sort((a,b)=>b.score-a.score)
+  const best=peers[0]
+  if(!best)return null
+  return {runIndex:best.r.runIndex,turn:best.p.turn,cities:best.p.cities,population:best.p.population,
+    science:best.p.science,culture:best.p.culture,faithPerTurn:best.p.faithPerTurn,
+    goldPerTurn:best.p.goldPerTurn,production:best.p.production}
 
-  const scorePeer = (p: (typeof peers)[number]) =>
-    p.cities_count * 12 +
-    p.population * 2 +
-    (p.science ?? 0) * 1.5 +
-    (p.culture ?? 0) * 1.5 +
-    p.production * 0.6
-  peers.sort((a, b) => scorePeer(b) - scorePeer(a))
-  const best = peers[0]
-  return {
-    runIndex: best.run_index,
-    turn: best.turn_number,
-    cities: best.cities_count,
-    population: best.population,
-    science: best.science,
-    culture: best.culture,
-    faithPerTurn: best.faith,
-    goldPerTurn: best.gold_per_turn,
-    production: Math.round(best.production * 10) / 10,
-  }
 }
 
 export interface StageMacroAuditResult {
@@ -1075,11 +1051,13 @@ export async function runStageMacroAudit(args: {
         condition: p.condition,
         advice: p.advice,
         antiPattern: p.antiPattern,
+        expectedOutcome: p.expectedOutcome,
+        failureCondition: p.failureCondition,
         sourcePlanId,
         mergeIntoId: p.mergeIntoId,
-        // Macro-audit lessons enter trial directly with conservative confidence so they take effect
+        // Candidates remain isolated until they have independent evidence.
         // immediately on the next turn and are promoted/retired by real-match lifecycle tracking.
-        initialStatus: 'trial',
+        initialStatus: 'candidate',
         initialConfidence: 0.62,
       })
       createdOrUpdated.push(saved)
@@ -1111,6 +1089,127 @@ export async function runStageMacroAudit(args: {
     proposals,
     createdOrUpdated,
     digest,
+  }
+}
+
+const GEPA_SYSTEM_PROMPT = `你是《文明 VI》策略进化引擎（GEPA）。
+你会收到一条基线经验（或一组帕累托前沿优势策略）以及历史失败/反例摘要。
+请针对同一类决策问题，生成 **3 条彼此策略取向明显不同、可独立对照验证** 的候选经验变体：
+- 变体 A：偏向稳健/安全/低风险（conservative）
+- 变体 B：偏向激进/节奏/高收益（aggressive）
+- 变体 C：偏向条件动态权衡（adaptive，例如同时考虑住房、宜居度、军事威胁或机会成本）
+
+每条变体必须包含：
+- category（tactical | economy | expansion | production | diplomacy | execution）
+- title（8-20字，能体现与基线的策略区别）
+- condition（1-4个精确条件字段，禁止全空）
+- advice（30-120字，明确给出行动规则）
+- anti_pattern（15-60字，何时不适用）
+- expected_outcome（15-60字，预期改善的核心指标）
+- failure_condition（15-60字，什么结果算证伪/回滚）
+
+严格输出单个 JSON 对象：
+{
+  "rationale": "一句话说明本次多候选分叉的对比假设（不超过80字）",
+  "variants": [
+    {
+      "category": "economy",
+      "title": "...",
+      "condition": { "min_turn": 10 },
+      "advice": "...",
+      "anti_pattern": "...",
+      "expected_outcome": "...",
+      "failure_condition": "..."
+    }
+  ]
+}`
+
+export function parseGepaResponse(raw: string, maxVariants = 3): {
+  rationale: string
+  variants: ReflectionProposal[]
+} {
+  const parsed = extractJsonObject(raw) as { rationale?: unknown; variants?: unknown[] } | null
+  if (!parsed || typeof parsed !== 'object') {
+    return { rationale: 'GEPA 输出未能解析为合法 JSON', variants: [] }
+  }
+  const rationale =
+    typeof parsed.rationale === 'string' && parsed.rationale.trim()
+      ? parsed.rationale.trim().slice(0, 160)
+      : '生成多候选策略变体'
+  const { proposals } = parseReflectionResponse(
+    JSON.stringify({ root_cause: rationale, proposals: parsed.variants }),
+    maxVariants,
+  )
+  return { rationale, variants: proposals }
+}
+
+export interface GepaEvolutionResult {
+  rationale: string
+  parentLessonId: string | null
+  variants: ReflectionProposal[]
+  createdCandidates: LearnedLesson[]
+}
+
+export async function evolveCandidateStrategies(args: {
+  parentLesson: LearnedLesson
+  paretoPeers?: Array<{ title: string; delta: number | null; incidentDelta: number | null; differences: Record<string, number | null> | null }>
+  completionFn?: CoachCompletionFn
+  persist?: boolean
+}): Promise<GepaEvolutionResult> {
+  const persist = args.persist !== false
+  const complete = args.completionFn ?? runCoachCompletion
+  const payload = {
+    parent_lesson: {
+      id: args.parentLesson.id,
+      ruleset: args.parentLesson.ruleset,
+      category: args.parentLesson.category,
+      title: args.parentLesson.title,
+      condition: args.parentLesson.condition,
+      advice: args.parentLesson.advice,
+      anti_pattern: args.parentLesson.antiPattern,
+      expected_outcome: args.parentLesson.expectedOutcome ?? '',
+      failure_condition: args.parentLesson.failureCondition ?? '',
+      counter_examples: (args.parentLesson.counterExamples ?? []).slice(0, 6),
+    },
+    pareto_frontier_peers: (args.paretoPeers ?? []).slice(0, 6),
+  }
+  const res = await complete({
+    messages: [
+      { role: 'system', content: GEPA_SYSTEM_PROMPT },
+      { role: 'user', content: JSON.stringify(payload, null, 2) },
+    ],
+    maxTokens: 2048,
+    temperature: 0.55,
+    reasoningEffort: 'low',
+    reasoningBudgetTokens: 1024,
+  })
+  const { rationale, variants } = parseGepaResponse(res.content, 3)
+  const createdCandidates: LearnedLesson[] = []
+  if (persist) {
+    for (const v of variants) {
+      const saved = await upsertAutoLesson({
+        ruleset: args.parentLesson.ruleset === 'ALL' ? 'ALL' : args.parentLesson.ruleset,
+        origin: 'auto_reflect',
+        category: v.category,
+        title: v.title,
+        condition: v.condition,
+        advice: v.advice,
+        antiPattern: v.antiPattern,
+        expectedOutcome: v.expectedOutcome,
+        failureCondition: v.failureCondition,
+        sourcePlanId: args.parentLesson.sourcePlanIds[0] ?? '',
+        mergeIntoId: args.parentLesson.id,
+        initialStatus: 'candidate',
+        initialConfidence: 0.5,
+      })
+      if (saved.id !== args.parentLesson.id) createdCandidates.push(saved)
+    }
+  }
+  return {
+    rationale,
+    parentLessonId: args.parentLesson.id,
+    variants,
+    createdCandidates,
   }
 }
 

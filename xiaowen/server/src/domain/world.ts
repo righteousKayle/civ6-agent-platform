@@ -21,7 +21,9 @@ export interface WorldUnit {
   activity: number
 }
 
-export interface WorldCity {
+import { cityTelemetry, knownNumber, type CityTelemetry, type VictoryProgress, type TerminalResult } from "./cityHealth.js"
+
+export interface WorldCity extends CityTelemetry {
   id: number
   name: string
   x: number
@@ -35,7 +37,7 @@ export interface WorldCity {
   science: number
   gold: number
   defense: number
-  loyalty: number
+  loyalty: number | null
 }
 
 export type ObservationQuality = 'trusted' | 'degraded'
@@ -64,7 +66,16 @@ export interface WorldState {
   availableResearch: string[]
   availableCivics: string[]
   availableProduction: Record<string, string[]>
+  productionOptions?: LiveInspectResult["production_options"]
+  researchDetails?: LiveInspectResult["research_details"]
+  strategicContext?: LiveInspectResult["strategic_context"]
+  settlerSites?: LiveInspectResult["settler_sites"]
   purchaseOptions?: LiveInspectResult['purchase_options']
+  terminal?: TerminalResult
+  techCount?: number
+  civicCount?: number
+  militaryStrength?: number
+  victoryProgress?: VictoryProgress
   cityBuildings?: LiveInspectResult['city_buildings']
   availablePolicies: Record<string, string[]>
   availableGovernments: string[]
@@ -246,7 +257,8 @@ export function buildWorldStateFromBridge(
       science: Number(rawC.science ?? 0),
       gold: Number(rawC.gold ?? 0),
       defense: Number(c.defense ?? 0),
-      loyalty: Number(c.loyalty ?? 100),
+      loyalty: knownNumber(c.loyalty),
+      ...cityTelemetry(c),
     }
   }
 
@@ -287,7 +299,16 @@ export function buildWorldStateFromBridge(
     availableCivics: Array.isArray(inspect.available_civics) ? [...inspect.available_civics] : [],
     availableProduction: inspect.available_production || {},
     purchaseOptions: inspect.purchase_options,
+    productionOptions:inspect.production_options,
+    researchDetails:inspect.research_details,
+    strategicContext:inspect.strategic_context,
+    settlerSites:inspect.settler_sites,
     cityBuildings: inspect.city_buildings,
+    victoryProgress: inspect.victory_progress,
+    militaryStrength: inspect.military_strength,
+    terminal:inspect.terminal,
+    techCount:inspect.tech_count,
+    civicCount:inspect.civic_count,
     availablePolicies: inspect.available_policies || {},
     availableGovernments: Array.isArray(inspect.available_governments) ? [...inspect.available_governments] : [],
     readyUnit: inspect.ready_unit ?? null,
@@ -419,6 +440,11 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     policies: w.policies,
     dialogue: w.dialogue ?? undefined,
     units: w.units,
+    victory_progress: w.victoryProgress,
+    military_strength: w.militaryStrength,
+    terminal:w.terminal,
+    tech_count:w.techCount,
+    civic_count:w.civicCount,
     cities: Object.fromEntries(
       Object.entries(w.cities).map(([id, c]) => [
         id,
@@ -442,6 +468,10 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     attack_options: w.attackOptions,
     available_production: w.availableProduction,
     purchase_options: w.purchaseOptions,
+    production_options:w.productionOptions,
+    research_details:w.researchDetails,
+    strategic_context:w.strategicContext,
+    settler_sites:w.settlerSites,
     city_buildings: w.cityBuildings,
     available_policies: w.availablePolicies,
     available_governments: w.availableGovernments,

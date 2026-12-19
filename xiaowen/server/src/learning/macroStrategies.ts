@@ -49,7 +49,7 @@ export const CORE_MACRO_STRATEGIES: CoreStrategySeed[] = [
     trigger_condition: '已解锁写作且 placement_candidates 出现学院，周边无紧急军事危机且学院数为 0 或高人口城有空区域槽',
     steps: [
       '从 placement_candidates 挑选高相邻加成地块（优先邻山脉、地热裂隙、礁石）',
-      '尽早拍下学院锁定区域造价，避免在无紧急需求时连续建造粮仓/水磨把首座学院拖到 T60 之后',
+      '比较住房余量、净粮和下一人口区域槽；若短期有增长瓶颈，比较先放置学院锁造价、补粮仓再继续或直接完工的收益',
       '学院落地后优先评估补建图书馆与科技尤里卡联动',
     ],
     abandon_condition: '首都或边城正遭敌军压境需优先补守军/城墙，或正在抢建关键限时奇观时顺延',

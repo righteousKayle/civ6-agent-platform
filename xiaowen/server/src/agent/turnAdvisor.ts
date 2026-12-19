@@ -1,3 +1,5 @@
+import { parseCommitments, parseMonitored, type Commitment, type MonitorDomain } from "../learning/monitoring.js"
+import { cityHealth, compareHousingOptions, estimateEmpireAmenityDelta } from "../domain/cityHealth.js"
 import { chooseTurnStrategies, type StrategySelection } from './strategySelection.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
@@ -68,6 +70,8 @@ export interface SameTurnContext {
 export interface LocalModelTurnAdvice {
   thought_process: string
   turn_summary: string
+  monitored_domains?: MonitorDomain[]
+  commitments?: Commitment[]
   unit_final_actions: TurnActionStep[]
   defer_end_turn?: boolean
   continuation_note?: string
@@ -127,7 +131,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
    - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
    - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）。
-   - 和平发育期务必核对 decision_hints 中的 pantheon_window（缺信仰抢万神殿时及时插神王卡）、district_opportunities（尽早拍下学院/圣地/商业中心/港口/市政广场锁造价，勿连续盲造粮仓水磨拖延核心区域）、unused_trade_routes（有空商路槽优先补商人）与 pacing_gaps。
+   - 和平发育期务必核对 decision_hints 中的 pantheon_window（缺信仰抢万神殿时及时插神王卡）、district_opportunities（尽早拍下学院/圣地/商业中心/港口/市政广场锁造价，比较净粮、住房余量、下一人口槽、宜居供需和核心区域完工时间；住房或粮食受限时使用 production_options、purchase_options 的实际成本与 city_health，比较先补粮仓/水磨、先锁区域再切换及购买，估算未来 5/15/30 回合的完工与下一人口槽；缺测不要臆测）、unused_trade_routes（有空商路槽优先补商人）与 pacing_gaps。
 5. 主要文明外交与交易（依据 diplomacy_details 与 extra_luxuries）：
    - 可输出 open_diplomacy，parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}（interaction 必须来自该文明的 available_actions）；
    - 若某文明有 incoming_deal，可输出 respond_to_deal，parameters={"target_player":id,"accept":true|false}；
@@ -154,10 +158,13 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 
 13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 判断保护关系，非可操作单位不能下令。唯一守军生命不超过 35 时避免冒险近战，近三回合有近城威胁时不要让唯一守军自动探索。生产时评估近期损失。
 14. 策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
+15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 严格输出单个 JSON 对象：
 {
   "thought_process": "简要中文决策依据与预期结果",
   "turn_summary": "一句话总结本批待执行步骤（不超过 45 字）",
+  "monitored_domains": ["cities","victory","military","economy","technology","diplomacy"],
+  "commitments": [{"action_code":"set_production","parameters":{"city_id":1,"item":"DISTRICT_CAMPUS"},"due_turn":12}],
   "defer_end_turn": false,
   "continuation_note": "仅当 defer_end_turn=true 时填写下阶段待续计划（如：待下段建造者加速后切回原队列），否则留空字符串",
   "steps": [
@@ -401,6 +408,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     available_civics: inspect.available_civics || [],
     available_production: inspect.available_production || {},
     purchase_options: inspect.purchase_options || {},
+    production_options: inspect.production_options ?? null,
+    research_details: inspect.research_details ?? null,
     placement_candidates: inspect.placement_candidates || [],
     city_districts: inspect.city_districts || {},
     built_wonders: inspect.built_wonders || [],
@@ -496,6 +505,26 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         ? { unused_trade_routes: macroHints.unused_trade_routes }
         : {}),
       ...(macroHints.pacing_gaps.length > 0 ? { pacing_gaps: macroHints.pacing_gaps } : {}),
+      ...(() => {
+        const cityList = Object.entries(inspect.cities || {}).map(([id, c]) => ({
+          id: Number(id),
+          name: c.name,
+          science: c.science,
+          culture: c.culture,
+          production: c.production_yield,
+          gold: c.gold,
+          faith: c.faith,
+          amenities: c.amenities,
+          amenities_needed: c.amenities_needed,
+        }))
+        const plus1 = estimateEmpireAmenityDelta(cityList, 1)
+        const minus1 = estimateEmpireAmenityDelta(cityList, -1)
+        if (plus1.observedCities === 0) return {}
+        return {
+          empire_amenity_delta_if_plus1: plus1,
+          empire_amenity_delta_if_minus1: minus1,
+        }
+      })(),
     },
     risk_feedback: params.riskFeedback,
     current_research: inspect.research,
@@ -507,6 +536,21 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     unit_progression: params.unitProgression,
     attack_options: inspect.attack_options || [],
     already_acted_units_count: params.units.length - actionableUnits.length,
+    city_health: Object.entries(inspect.cities || {}).map(([id, city]) => ({
+      city_id:Number(id),...cityHealth(city),
+      housing_plan_comparison: compareHousingOptions(
+        city,
+        inspect.production_options?.[id],
+        inspect.purchase_options?.[id],
+        inspect.economy?.gold,
+      ),
+      power_required:city.power_required??null,power_supplied:city.power_supplied??null,
+      production_cost:city.production_cost??null,production_progress:city.production_progress??null,
+    })),
+    victory_progress: inspect.victory_progress ?? null,
+    strategic_context: inspect.strategic_context ?? null,
+    tech_count:inspect.tech_count ?? null,
+    civic_count:inspect.civic_count ?? null,
     cities: params.cities,
     economy: inspect.economy || null,
     strategic_resources: inspect.strategic_resources || {},
@@ -2195,6 +2239,8 @@ export function normalizeTurnAdviceFromModelStream(
   return {
     thought_process: combinedThought,
     turn_summary: turnSummary,
+    monitored_domains:parseMonitored(parsed.monitored_domains),
+    commitments:parseCommitments(parsed.commitments,inspect.turn),
     unit_final_actions: finalOrdered,
     defer_end_turn: shouldDeferEndTurn,
     continuation_note: shouldDeferEndTurn && rawContinuationNote ? rawContinuationNote : undefined,

@@ -1,3 +1,4 @@
+import { cityHealthSummary } from "../domain/cityHealth.js"
 import { createHash } from 'node:crypto'
 import { pool, queryAll, queryOne } from '../db.js'
 import { UNIT_TYPE_ZH } from '../domain/i18n.js'
@@ -52,6 +53,10 @@ export interface LessonCondition {
   has_district_placement?: boolean
   has_unused_trade_route?: boolean
   can_upgrade_government?: boolean
+  has_housing_bottleneck?: boolean
+  has_amenity_deficit?: boolean
+  has_food_deficit?: boolean
+  has_loyalty_risk?: boolean
   victory_goals?: string[]
   leaders?: string[]
   civilizations?: string[]
@@ -66,6 +71,8 @@ export interface LessonStats {
   gateRuns: number
   gatePasses: number
   lastAppliedTurn?: number
+  controlledWins?: number
+  controlledRegressions?: number
   lastGateAt?: string
   lastGateVerdict?: 'pass' | 'fail' | 'inconclusive'
   lastGateEvalWatermark?: string
@@ -83,6 +90,14 @@ export interface LessonSourceRef {
   turns: number[]
 }
 
+export interface CounterExample {
+  matchId?: string
+  turn?: number
+  source: 'auto_gate' | 'controlled_experiment' | 'manual'
+  reason: string
+  recordedAt: string
+}
+
 export interface LearnedLesson {
   id: string
   ruleset: string
@@ -92,10 +107,14 @@ export interface LearnedLesson {
   condition: LessonCondition
   advice: string
   antiPattern: string
+  expectedOutcome?: string
+  failureCondition?: string
+  counterExamples?: CounterExample[]
   status: LessonStatus
   confidence: number
   stats: LessonStats
   sourcePlanIds: string[]
+  parentId?: string | null
   createdAt?: string
   updatedAt?: string
 }
@@ -153,6 +172,7 @@ const BOOL_CONDITION_KEYS = [
   'has_district_placement',
   'has_unused_trade_route',
   'can_upgrade_government',
+  'has_housing_bottleneck', 'has_amenity_deficit', 'has_food_deficit', 'has_loyalty_risk',
 ] as const
 
 export function sanitizeCondition(raw: unknown): LessonCondition {
@@ -214,7 +234,14 @@ export function extractWorldFeatures(w: WorldState, m: Memory, victoryGoal: stri
     pantheonChosenInHistory: m.pantheonChosen,
   })
 
+  const health = cityHealthSummary(cities)
+  const hasFlag = (flag: typeof health.housingLimited) => flag.count == null ? null :
+    flag.count > 0 ? true : flag.known === flag.total ? false : null
   return {
+    has_housing_bottleneck: hasFlag(health.housingLimited),
+    has_amenity_deficit: hasFlag(health.amenityDeficit),
+    has_food_deficit: hasFlag(health.starving),
+    has_loyalty_risk: hasFlag(health.loyaltyRisk),
     turn: w.turn,
     cities: cities.length,
     has_threats: hostiles.length > 0,
@@ -363,6 +390,10 @@ function rowToLesson(row: {
   confidence: number
   stats_json: Partial<LessonStats>
   source_plan_ids: string[]
+  parent_id?:string|null
+  expected_outcome?: string
+  failure_condition?: string
+  counter_examples_json?: CounterExample[]
   created_at?: string
   updated_at?: string
 }): LearnedLesson {
@@ -375,9 +406,13 @@ function rowToLesson(row: {
     condition: sanitizeCondition(row.condition_json),
     advice: row.advice,
     antiPattern: row.anti_pattern || '',
+    expectedOutcome: row.expected_outcome || '',
+    failureCondition: row.failure_condition || '',
+    counterExamples: Array.isArray(row.counter_examples_json) ? row.counter_examples_json : [],
     status: row.status,
     confidence: Number(row.confidence ?? 0.5),
     stats: { ...DEFAULT_STATS, ...(row.stats_json || {}) },
+    parentId:row.parent_id,
     sourcePlanIds: Array.isArray(row.source_plan_ids) ? row.source_plan_ids : [],
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -742,13 +777,6 @@ export async function selectLessonsForTurn(
   return selectMatchingLessonsFromList(all, w, m, victoryGoal, limit)
 }
 
-function normalizeTitleKey(s: string): string {
-  return s
-    .toLowerCase()
-    .replace(/[\s\p{P}\p{S}]+/gu, '')
-    .slice(0, 32)
-}
-
 export async function upsertAutoLesson(input: {
   ruleset: string
   origin?: 'auto_reflect' | 'user_feedback'
@@ -757,6 +785,8 @@ export async function upsertAutoLesson(input: {
   condition: LessonCondition
   advice: string
   antiPattern: string
+  expectedOutcome?: string
+  failureCondition?: string
   sourcePlanId: string
   mergeIntoId?: string | null
   initialStatus?: LessonStatus
@@ -773,105 +803,29 @@ export async function upsertAutoLesson(input: {
   const title = input.title.trim().slice(0, 60)
   const advice = input.advice.trim().slice(0, 260)
   const antiPattern = input.antiPattern.trim().slice(0, 180)
-
-  const existing = await listLessons(input.ruleset)
-  let target: LearnedLesson | undefined
-
-  if (input.mergeIntoId) {
-    target = existing.find((l) => l.id === input.mergeIntoId && l.origin !== 'builtin')
-  }
-  if (!target && origin !== 'user_feedback') {
-    const key = normalizeTitleKey(title)
-    target = existing.find(
-      (l) =>
-        l.origin !== 'user_feedback' &&
-        l.category === category &&
-        (normalizeTitleKey(l.title) === key ||
-          (Object.keys(cond).length > 0 && JSON.stringify(l.condition) === JSON.stringify(cond))),
-    )
-  }
-
-  if (target) {
-    // Do not overwrite builtin guardrails or manually locked lessons
-    if (target.origin === 'builtin' || target.status === 'locked_disabled' || target.status === 'locked_active') {
-      const mergedSources = Array.from(new Set([...target.sourcePlanIds, input.sourcePlanId].filter(Boolean))).slice(-20)
-      await pool.query(
-        `UPDATE learned_lessons SET source_plan_ids = $2::jsonb, updated_at = NOW() WHERE id = $1`,
-        [target.id, JSON.stringify(mergedSources)],
-      )
-      return (await getLessonById(target.id))!
-    }
-    const mergedSources = Array.from(new Set([...target.sourcePlanIds, input.sourcePlanId].filter(Boolean))).slice(-20)
-    const nextStatus: LessonStatus =
-      origin === 'user_feedback'
-        ? target.status === 'active'
-          ? 'active'
-          : 'trial'
-        : target.status === 'retired'
-          ? 'candidate'
-          : target.status
-    const nextConfidence =
-      origin === 'user_feedback' ? Math.max(target.confidence, initialConfidence) : target.confidence
-    const nextRuleset = origin === 'user_feedback' ? 'ALL' : target.ruleset
-    await pool.query(
-      `UPDATE learned_lessons
-       SET ruleset = $2,
-           origin = CASE WHEN $3 = 'user_feedback' THEN 'user_feedback' ELSE origin END,
-           advice = $4,
-           anti_pattern = CASE WHEN $5 <> '' THEN $5 ELSE anti_pattern END,
-           condition_json = CASE WHEN $6::jsonb <> '{}'::jsonb THEN $6::jsonb ELSE condition_json END,
-           status = $7,
-           confidence = $8,
-           source_plan_ids = $9::jsonb,
-           updated_at = NOW()
-       WHERE id = $1`,
-      [
-        target.id,
-        nextRuleset,
-        origin,
-        advice,
-        antiPattern,
-        JSON.stringify(cond),
-        nextStatus,
-        nextConfidence,
-        JSON.stringify(mergedSources),
-      ],
-    )
-    return (await getLessonById(target.id))!
-  }
+  const expectedOutcome = (input.expectedOutcome ?? '').trim().slice(0, 180)
+  const failureCondition = (input.failureCondition ?? '').trim().slice(0, 180)
 
   const prefix = origin === 'user_feedback' ? 'user' : 'auto'
-  const hash = createHash('sha1')
-    .update(`${effectiveRuleset}:${category}:${title}:${JSON.stringify(cond)}`)
-    .update(origin === 'user_feedback' ? JSON.stringify([advice, antiPattern]) : '')
-    .digest('hex')
-    .slice(0, 10)
+  const hash = createHash('sha256')
+    .update(JSON.stringify([effectiveRuleset, origin, category, title, cond, advice, antiPattern]))
+    .digest('hex').slice(0, 24)
   const id = `${prefix}:${hash}`
+  // A changed hypothesis is a new candidate. Its parent remains selectable and retains its evidence.
+  const parent = input.mergeIntoId ? await getLessonById(input.mergeIntoId) : null
+  const sources = Array.from(new Set([...(parent?.sourcePlanIds || []), input.sourcePlanId].filter(Boolean))).slice(-20)
   await pool.query(
     `INSERT INTO learned_lessons (
-       id, ruleset, origin, category, title, condition_json, advice, anti_pattern, status, confidence, stats_json, source_plan_ids
-     ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11::jsonb,$12::jsonb)
-     ON CONFLICT (id) DO ${origin === 'user_feedback' ? 'NOTHING' : `UPDATE SET
-       advice = EXCLUDED.advice,
-       anti_pattern = EXCLUDED.anti_pattern,
-       status = EXCLUDED.status,
-       confidence = GREATEST(learned_lessons.confidence, EXCLUDED.confidence),
-       source_plan_ids = EXCLUDED.source_plan_ids,
-       updated_at = NOW()`}`,
-    [
-      id,
-      effectiveRuleset,
-      origin,
-      category,
-      title,
-      JSON.stringify(cond),
-      advice,
-      antiPattern,
-      initialStatus,
-      initialConfidence,
-      JSON.stringify(DEFAULT_STATS),
-      JSON.stringify(input.sourcePlanId ? [input.sourcePlanId] : []),
-    ],
+       id, ruleset, origin, category, title, condition_json, advice, anti_pattern,
+       expected_outcome, failure_condition, status, confidence, stats_json, source_plan_ids, parent_id
+     ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,$15)
+     ON CONFLICT (id) DO UPDATE SET
+       source_plan_ids = (SELECT COALESCE(jsonb_agg(DISTINCT v), '[]'::jsonb)
+         FROM jsonb_array_elements(learned_lessons.source_plan_ids || EXCLUDED.source_plan_ids) v),
+       expected_outcome = CASE WHEN learned_lessons.expected_outcome = '' THEN EXCLUDED.expected_outcome ELSE learned_lessons.expected_outcome END,
+       failure_condition = CASE WHEN learned_lessons.failure_condition = '' THEN EXCLUDED.failure_condition ELSE learned_lessons.failure_condition END`,
+    [id, effectiveRuleset, origin, category, title, JSON.stringify(cond), advice, antiPattern,
+      expectedOutcome, failureCondition, initialStatus, initialConfidence, JSON.stringify(DEFAULT_STATS), JSON.stringify(sources), parent?.id ?? null],
   )
   return (await getLessonById(id))!
 }
@@ -894,6 +848,8 @@ export async function updateLessonContent(
     title?: string
     advice?: string
     antiPattern?: string
+    expectedOutcome?: string
+    failureCondition?: string
     category?: LessonCategory
     condition?: LessonCondition
   },
@@ -905,19 +861,143 @@ export async function updateLessonContent(
     patch.advice !== undefined ? patch.advice.trim().slice(0, 260) || existing.advice : existing.advice
   const nextAnti =
     patch.antiPattern !== undefined ? patch.antiPattern.trim().slice(0, 180) : existing.antiPattern
+  const nextExpected =
+    patch.expectedOutcome !== undefined ? patch.expectedOutcome.trim().slice(0, 180) : (existing.expectedOutcome ?? '')
+  const nextFailure =
+    patch.failureCondition !== undefined ? patch.failureCondition.trim().slice(0, 180) : (existing.failureCondition ?? '')
   const nextCat = patch.category !== undefined ? sanitizeCategory(patch.category) : existing.category
   const nextCond = patch.condition !== undefined ? sanitizeCondition(patch.condition) : existing.condition
 
+  const sameCore = JSON.stringify([nextTitle, nextAdvice, nextAnti, nextCat, nextCond]) ===
+    JSON.stringify([existing.title, existing.advice, existing.antiPattern, existing.category, existing.condition])
+  if (sameCore) {
+    if (nextExpected === (existing.expectedOutcome ?? '') && nextFailure === (existing.failureCondition ?? '')) {
+      return existing
+    }
+    await pool.query(
+      `UPDATE learned_lessons SET expected_outcome=$2, failure_condition=$3, updated_at=NOW() WHERE id=$1`,
+      [id, nextExpected, nextFailure],
+    )
+    return getLessonById(id)
+  }
+  return upsertAutoLesson({
+    ruleset: existing.ruleset,
+    origin: existing.origin === 'user_feedback' ? 'user_feedback' : 'auto_reflect',
+    category: nextCat, title: nextTitle, advice: nextAdvice, antiPattern: nextAnti,
+    expectedOutcome: nextExpected, failureCondition: nextFailure, condition: nextCond,
+    sourcePlanId: '', mergeIntoId: existing.id, initialStatus: 'candidate', initialConfidence: 0.5,
+  })
+
+}
+
+export async function appendLessonCounterExample(id: string, example: Omit<CounterExample, 'recordedAt'>): Promise<void> {
+  const entry: CounterExample = { ...example, reason: example.reason.slice(0, 200), recordedAt: new Date().toISOString() }
   await pool.query(
     `UPDATE learned_lessons
-     SET title = $2, advice = $3, anti_pattern = $4, category = $5, condition_json = $6::jsonb, updated_at = NOW()
+     SET counter_examples_json = (
+       SELECT COALESCE(jsonb_agg(x), '[]'::jsonb) FROM (
+         SELECT x FROM jsonb_array_elements(COALESCE(learned_lessons.counter_examples_json, '[]'::jsonb) || jsonb_build_array($2::jsonb)) WITH ORDINALITY t(x, ord)
+         ORDER BY ord DESC LIMIT 12
+       ) s
+     ), updated_at = NOW()
      WHERE id = $1`,
-    [id, nextTitle, nextAdvice, nextAnti, nextCat, JSON.stringify(nextCond)],
+    [id, JSON.stringify(entry)],
   )
-  return getLessonById(id)
+}
+
+export interface LessonLineageResult {
+  current: LearnedLesson
+  ancestors: LearnedLesson[]
+  descendants: LearnedLesson[]
+  siblings: LearnedLesson[]
+}
+
+export async function getLessonLineage(id: string): Promise<LessonLineageResult | null> {
+  const current = await getLessonById(id)
+  if (!current) return null
+  const ancestors: LearnedLesson[] = []
+  let cursor = current.parentId
+  const seen = new Set<string>([current.id])
+  while (cursor && !seen.has(cursor) && ancestors.length < 10) {
+    seen.add(cursor)
+    const parent = await getLessonById(cursor)
+    if (!parent) break
+    ancestors.push(parent)
+    cursor = parent.parentId
+  }
+  const childRows = await queryAll<Parameters<typeof rowToLesson>[0]>(
+    `SELECT * FROM learned_lessons WHERE parent_id = $1 ORDER BY created_at DESC LIMIT 20`,
+    [current.id],
+  )
+  const siblingRows = current.parentId
+    ? await queryAll<Parameters<typeof rowToLesson>[0]>(
+        `SELECT * FROM learned_lessons WHERE parent_id = $1 AND id <> $2 ORDER BY created_at DESC LIMIT 20`,
+        [current.parentId, current.id],
+      )
+    : []
+  return {
+    current,
+    ancestors,
+    descendants: childRows.map(rowToLesson),
+    siblings: siblingRows.map(rowToLesson),
+  }
+}
+
+export function canRollbackPair(from: LearnedLesson, target: LearnedLesson, lineageIds: Set<string>): boolean {
+  if (from.origin === 'builtin' || target.origin === 'builtin') return false
+  if (from.id === target.id) return false
+  return lineageIds.has(target.id)
+}
+
+export async function rollbackLessonToVersion(
+  fromId: string,
+  targetId: string,
+): Promise<{ retired: LearnedLesson; restored: LearnedLesson } | null> {
+  const lineage = await getLessonLineage(fromId)
+  if (!lineage) return null
+  const related = [
+    ...lineage.ancestors,
+    ...lineage.descendants,
+    ...lineage.siblings,
+  ]
+  const target = related.find((l) => l.id === targetId)
+  if (!target || !canRollbackPair(lineage.current, target, new Set(related.map((l) => l.id)))) return null
+
+  const restoreStatus: LessonStatus =
+    (target.stats.controlledWins ?? 0) >= 3 && (target.stats.controlledRegressions ?? 0) === 0
+      ? 'active'
+      : 'trial'
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    await client.query(
+      `UPDATE learned_lessons SET status = 'retired', updated_at = NOW() WHERE id = $1`,
+      [fromId],
+    )
+    await client.query(
+      `UPDATE learned_lessons SET status = $2, updated_at = NOW() WHERE id = $1`,
+      [targetId, restoreStatus],
+    )
+    await client.query('COMMIT')
+  } catch (err) {
+    await client.query('ROLLBACK')
+    throw err
+  } finally {
+    client.release()
+  }
+  const retired = await getLessonById(fromId)
+  const restored = await getLessonById(targetId)
+  return retired && restored ? { retired, restored } : null
 }
 
 export async function deleteLessonById(id: string): Promise<boolean> {
   const res = await pool.query(`DELETE FROM learned_lessons WHERE id = $1 AND origin <> 'builtin'`, [id])
   return (res.rowCount ?? 0) > 0
+}
+
+/** Content identity also covers legacy IDs that predate immutable versions. */
+export function lessonFingerprint(lesson: LearnedLesson): string {
+  return createHash('sha256').update(JSON.stringify([
+    lesson.ruleset, lesson.category, lesson.title, lesson.condition, lesson.advice, lesson.antiPattern,
+  ])).digest('hex')
 }

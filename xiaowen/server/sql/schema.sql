@@ -319,3 +319,67 @@ CREATE TABLE IF NOT EXISTS user_feedback_queue (
   processed_at TIMESTAMPTZ
 );
 CREATE INDEX IF NOT EXISTS idx_user_feedback_queue_pending ON user_feedback_queue(status, created_at ASC);
+
+-- v0.0.2: preserve the original evaluation before recomputing historical plans.
+ALTER TABLE turn_evaluations ADD COLUMN IF NOT EXISTS evaluator_version TEXT NOT NULL DEFAULT 'legacy';
+CREATE TABLE IF NOT EXISTS evaluation_history (
+  plan_id TEXT REFERENCES decision_plans(id) ON DELETE CASCADE,
+  evaluator_version TEXT NOT NULL,
+  horizon INT NOT NULL,
+  evaluation_json JSONB NOT NULL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (plan_id, evaluator_version, horizon)
+);
+INSERT INTO evaluation_history (plan_id, evaluator_version, horizon, evaluation_json)
+SELECT plan_id, evaluator_version, horizon_settled, to_jsonb(e)
+FROM turn_evaluations e WHERE evaluator_version = 'legacy'
+ON CONFLICT DO NOTHING;
+
+ALTER TABLE evaluation_history ADD COLUMN IF NOT EXISTS latest_json JSONB;
+
+CREATE TABLE IF NOT EXISTS turn_evaluation_rollups (
+  match_id TEXT REFERENCES matches(id) ON DELETE CASCADE,
+  session TEXT NOT NULL,
+  turn_number INT NOT NULL,
+  evaluator_version TEXT NOT NULL,
+  horizon INT NOT NULL,
+  evaluation_json JSONB NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (match_id, session, turn_number, evaluator_version, horizon)
+);
+ALTER TABLE lesson_applications ADD COLUMN IF NOT EXISTS lesson_snapshot JSONB;
+CREATE TABLE IF NOT EXISTS lesson_outcomes (
+  application_id INT REFERENCES lesson_applications(id) ON DELETE CASCADE,
+  evaluator_version TEXT NOT NULL,
+  horizon INT NOT NULL,
+  confirmed_steps JSONB NOT NULL DEFAULT '[]',
+  evidence_json JSONB NOT NULL DEFAULT '{}',
+  outcome TEXT NOT NULL CHECK (outcome IN ('unverified','observed','improved','neutral','regressed')),
+  score_delta REAL,
+  recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  PRIMARY KEY (application_id, evaluator_version, horizon)
+);
+
+CREATE TABLE IF NOT EXISTS experiment_protocols (
+  match_id TEXT PRIMARY KEY REFERENCES matches(id) ON DELETE CASCADE,
+  pairing_key TEXT NOT NULL,
+  arm TEXT NOT NULL CHECK (arm IN ('control','candidate')),
+  candidate_id TEXT NOT NULL,
+  candidate_json JSONB NOT NULL,
+  config_json JSONB NOT NULL,
+  strategies_json JSONB NOT NULL,
+  lessons_json JSONB NOT NULL,
+  model TEXT NOT NULL,
+  evaluator_version TEXT NOT NULL,
+  checkpoint INT NOT NULL CHECK (checkpoint >= 16),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_experiment_protocol_pair ON experiment_protocols(pairing_key);
+
+ALTER TABLE matches ADD COLUMN IF NOT EXISTS terminal_json JSONB;
+ALTER TABLE learned_lessons ADD COLUMN IF NOT EXISTS parent_id TEXT;
+ALTER TABLE learned_lessons ADD COLUMN IF NOT EXISTS expected_outcome TEXT NOT NULL DEFAULT '';
+ALTER TABLE learned_lessons ADD COLUMN IF NOT EXISTS failure_condition TEXT NOT NULL DEFAULT '';
+ALTER TABLE learned_lessons ADD COLUMN IF NOT EXISTS counter_examples_json JSONB NOT NULL DEFAULT '[]'::jsonb;
+
+ALTER TABLE experiment_protocols ADD COLUMN IF NOT EXISTS knowledge_fingerprint TEXT NOT NULL DEFAULT '';

@@ -1,3 +1,4 @@
+import { cityTelemetry, knownNumber } from "../domain/cityHealth.js"
 import {
   ACTION_LABEL_ZH,
   UNIT_TYPE_ZH,
@@ -166,7 +167,8 @@ export function buildTurnPayloadFromLive(
       production: typeof rawC.production === 'number' ? rawC.production : Number(c.production_yield ?? 0),
       science: Number(rawC.science ?? 0),
       gold: Number(rawC.gold ?? 0),
-      loyalty: Number(c.loyalty ?? 100),
+      loyalty: knownNumber(c.loyalty),
+      ...cityTelemetry(c),
       defense: Number(c.defense ?? 15),
       districts: builtDistricts,
       ...(activeWonderSite
@@ -368,6 +370,14 @@ export function buildTurnPayloadFromLive(
     : undefined
 
   const resources = {
+    victory_progress: inspect.victory_progress,
+    strategic_context: inspect.strategic_context,
+    terminal:inspect.terminal,
+    tech_count:inspect.tech_count,
+    civic_count:inspect.civic_count,
+    military_strength: inspect.military_strength,
+    diplomatic_influence: inspect.city_states?.reduce((n, cs) => n + cs.envoys_sent + (cs.is_suzerain ? 3 : 0), 0),
+    victory_player: state.game.player,
     gold: eco?.gold ?? 0,
     gold_per_turn: eco?.gold_per_turn ?? 0,
     science_per_turn: eco?.science_per_turn ?? 0,

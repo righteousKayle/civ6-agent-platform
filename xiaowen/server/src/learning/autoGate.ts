@@ -1,11 +1,13 @@
+import { frozenProtocol, promoteControlledLessons } from "./experimentProtocol.js"
 import { extractJsonObject, isLocalModelBusy, streamLocalChatCompletion } from '../agent/llmClient.js'
 import type { TurnPlanningInput } from '../agent/turnAdvisor.js'
 import { buildTurnPayloadFromLive } from '../bridge/snapshotMapper.js'
 import { CONFIG } from '../config.js'
 import { pool, queryAll, queryOne } from '../db.js'
 import { runCoachCompletion, type CoachCompletionFn } from './coachClient.js'
-import { loadMatchEvaluations, persistTurnEvaluations, type TurnEvaluation } from './evaluator.js'
+import { EVALUATOR_VERSION, loadMatchEvaluations, persistTurnEvaluations, type TurnEvaluation } from './evaluator.js'
 import {
+  appendLessonCounterExample,
   getLessonById,
   listLessons,
   matchLessonCondition,
@@ -28,7 +30,7 @@ import {
   type StageMacroAuditResult,
 } from './reflector.js'
 import { restoreInspect, type WorldState } from '../domain/world.js'
-import { frames, selectStrategies, turns, type Strategy } from './review.js'
+import { evaluationFrames, frames, selectStrategies, turns, type Strategy } from './review.js'
 
 const BLIND_JUDGE_SYSTEM_PROMPT = `你是《文明 VI》客观盲评裁判（Blind Judge）。
 你会看到一个真实对局回合的局势快照、事后已知问题说明，以及两个匿名候选方案：方案 A 和方案 B。
@@ -75,12 +77,12 @@ export async function blindJudgePlans(args: {
             observed_issues: args.deductions.slice(0, 6),
             option_A: {
               summary: optionA.summary,
-              steps: optionA.steps.slice(0, 12),
+              steps: optionA.steps,
               high_risk_count: optionA.highRisks,
             },
             option_B: {
               summary: optionB.summary,
-              steps: optionB.steps.slice(0, 12),
+              steps: optionB.steps,
               high_risk_count: optionB.highRisks,
             },
           },
@@ -109,6 +111,8 @@ export async function blindJudgePlans(args: {
 export interface GateSampleDetail {
   planId: string
   matchId: string
+  independent?: boolean
+  judgeInconclusive?:boolean
   turn: number
   kind: 'pain' | 'anchor'
   baselineSummary: string
@@ -146,14 +150,14 @@ export function decideGateVerdict(details: GateSampleDetail[]): {
   const painTested = pains.length
   const anchorTested = anchors.length
 
-  if (painTested === 0) {
+  if (painTested === 0 || anchorTested === 0 || !pains.some(p => p.independent) || !anchors.some(p => p.independent)) {
     return {
       verdict: 'inconclusive',
-      painTested: 0,
+      painTested,
       painImproved: 0,
       anchorTested,
       anchorRegressed: 0,
-      summary: '暂无足够可回放的痛点样本，保留待检状态',
+      summary: '缺少独立开局的适用或回归样本，保留待检状态',
     }
   }
 
@@ -172,7 +176,7 @@ export function decideGateVerdict(details: GateSampleDetail[]): {
       d.judgeWinner === 'baseline',
   ).length
 
-  if (anyParseFail || anyNewHighRisk || anchorRegressed > 0 || painImproved === 0) {
+  if (anyParseFail || anyNewHighRisk || anchorRegressed > 0 || !pains.some(d => d.independent && d.passed) || pains.some(d => d.judgeWinner === 'baseline')) {
     return {
       verdict: 'fail',
       painTested,
@@ -183,6 +187,10 @@ export function decideGateVerdict(details: GateSampleDetail[]): {
     }
   }
 
+  if (details.some(d=>d.judgeInconclusive && d.proposedHighRisks===d.baselineHighRisks)) {
+    return {verdict:'inconclusive',painTested,painImproved,anchorTested,anchorRegressed,
+      summary:'裁判正反顺序结论不一致，保留待检状态'}
+  }
   return {
     verdict: 'pass',
     painTested,
@@ -208,6 +216,7 @@ async function replayPlanWithCandidateLesson(
     TurnPlanningInput['config'] & { load_all_strategies: boolean; disabled_strategy_ids: string[] }
   >('SELECT * FROM match_configs WHERE match_id = $1', [matchId])
   if (!config) return null
+  config.victory_goal = f.previous?.victory || config.victory_goal
 
   const inspect = restoreInspect(w)
   const payload = buildTurnPayloadFromLive(
@@ -237,54 +246,29 @@ async function replayPlanWithCandidateLesson(
       )
     : []
 
-  const learning = {
-    memory: m,
-    lessons: [
-      {
-        rule: lesson.id,
-        title: lesson.title,
-        category: lesson.category,
-        advice: lesson.advice,
-        exit: lesson.antiPattern,
-        samples: lesson.stats.settled,
-      },
-    ],
-  }
-
-  const { advice } = await reviewedPlan(w, {
-    inspect,
-    units: payload.units,
-    cities: payload.cities,
-    config: { ...config, action_mode: 'advise_only', thinking_intensity: 'fast' },
-    strategies,
-    learning,
-    userInstruction: f.instruction || undefined,
-    completionFn:
-      completionFn ?? ((args) => streamLocalChatCompletion({ ...args, priority: 'background' })),
+  const baseLessons = (await listLessons(w.ruleset))
+    .filter(l => l.id !== lesson.id && (l.status === 'active' || l.status === 'locked_active'))
+    .filter(l => matchLessonCondition(l.condition, w, m, config.victory_goal).matched)
+    .slice(0, Math.max(0, CONFIG.turnLessonLimit - 1))
+    .map(l => ({ rule:l.id,title:l.title,category:l.category,advice:l.advice,exit:l.antiPattern,samples:l.stats.settled }))
+  const candidate = { rule:lesson.id,title:lesson.title,category:lesson.category,advice:lesson.advice,exit:lesson.antiPattern,samples:lesson.stats.settled }
+  const matching = matchLessonCondition(lesson.condition,w,m,config.victory_goal).matched
+  const plan = (lessons: typeof baseLessons) => reviewedPlan(w, {
+    inspect, units:payload.units,cities:payload.cities,
+    config:{ ...config, action_mode:'advise_only',thinking_intensity:'fast' }, strategies,
+    learning:{ memory:m,lessons }, userInstruction:f.instruction || undefined,
+    completionFn:completionFn ?? ((args) => streamLocalChatCompletion({ ...args,priority:'background' })),
   })
+  const { advice: baseline } = await plan(baseLessons)
+  const { advice: proposed } = await plan(matching ? [...baseLessons,candidate] : baseLessons)
+  const summarize = (advice: typeof baseline) => ({
+    summary:advice.turn_summary,
+    steps:advice.unit_final_actions.map(({action_code,parameters,reason}) => ({action_code,parameters,reason})),
+    highRisks:risks(w,advice.unit_final_actions,m).filter(r=>r.high).length,
+  })
+  return { frame:f,memory:m,matching,parseFailed:baseline.parse_failed || proposed.parse_failed,
+    baseline:summarize(baseline),proposed:summarize(proposed) }
 
-  const baselineWarnings = risks(w, f.steps, m)
-  const proposedWarnings = risks(w, advice.unit_final_actions, m)
-
-  return {
-    frame: f,
-    memory: m,
-    parseFailed: advice.parse_failed,
-    baseline: {
-      summary: f.summary,
-      steps: f.steps,
-      highRisks: baselineWarnings.filter((r) => r.high).length,
-    },
-    proposed: {
-      summary: advice.turn_summary,
-      steps: advice.unit_final_actions.map(({ action_code, parameters, reason }) => ({
-        action_code,
-        parameters,
-        reason,
-      })),
-      highRisks: proposedWarnings.filter((r) => r.high).length,
-    },
-  }
 }
 
 export const INCONCLUSIVE_GATE_COOLDOWN_MS = 10 * 60 * 1000
@@ -332,8 +316,8 @@ async function getReplayableEvalWatermark(ruleset: string): Promise<string> {
             COALESCE(MAX(p.created_at), to_timestamp(0))::text AS latest_plan_at
      FROM turn_evaluations e
      JOIN decision_plans p ON p.id = e.plan_id
-     WHERE ($1 = 'ALL' OR e.ruleset = $1) AND jsonb_array_length(p.steps_json) > 0`,
-    [ruleset],
+     WHERE ($1 = 'ALL' OR e.ruleset = $1) AND e.evaluator_version=$2 AND jsonb_array_length(p.steps_json) > 0`,
+    [ruleset,EVALUATOR_VERSION],
   )
   return `${row?.eval_count ?? 0}:${row?.latest_plan_at ?? ''}`
 }
@@ -349,17 +333,16 @@ export async function runAutoGateForLesson(
 ): Promise<AutoGateOutcome | null> {
   const lesson = await getLessonById(lessonId)
   if (!lesson) return null
-  if (lesson.status === 'locked_active' || lesson.status === 'locked_disabled') return null
+  if (['locked_active','locked_disabled','gating'].includes(lesson.status)) return null
 
   const evalWatermark = await getReplayableEvalWatermark(lesson.ruleset)
-  await pool.query(`UPDATE learned_lessons SET status = 'gating', updated_at = NOW() WHERE id = $1`, [lesson.id])
+  const claimed=await pool.query(`UPDATE learned_lessons SET status = 'gating', updated_at = NOW() WHERE id = $1 AND status=$2`,[lesson.id,lesson.status])
+  if(!claimed.rowCount)return null
 
   try {
-    const maxPain = options.maxPainSamples ?? 2
-    const maxAnchor = options.maxAnchorSamples ?? 1
+    const maxPain = options.maxPainSamples ?? 3
+    const maxAnchor = options.maxAnchorSamples ?? 2
 
-    const painCandidates: Array<{ planId: string; matchId: string; deductions: TurnEvaluation['deductions'] }> = []
-    const anchorCandidates: Array<{ planId: string; matchId: string; deductions: TurnEvaluation['deductions'] }> = []
     const frameCache = new Map<string, Frame[]>()
 
     async function getFramesCached(mid: string) {
@@ -367,135 +350,75 @@ export async function runAutoGateForLesson(
       return frameCache.get(mid)!
     }
 
-    // 1a. Explicitly check source plans first so they are not dropped by the top-40 low-score cutoff
-    if (lesson.sourcePlanIds.length > 0) {
-      const sourceRows = await queryAll<{
-        plan_id: string
-        match_id: string
-        turn_number: number
-        overall_score: number
-        deductions_json: TurnEvaluation['deductions']
-      }>(
-        `SELECT e.plan_id, e.match_id, e.turn_number, e.overall_score, e.deductions_json
-         FROM turn_evaluations e
-         JOIN decision_plans p ON p.id = e.plan_id
-         WHERE e.plan_id = ANY($1::text[]) AND jsonb_array_length(p.steps_json) > 0
-         ORDER BY e.overall_score ASC, e.turn_number DESC`,
-        [lesson.sourcePlanIds],
-      )
-      for (const row of sourceRows) {
-        if (painCandidates.length >= maxPain) break
-        painCandidates.push({ planId: row.plan_id, matchId: row.match_id, deductions: row.deductions_json || [] })
-      }
+    const rows = await queryAll<{
+      plan_id:string; match_id:string; turn_number:number; overall_score:number;
+      deductions_json:TurnEvaluation['deductions']; opening:string
+    }>(
+      `SELECT e.plan_id,e.match_id,e.turn_number,e.overall_score,e.deductions_json,
+        COALESCE(NULLIF(m.save_identity,''),NULLIF(m.experiment_group,''),NULLIF(m.spawn_fingerprint,''),m.id) opening
+       FROM turn_evaluations e JOIN decision_plans p ON p.id=e.plan_id JOIN matches m ON m.id=e.match_id
+       WHERE ($1='ALL' OR e.ruleset=$1) AND e.evaluator_version=$2 AND e.horizon_settled>=1
+         AND p.action_mode<>'advise_only' AND jsonb_array_length(p.steps_json)>0
+       ORDER BY e.overall_score,e.turn_number,e.plan_id`,[lesson.ruleset,EVALUATOR_VERSION])
+    const sourceOpenings = new Set(rows.filter(r=>lesson.sourcePlanIds.includes(r.plan_id)).map(r=>r.opening))
+    // Include reflection logs with no plan ID (stage audits or feedback).
+    const origins = await queryAll<{ opening:string }>(
+      `SELECT DISTINCT COALESCE(NULLIF(m.save_identity,''),NULLIF(m.experiment_group,''),NULLIF(m.spawn_fingerprint,''),m.id) opening
+       FROM reflection_logs r JOIN matches m ON m.id=r.match_id WHERE r.lesson_ids ? $1`,[lesson.id])
+    for (const o of origins) sourceOpenings.add(o.opening)
+    type Sample = { planId:string;matchId:string;kind:'pain'|'anchor';deductions:TurnEvaluation['deductions'];independent:boolean;opening:string }
+    const samples:Sample[]=[]
+    const used = new Set<string>()
+    const candidates: Array<{ row: typeof rows[number]; matched:boolean; independent:boolean }> = []
+    for (const row of rows) {
+      const history=await getFramesCached(row.match_id)
+      const idx=history.findIndex(f=>f.id===row.plan_id)
+      if(idx<0)continue
+      const f=history[idx], goal=f.previous?.victory || ''
+      const m=memory(f.world,turns(history.slice(0,idx)),goal)
+      const matched=matchLessonCondition(lesson.condition,f.world,m,goal).matched
+      candidates.push({row,matched,independent:!sourceOpenings.has(row.opening)})
     }
-
-    // 1b. Fill remaining pain slots with low-scoring matching plans in the same ruleset
-    if (painCandidates.length < maxPain) {
-      const evalRows = await queryAll<{
-        plan_id: string
-        match_id: string
-        turn_number: number
-        overall_score: number
-        deductions_json: TurnEvaluation['deductions']
-      }>(
-        `SELECT e.plan_id, e.match_id, e.turn_number, e.overall_score, e.deductions_json
-         FROM turn_evaluations e
-         JOIN decision_plans p ON p.id = e.plan_id
-         WHERE ($1 = 'ALL' OR e.ruleset = $1) AND jsonb_array_length(p.steps_json) > 0
-         ORDER BY e.overall_score ASC, e.turn_number DESC
-         LIMIT 40`,
-        [lesson.ruleset],
-      )
-
-      for (const row of evalRows) {
-        if (painCandidates.some((p) => p.planId === row.plan_id)) continue
-        if (painCandidates.length >= maxPain) break
-        if (row.overall_score >= 76) continue
-        const matchFrames = await getFramesCached(row.match_id)
-        const idx = matchFrames.findIndex((f) => f.id === row.plan_id)
-        if (idx < 0) continue
-        const f = matchFrames[idx]
-        const m = memory(f.world, turns(matchFrames.slice(0, idx)), '')
-        if (matchLessonCondition(lesson.condition, f.world, m).matched) {
-          painCandidates.push({ planId: row.plan_id, matchId: row.match_id, deductions: row.deductions_json || [] })
-        }
-      }
+    const add = (c:typeof candidates[number],kind:Sample['kind']) => {
+      const key=JSON.stringify([c.row.opening,kind])
+      if(used.has(key))return
+      used.add(key)
+      samples.push({planId:c.row.plan_id,matchId:c.row.match_id,kind,deductions:c.row.deductions_json,
+        independent:c.independent,opening:c.row.opening})
     }
-
+    for (const c of candidates.filter(c=>c.independent&&c.matched)) {
+      if(samples.filter(s=>s.kind==='pain').length>=maxPain)break
+      add(c,'pain')
+    }
+    // High scoring applicable examples are the primary regression anchors.
+    for(const c of [...candidates].reverse().filter(c=>c.independent&&c.matched&&c.row.overall_score>=82)) {
+      if(samples.filter(s=>s.kind==='anchor').length>=maxAnchor)break
+      if(samples.some(s=>s.planId===c.row.plan_id))continue
+      add(c,'anchor')
+    }
+    const heldOut = samples.some(s=>s.kind==='pain'&&s.independent) && samples.some(s=>s.kind==='anchor'&&s.independent)
     const details: GateSampleDetail[] = []
-
-    // Short-circuit: if there are zero replayable pain samples, decideGateVerdict always returns
-    // 'inconclusive' — never waste LLM calls replaying/judging anchor samples alone.
-    if (painCandidates.length > 0) {
-      // Gather anchor (high-score) plans to guard against regressions
-      const highRows = await queryAll<{
-        plan_id: string
-        match_id: string
-        turn_number: number
-        overall_score: number
-        deductions_json: TurnEvaluation['deductions']
-      }>(
-        `SELECT e.plan_id, e.match_id, e.turn_number, e.overall_score, e.deductions_json
-         FROM turn_evaluations e
-         JOIN decision_plans p ON p.id = e.plan_id
-         WHERE ($1 = 'ALL' OR e.ruleset = $1) AND e.overall_score >= 82 AND jsonb_array_length(p.steps_json) > 0
-         ORDER BY e.overall_score DESC, e.turn_number DESC
-         LIMIT 15`,
-        [lesson.ruleset],
-      )
-      for (const row of highRows) {
-        if (anchorCandidates.length >= maxAnchor) break
-        if (painCandidates.some((p) => p.planId === row.plan_id)) continue
-        anchorCandidates.push({ planId: row.plan_id, matchId: row.match_id, deductions: row.deductions_json || [] })
-      }
-
-      const samples: Array<{ planId: string; matchId: string; kind: 'pain' | 'anchor'; deductions: TurnEvaluation['deductions'] }> = [
-        ...painCandidates.map((s) => ({ ...s, kind: 'pain' as const })),
-        ...anchorCandidates.map((s) => ({ ...s, kind: 'anchor' as const })),
-      ]
-
-      for (const s of samples) {
-        const rep = await replayPlanWithCandidateLesson(s.matchId, s.planId, lesson, options.planCompletionFn)
-        if (!rep) continue
-        let judge: BlindJudgeResult = { winner: 'tie', reason: '解析失败，跳过盲评', swapped: false }
-        if (!rep.parseFailed) {
-          judge = await blindJudgePlans({
-            worldSummary: {
-              turn: rep.frame.world.turn,
-              metrics: metrics(rep.frame.world),
-              goal: rep.memory.goal,
-              visible_hostiles: rep.frame.world.visibleHostiles.slice(0, 6),
-            },
-            deductions: s.deductions,
-            baseline: rep.baseline,
-            proposed: rep.proposed,
-            completionFn: options.judgeCompletionFn,
-          })
+    if(heldOut) for (const s of samples) {
+      const rep = await replayPlanWithCandidateLesson(s.matchId,s.planId,lesson,options.planCompletionFn)
+      if (!rep || !rep.matching) continue
+      let judge:BlindJudgeResult={winner:'tie',reason:'解析失败',swapped:false}
+      if(!rep.parseFailed) {
+        const args = {
+          worldSummary:{ turn:rep.frame.world.turn,metrics:metrics(rep.frame.world),goal:rep.memory.goal,
+            visible_hostiles:rep.frame.world.visibleHostiles },
+          deductions:[], baseline:rep.baseline,proposed:rep.proposed,completionFn:options.judgeCompletionFn,
         }
-        const passed =
-          !rep.parseFailed &&
-          rep.proposed.highRisks <= rep.baseline.highRisks &&
-          (s.kind === 'pain'
-            ? rep.proposed.highRisks < rep.baseline.highRisks || judge.winner === 'proposed'
-            : judge.winner !== 'baseline')
-
-        details.push({
-          planId: s.planId,
-          matchId: s.matchId,
-          turn: rep.frame.world.turn,
-          kind: s.kind,
-          baselineSummary: rep.baseline.summary,
-          proposedSummary: rep.proposed.summary,
-          baselineHighRisks: rep.baseline.highRisks,
-          proposedHighRisks: rep.proposed.highRisks,
-          parseFailed: rep.parseFailed,
-          judgeWinner: judge.winner,
-          judgeReason: judge.reason,
-          passed,
-        })
+        const first=await blindJudgePlans({...args,swapOrder:false})
+        const second=await blindJudgePlans({...args,swapOrder:true})
+        judge=first.winner===second.winner ? first : {winner:'tie',reason:'互换顺序后裁判结论不一致',swapped:false}
       }
+      const passed=!rep.parseFailed&&rep.proposed.highRisks<=rep.baseline.highRisks&&
+        (s.kind==='pain' ? rep.proposed.highRisks<rep.baseline.highRisks||judge.winner==='proposed' : judge.winner!=='baseline')
+      details.push({planId:s.planId,matchId:s.matchId,independent:s.independent,turn:rep.frame.world.turn,
+        kind:s.kind,baselineSummary:rep.baseline.summary,proposedSummary:rep.proposed.summary,
+        baselineHighRisks:rep.baseline.highRisks,proposedHighRisks:rep.proposed.highRisks,
+        parseFailed:rep.parseFailed,judgeWinner:judge.winner,judgeInconclusive:judge.reason==='互换顺序后裁判结论不一致',judgeReason:judge.reason,passed})
     }
-
     const decision = decideGateVerdict(details)
     const gateRuns = lesson.stats.gateRuns + 1
     const gatePasses = lesson.stats.gatePasses + (decision.verdict === 'pass' ? 1 : 0)
@@ -529,13 +452,22 @@ export async function runAutoGateForLesson(
       ],
     )
 
+    if (decision.verdict === 'fail') {
+      const failed = details.find((d) => !d.passed || d.judgeWinner === 'baseline' || d.proposedHighRisks > d.baselineHighRisks)
+      await appendLessonCounterExample(lesson.id, {
+        matchId: failed?.matchId,
+        turn: failed?.turn,
+        source: 'auto_gate',
+        reason: failed ? `${failed.kind === 'anchor' ? '锚点回归' : '痛点未改善'}：${failed.judgeReason}` : decision.summary,
+      })
+    }
     await pool.query(
       `UPDATE learned_lessons
        SET status = $2,
            confidence = $3,
            stats_json = $4::jsonb,
            updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1 AND status='gating'`,
       [
         lesson.id,
         nextStatus,
@@ -705,7 +637,7 @@ export async function runPendingStageMacroAuditIfDue(
     onStageStart?: (due: MacroCheckpointDue) => void
   } = {},
 ): Promise<StageMacroAuditResult | null> {
-  if (!CONFIG.autoLearnEnabled) return null
+  if (!CONFIG.autoLearnEnabled || await frozenProtocol(matchId)) return null
   if (activeMacroAudits.has(matchId)) return null
 
   const rows = await frames(matchId)
@@ -819,7 +751,7 @@ export async function runAutonomousLearningCycle(
      WHERE status = 'gating' AND updated_at < NOW() - INTERVAL '10 minutes'`,
   )
 
-  const rows = await frames(matchId)
+  const rows = await evaluationFrames(matchId)
   const evals = await persistTurnEvaluations(matchId, rows)
   const ruleset = rows.at(-1)?.world.ruleset || 'RULESET_EXPANSION_2'
   const settledApps = await settleLessonApplications(matchId, ruleset)
@@ -828,14 +760,14 @@ export async function runAutonomousLearningCycle(
   let gated = 0
   let deferred = false
 
-  if (CONFIG.autoLearnEnabled) {
+  if (CONFIG.autoLearnEnabled && !(await frozenProtocol(matchId))) {
     // 0. Drain any persisted chat-mode player feedback first (zero chance of drop across restarts)
     reflections += await drainPersistentChatFeedback(options.skipIdleWait)
 
     const reflectedIds = await getReflectedPlanIds(matchId)
 
     // 1. Prioritize distilling explicit player feedback / corrections into global cross-match lessons
-    const feedbackFrames = rows.filter((r) => r.instruction.trim().length > 0 && !reflectedIds.has(r.id))
+    const feedbackFrames = rows.filter((r) => r.id && r.instruction.trim().length > 0 && !reflectedIds.has(r.id))
     for (const f of feedbackFrames.slice(0, options.maxReflections ?? 2)) {
       if (!options.skipIdleWait && !(await waitUntilIdle(120000))) {
         deferred = true
@@ -918,6 +850,7 @@ export async function runAutonomousLearningCycle(
     }
   }
 
+  if (CONFIG.autoLearnEnabled && await frozenProtocol(matchId)) await promoteControlledLessons()
   const summary = `评估 ${evals.length} 回合 · 结算 ${settledApps} 条应用 · 自动复盘 ${reflections} 次 · 门禁验证 ${gated} 条${deferred ? '（部分任务等待空闲重试）' : ''}`
   workerStatus.lastRunAt = new Date().toISOString()
   workerStatus.lastSummary = summary
@@ -954,7 +887,7 @@ async function drainPersistentChatFeedback(skipIdleWait = false): Promise<number
   }>(
     `SELECT id, match_id, ruleset, turn_number, message
      FROM user_feedback_queue
-     WHERE status = 'pending'
+     WHERE status = 'pending' AND NOT EXISTS (SELECT 1 FROM experiment_protocols p WHERE p.match_id=user_feedback_queue.match_id)
      ORDER BY created_at ASC
      LIMIT 3`,
   )
@@ -1048,8 +981,22 @@ export function startAutonomousIdleSweeper(intervalMs = 60000): void {
     if (workerRunning || liveBusyCheck() || isLocalModelBusy()) return
     void (async () => {
       try {
+        const legacy = await queryOne<{match_id:string}>(
+          `SELECT e.match_id FROM turn_evaluations e JOIN decision_plans p ON p.id=e.plan_id
+           JOIN observations o ON o.id=p.observation_id AND o.quality='trusted'
+           WHERE e.evaluator_version<>$1
+           ORDER BY e.updated_at ASC LIMIT 1`,[EVALUATOR_VERSION])
+        if (legacy) {
+          const oldRows = await evaluationFrames(legacy.match_id)
+          if (oldRows.length) {
+            await persistTurnEvaluations(legacy.match_id,oldRows)
+            await settleLessonApplications(legacy.match_id,oldRows.at(-1)!.world.ruleset)
+          }
+        }
         const pendingChat = await queryOne<{ match_id: string }>(
-          `SELECT match_id FROM user_feedback_queue WHERE status = 'pending' ORDER BY created_at ASC LIMIT 1`,
+          `SELECT match_id FROM user_feedback_queue q WHERE status = 'pending'
+           AND NOT EXISTS(SELECT 1 FROM experiment_protocols p WHERE p.match_id=q.match_id)
+           ORDER BY created_at ASC LIMIT 1`,
         )
         if (pendingChat) {
           scheduleAutonomousLearning(pendingChat.match_id)
@@ -1060,6 +1007,7 @@ export function startAutonomousIdleSweeper(intervalMs = 60000): void {
            FROM decision_plans p
            LEFT JOIN reflection_logs r ON r.plan_id = p.id
            WHERE p.user_instruction <> '' AND r.id IS NULL
+             AND NOT EXISTS(SELECT 1 FROM experiment_protocols x WHERE x.match_id=p.match_id)
            ORDER BY p.created_at DESC
            LIMIT 1`,
         )
@@ -1106,7 +1054,7 @@ export function startAutonomousIdleSweeper(intervalMs = 60000): void {
         }
         if (hasEligibleCandidate) {
           const latestMatch = await queryOne<{ id: string }>(
-            `SELECT id FROM matches ORDER BY updated_at DESC LIMIT 1`,
+            `SELECT id FROM matches m WHERE NOT EXISTS(SELECT 1 FROM experiment_protocols p WHERE p.match_id=m.id) ORDER BY updated_at DESC LIMIT 1`,
           )
           if (latestMatch) {
             scheduleAutonomousLearning(latestMatch.id)

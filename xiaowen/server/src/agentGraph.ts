@@ -1,3 +1,6 @@
+import { gameOutcome } from "./domain/cityHealth.js"
+import { EVALUATOR_VERSION } from "./learning/evaluator.js"
+import { frozenProtocol, modelIdentity, knowledgeFingerprint } from "./learning/experimentProtocol.js"
 import { describeUnitProgression } from './domain/unitProgression.js'
 import { learn, selectStrategies, type Strategy } from './learning/review.js'
 import { risks, VERSION } from './learning/policy.js'
@@ -225,7 +228,7 @@ function updateRuntime(matchId: string, patch: Partial<AgentRuntimeStatus>): Age
 }
 
 async function loadMatchConfig(matchId: string) {
-  const cfg = await queryOne<{
+  const stored = await queryOne<{
     load_all_strategies: boolean
     disabled_strategy_ids: string[]
     victory_goal: string
@@ -238,6 +241,8 @@ async function loadMatchConfig(matchId: string) {
     action_mode: 'auto' | 'manual' | 'advise_only'
   }>(`SELECT * FROM match_configs WHERE match_id = $1`, [matchId])
 
+  const protocol = await frozenProtocol(matchId)
+  const cfg = protocol && stored ? { ...stored, ...protocol.config_json, auto_stop_turn: protocol.checkpoint } as typeof stored : stored
   return {
     load_all_strategies: cfg?.load_all_strategies ?? true,
     disabled_strategy_ids: cfg?.disabled_strategy_ids ?? [],
@@ -572,8 +577,8 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
       },
     })
     await pool.query(
-      `UPDATE matches SET status = 'completed', result = $2, ended_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [matchId, `T${payload.turnNumber} 实机结束`]
+      `UPDATE matches SET status = 'completed', result = $2, terminal_json=$3::jsonb, ended_at = NOW(), updated_at = NOW() WHERE id = $1`,
+      [matchId, `T${payload.turnNumber} 实机结束 · ${gameOutcome(world.terminal)==='won'?'胜利':gameOutcome(world.terminal)==='lost'?'失败':'结果待核验'}`, JSON.stringify(world.terminal ?? null)]
     )
     updateRuntime(matchId, {
       running: false,
@@ -641,6 +646,12 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
 async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
   const { matchId, userInstruction } = state
   const cfg = await loadMatchConfig(matchId)
+  const protocol = await frozenProtocol(matchId)
+  if (protocol && (protocol.model !== modelIdentity() || protocol.knowledge_fingerprint!==await knowledgeFingerprint() || protocol.evaluator_version !== EVALUATOR_VERSION || userInstruction?.trim())) {
+    const msg = '冻结实验配置发生变化或收到额外指令，已暂停对照'
+    updateRuntime(matchId, { running:false, phase:'paused', phaseDetail:msg, lastError:msg, paused:true, waitingForHuman:true })
+    return { actionMode:cfg.action_mode, lastError:msg, pendingStepsCount:0 }
+  }
 
   const obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
   if (!obs.ok) {
@@ -700,13 +711,13 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   })
 
   const learning = await learn(matchId, world, cfg.victory_goal, cfg.load_all_strategies)
-  const allStrategies = cfg.load_all_strategies
+  const allStrategies = protocol?.strategies_json ?? (cfg.load_all_strategies
     ? await queryAll<Strategy>(
         `SELECT id,title,category,trigger_condition,steps,abandon_condition,confidence,priority
      FROM strategies WHERE enabled AND ruleset=$1 AND NOT (id=ANY($2::text[])) ORDER BY priority DESC,id`,
         [world.ruleset, cfg.disabled_strategy_ids]
       )
-    : []
+    : [])
   const strategyCandidates = selectStrategies(allStrategies, world, learning.memory)
 
   updateLiveStream(matchId, {
@@ -881,6 +892,13 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   const strategyIds = advice.strategy_selection?.ids ?? []
   const trace = {
     version: VERSION,
+    protocolKey: protocol?.pairing_key,
+    protocolModel: protocol?.model,
+    frozenConfig: cfg,
+    strategySnapshot: strategyCandidates,
+    lessonSnapshot: learning.selectedLessons,
+    monitoredDomains: advice.monitored_domains ?? [],
+    commitments: advice.commitments ?? [],
     memory: learning.memory,
     lessons: learning.lessons,
     providedLessons: learning.selectedLessons.map((l) => l.id),

@@ -58,9 +58,14 @@ export interface LiveInspectResult {
       type?: string
     }
   >
+  terminal?: import("../domain/cityHealth.js").TerminalResult
+  tech_count?: number
+  civic_count?: number
+  military_strength?: number
+  victory_progress?: import("../domain/cityHealth.js").VictoryProgress
   cities: Record<
     string,
-    {
+    import("../domain/cityHealth.js").CityTelemetry & {
       name?: string
       x?: number
       y?: number
@@ -74,9 +79,12 @@ export interface LiveInspectResult {
       science?: number
       gold?: number
       defense?: number
-      loyalty?: number
+      loyalty?: number | null
     }
   >
+  production_options?: Record<string,Array<{item:string;turns?:number;cost?:number;progress?:number}>>
+  research_details?: Record<string,{progress?:number;cost?:number;boosted?:boolean}>
+  strategic_context?: { current_era?: number; climate_level?: number; war_weariness?: number }
   purchase_options?: Record<string, Array<{ item: string; currency: 'gold' | 'faith'; cost: number }>>
   city_buildings?: Record<string, string[]>
   economy?: {

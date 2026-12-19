@@ -17,7 +17,7 @@ import {
   isCandidateEligibleForAutoGate,
   pickAutoGateCandidates,
 } from '../learning/autoGate.js'
-import { classifyApplicationOutcome, computeLifecycleTransition } from '../learning/lifecycle.js'
+import { classifyApplicationOutcome } from '../learning/lifecycle.js'
 import { memory, type Frame } from '../learning/policy.js'
 
 function makeWorld(overrides: {
@@ -350,6 +350,7 @@ test('blind judge un-swaps order accurately and auto-gate enforces zero anchor r
       matchId: 'm1',
       turn: 17,
       kind: 'pain',
+      independent: true,
       baselineSummary: 'old',
       proposedSummary: 'new',
       baselineHighRisks: 1,
@@ -364,6 +365,7 @@ test('blind judge un-swaps order accurately and auto-gate enforces zero anchor r
       matchId: 'm1',
       turn: 19,
       kind: 'anchor',
+      independent: true,
       baselineSummary: 'old',
       proposedSummary: 'new',
       baselineHighRisks: 0,
@@ -382,6 +384,7 @@ test('blind judge un-swaps order accurately and auto-gate enforces zero anchor r
       matchId: 'm1',
       turn: 17,
       kind: 'pain',
+      independent: true,
       baselineSummary: 'old',
       proposedSummary: 'new',
       baselineHighRisks: 1,
@@ -396,6 +399,7 @@ test('blind judge un-swaps order accurately and auto-gate enforces zero anchor r
       matchId: 'm1',
       turn: 19,
       kind: 'anchor',
+      independent: true,
       baselineSummary: 'old',
       proposedSummary: 'worse',
       baselineHighRisks: 0,
@@ -482,44 +486,9 @@ test('auto-gate candidate eligibility prevents inconclusive retry loops until ne
   )
 })
 
-test('lifecycle engine promotes winning trial lessons, retires regressing ones, and respects human locks', () => {
-  const goodEval = evaluateTimeline([makeFrame('g1', makeWorld({ turn: 10 })), makeFrame('g2', makeWorld({ turn: 11 }))])[0]
-  const cls = classifyApplicationOutcome(goodEval, 'tactical', 78)
-  assert.equal(cls.outcome, 'improved')
-
-  const baseLesson = {
-    origin: 'auto_reflect' as const,
-    status: 'trial' as const,
-    confidence: 0.58,
-    stats: { hits: 3, settled: 0, wins: 0, regressions: 0, avgDelta: 0, gateRuns: 1, gatePasses: 1 },
-  }
-
-  // 3 wins -> auto-promoted from trial to active
-  const promoted = computeLifecycleTransition(baseLesson, [
-    { outcome: 'improved', scoreDelta: 6, turn: 10 },
-    { outcome: 'improved', scoreDelta: 8, turn: 12 },
-    { outcome: 'neutral', scoreDelta: 1, turn: 14 },
-  ])
-  assert.equal(promoted.nextStatus, 'active')
-  assert.ok(promoted.nextConfidence >= 0.7)
-
-  // 2 regressions -> auto-retired from trial
-  const retired = computeLifecycleTransition(baseLesson, [
-    { outcome: 'regressed', scoreDelta: -15, turn: 10 },
-    { outcome: 'regressed', scoreDelta: -12, turn: 12 },
-  ])
-  assert.equal(retired.nextStatus, 'retired')
-  assert.ok(retired.nextConfidence < 0.35)
-
-  // Human lock prevents automatic retirement
-  const locked = computeLifecycleTransition(
-    { ...baseLesson, status: 'locked_active' },
-    [
-      { outcome: 'regressed', scoreDelta: -15, turn: 10 },
-      { outcome: 'regressed', scoreDelta: -15, turn: 12 },
-    ],
-  )
-  assert.equal(locked.nextStatus, 'locked_active')
+test('lifecycle compares actual scores without optimistic baseline fabrication', () => {
+  const goodEval=evaluateTimeline([makeFrame('g1',makeWorld({turn:10})),makeFrame('g2',makeWorld({turn:11}))])[0]
+  assert.equal(classifyApplicationOutcome(goodEval,'tactical',78).outcome,'improved')
 })
 
 test('turn advisor downgrades unsupported per-unit alert_unit and avoids repeating blocked actions', async () => {
@@ -734,12 +703,12 @@ test('experiment grouping uses save identity and computes fair common-turn delta
   const point = runs[0].series[1]
   assert.equal(nationalPower(point, point, balanced), 50)
   const stronger = { ...point, science: point.science * 3 }
-  assert.equal(nationalPower(stronger, point, balanced), 55)
-  assert.equal(nationalPower(stronger, point, science), 57.5)
+  assert.equal(nationalPower(stronger, point, balanced), 54.7)
+  assert.equal(nationalPower(stronger, point, science), 57.1)
   assert.equal(nationalPower({ ...point, turn: 11 }, point, science), null)
   assert.equal(nationalPower({ ...point, goldPerTurn: -2 }, point, balanced), 47.5)
   assert.equal(nationalPower({ ...point, science: null, culture: null, military: null }, point, balanced), null)
-  assert.equal(nationalPower({ ...point, goldenAgeGap: 0 }, point, balanced), 52.5)
+  assert.equal(nationalPower({ ...point, goldenAgeGap: 0 }, point, balanced), 51.6)
   runs[1].series[1].powerScore = 57.5
   assert.equal(computeCommonTurnDelta(runs)?.powerScoreDelta, 7.5)
   assert.equal(delta.comparedTurns, 2)
@@ -749,7 +718,8 @@ test('experiment grouping uses save identity and computes fair common-turn delta
   const sparse = computeCommonTurnDelta(runs)
   assert.equal(sparse?.overallScoreDelta, null)
   assert.equal(sparse?.comparedTurns, 0)
-  assert.equal(sparse?.goldenAgeGapDelta, null)
+  assert.equal(sparse?.commonTurn, 5)
+  assert.equal(sparse?.goldenAgeGapDelta, 0)
 })
 
 test('experiment assignment links legacy saves by spawn fingerprint, preserves renamed groups, and isolates distinct v5 saves', async () => {
@@ -1678,7 +1648,7 @@ test('macro pacing detects slow development without combat accidents and scales 
         city_districts: { '1': ['DISTRICT_CITY_CENTER'], '2': ['DISTRICT_CITY_CENTER'] },
         units: { '1': { x: 10, y: 10, moves: 2, damage: 0, type: 'UNIT_WARRIOR' } },
         cities: {
-          '1': { name: '西安', x: 10, y: 10, population: 4, production_type: 'BUILDING_GRANARY', production_hash: 1, turns_left: 5, production_yield: 9 },
+          '1': { name: '西安', x: 10, y: 10, population: 4, housing: 7, amenities: 2, amenities_needed: 1, food_surplus: 3, production_type: 'BUILDING_GRANARY', production_hash: 1, turns_left: 5, production_yield: 9 },
           '2': { name: '洛阳', x: 14, y: 10, population: 3, production_type: 'BUILDING_WATER_MILL', production_hash: 2, turns_left: 7, production_yield: 6 },
         },
         economy: {
@@ -1990,4 +1960,181 @@ test('core macro strategies match pantheon, campus, commercial, and trade window
   assert.ok(selectedIds.includes('strat-early-campus-lock'))
   assert.ok(selectedIds.includes('strat-commercial-harbor-trade'))
   assert.ok(selectedIds.includes('strat-expansion-and-gov-plaza'))
+})
+
+test('v2 does not manufacture an improved delta and separates confirmed construction from lost builders', async () => {
+  const { aggregateTurnEvaluations, EVALUATOR_VERSION } = await import('../learning/evaluator.js')
+  const unit = { id: 88, type: 'UNIT_BUILDER', x: 10, y: 10, moves: 2, damage: 0 }
+  const task = { unit_id: 88, charges: 1, can_build_here: [], nearby_targets: [] }
+  const a = makeFrame('move', makeWorld({turn:20,units:{'88':unit},builder_tasks:[task]}), {
+    submitted:[{action_code:'move_unit',parameters:{unit_id:88,x:11,y:10},status:'confirmed'}],
+  })
+  const b = makeFrame('rush', makeWorld({turn:20,units:{'88':unit},builder_tasks:[task]}), {
+    submitted:[{action_code:'rush_wonder',parameters:{unit_id:88},status:'confirmed'}],
+  })
+  const c = makeFrame('next',makeWorld({turn:21,units:{}}))
+  const evals=evaluateTimeline([a,b,c])
+  assert.ok(evals.slice(0,2).every(e=>!e.deductions.some(d=>d.code==='builder_lost_t1')))
+  assert.equal(aggregateTurnEvaluations(evals).length,2)
+  assert.equal(evals[0].version,EVALUATOR_VERSION)
+  const classified=classifyApplicationOutcome({...evals[0],overallScore:88.8,severeIncident:false,deductions:[]},'tactical',92.2)
+  assert.equal(classified.outcome,'neutral')
+  assert.equal(classified.scoreDelta,-3.4)
+  const unverified=evaluateTimeline([a,{...b,submitted:[{...b.submitted[0],status:'unverified'}]},c])
+  assert.ok(unverified[0].deductions.some(d=>d.code==='builder_missing_unknown'))
+  assert.ok(!unverified[0].deductions.some(d=>d.code==='builder_lost_t1'))
+})
+
+test('v2 city constraints preserve missing observations and identify growth thresholds', async () => {
+  const {cityHealth,cityHealthSummary,victorySummary} = await import('../domain/cityHealth.js')
+  const before={population:3,housing:4,amenities:1,amenities_needed:2,food_surplus:4,food_stored:4,food_threshold:16}
+  const diagnostics=cityHealth(before)
+  assert.equal(diagnostics.growthFactor,0.5)
+  assert.equal(diagnostics.nextDistrictPopulation,4)
+  assert.equal(diagnostics.amenityBalance,-1)
+  assert.equal(diagnostics.hypotheticalTurnsWithoutHousingPenalty,3)
+  assert.equal(cityHealth({population:3}).growthLimited,null)
+  assert.deepEqual(cityHealthSummary([before,{population:4}]).housingLimited,{count:1,known:1,total:2})
+  assert.equal(cityHealth({...before,housing:2,population:7}).growthFactor,0)
+  assert.equal(victorySummary({'0':{VICTORY_CULTURE:2},'1':{VICTORY_CULTURE:5}},0,'文化胜利').leadingRival?.score,5)
+  const w=makeWorld({turn:20})
+  const condition={has_housing_bottleneck:false}
+  assert.equal(matchLessonCondition(condition,w,memory(w,[],'科技胜利'),'科技胜利').matched,false)
+})
+
+test('v2 controlled promotion uses unique held-out saves and vetoes repeated regressions', async () => {
+  const {controlledLifecycle,paretoFrontier}=await import('../learning/experimentProtocol.js')
+  const wins=Array.from({length:5},()=>({save:'A',result:'improved'}))
+  assert.equal(controlledLifecycle(wins,'trial').nextStatus,'trial')
+  assert.equal(controlledLifecycle([...wins,{save:'B',result:'improved'},{save:'C',result:'improved'}],'trial').nextStatus,'active')
+  assert.equal(controlledLifecycle([{save:'A',result:'regressed'},{save:'B',result:'regressed'}],'active').nextStatus,'retired')
+  const a={differences:{science:2,production:1}}
+  const b={differences:{science:1,production:2}}
+  const c={differences:{science:0,production:1}}
+  assert.deepEqual(paretoFrontier([a,b,c]),[a,b])
+})
+
+test('v2 commitments require confirmed matching actions after the promise and preserve expired commitments', async () => {
+  const {parseCommitments,monitoringReport}=await import('../learning/monitoring.js')
+  const promise=parseCommitments([{action_code:'set_production',parameters:{city_id:1,item:'DISTRICT_CAMPUS'},due_turn:21}],20)
+  assert.equal(promise.length,1)
+  assert.deepEqual(parseCommitments([{action_code:'end_turn',parameters:{},due_turn:21}],20),[])
+  const a=makeFrame('earlier',makeWorld({turn:20}),{submitted:[{action_code:'set_production',parameters:{city_id:1,item:'DISTRICT_CAMPUS'},status:'confirmed'}]})
+  const b=makeFrame('promise',makeWorld({turn:20}),{commitments:promise})
+  const c=makeFrame('after',makeWorld({turn:21}),{submitted:[{...a.submitted[0],status:'unverified'}]})
+  const d=makeFrame('late',makeWorld({turn:22}))
+  assert.equal(monitoringReport([a,b,c,d]).overdue,1)
+  assert.equal(monitoringReport([a,b,{...c,submitted:a.submitted},d]).fulfilled,1)
+})
+
+test('v2 aggregateTurnEvaluations propagates merged opportunity score and victorySummary handles ratios and disabled goals', async () => {
+  const { aggregateTurnEvaluations, combineDecisionScores } = await import('../learning/evaluator.js')
+  const { victorySummary } = await import('../domain/cityHealth.js')
+  const { trainWinPrediction } = await import('../learning/winPrediction.js')
+
+  const baseEval = evaluateTimeline([makeFrame('p1', makeWorld({ turn: 20 }))])[0]
+  const phase1 = {
+    ...baseEval,
+    planId: 'p1',
+    decisionQuality: { cityManagement: null, opportunity: 100, strategy: null },
+    metrics: { ...baseEval.metrics, decisionQuality: { cityManagement: null, opportunity: 100, strategy: null } },
+  }
+  const phase2 = {
+    ...baseEval,
+    planId: 'p2',
+    decisionQuality: { cityManagement: null, opportunity: 80, strategy: null },
+    metrics: { ...baseEval.metrics, decisionQuality: { cityManagement: null, opportunity: 80, strategy: null } },
+  }
+  const [rollup] = aggregateTurnEvaluations([phase1, phase2])
+  assert.equal(rollup.decisionQuality?.opportunity, 80)
+  assert.equal(rollup.metrics.decisionQuality?.opportunity, 80)
+  assert.equal(
+    rollup.overallScore,
+    combineDecisionScores(rollup.executionScore, rollup.tacticalScore, rollup.economyScore, rollup.decisionQuality!, rollup.severeIncident),
+  )
+
+  const sci = victorySummary(
+    { '0': { enabled_VICTORY_TECHNOLOGY: 1, science_points: 2, science_needed: 5 }, '1': { science_points: 3, science_needed: 5 } },
+    0,
+    '科技胜利',
+  )
+  assert.equal(sci.unit, 'percent')
+  assert.equal(sci.own, 40)
+  assert.equal(sci.leadingRival?.score, 60)
+
+  const disabled = victorySummary(
+    { '0': { enabled_VICTORY_TECHNOLOGY: 0, science_points: 2, science_needed: 5 } },
+    0,
+    '科技胜利',
+  )
+  assert.equal(disabled.own, null)
+
+  assert.equal(trainWinPrediction([{ save: 's1', features: [1, 2], won: 1 }]).status, 'insufficient')
+  const samples = Array.from({ length: 30 }, (_, i) => ({
+    save: `save-${String(i).padStart(2, '0')}`,
+    features: [i % 2 === 0 ? 5 : 1, i % 2 === 0 ? 20 : 4],
+    won: (i % 2 === 0 ? 1 : 0) as 0 | 1,
+  }))
+  const trained = trainWinPrediction(samples)
+  assert.equal(trained.status, 'validated')
+  assert.ok(trained.model && trained.brier! < trained.baselineBrier!)
+})
+
+test('v2 deterministic housing simulator, amenity tier delta, GEPA parser, and rollback guard work accurately', async () => {
+  const { amenityTier, compareHousingOptions, estimateEmpireAmenityDelta } = await import('../domain/cityHealth.js')
+  const { parseGepaResponse } = await import('../learning/reflector.js')
+  const { canRollbackPair } = await import('../learning/lessonsStore.js')
+
+  assert.equal(amenityTier(5)?.tier, 'ecstatic')
+  assert.equal(amenityTier(3)?.nonFoodModifier, 0.1)
+  assert.equal(amenityTier(2)?.nonFoodModifier, 0)
+  assert.equal(amenityTier(-1)?.nonFoodModifier, -0.1)
+  assert.equal(amenityTier(null), null)
+
+  // Pop 3, Housing 4 (+1 room => 0.5x growth). Net food 4, stored 4, threshold 16 => 12 food left => 6 turns.
+  const city = { id: 1, name: '西安', population: 3, housing: 4, food_surplus: 4, food_stored: 4, food_threshold: 16, amenities: 2, amenities_needed: 0, science: 10, production: 10 }
+  const plan = compareHousingOptions(
+    city,
+    [{ item: 'BUILDING_GRANARY', turns: 2, cost: 65 }],
+    [{ item: 'BUILDING_GRANARY', currency: 'gold', cost: 200 }],
+    250,
+  )
+  assert.ok(plan)
+  assert.equal(plan.keepCurrentTurns, 6)
+  assert.equal(plan.unlocksDistrictOnGrow, true)
+  assert.equal(plan.bestOption?.mode, 'buy_gold')
+  assert.equal(plan.bestOption?.turnsToGrow, 3)
+  assert.equal(plan.bestOption?.turnsSaved, 3)
+  assert.ok((plan.horizon15FoodDelta ?? 0) > 0)
+  assert.equal(compareHousingOptions({ population: 3 }), null)
+
+  const plus1 = estimateEmpireAmenityDelta([city], 1)
+  assert.equal(plus1.crossedCities.length, 1)
+  assert.equal(plus1.crossedCities[0].after.tier, 'happy')
+  assert.equal(plus1.totalYieldDelta?.science, 1)
+  assert.equal(plus1.totalYieldDelta?.production, 1)
+
+  const gepa = parseGepaResponse(JSON.stringify({
+    rationale: '分化稳健与激进两条假设',
+    variants: [
+      { category: 'economy', title: '稳健保增长', condition: { has_housing_bottleneck: true }, advice: '优先比较买粮仓与锁区域', anti_pattern: '无威胁时禁用', expected_outcome: '缩短到4人口回合', failure_condition: '科研显著落后' },
+      { category: 'economy', title: '激进抢学院', condition: { max_campuses: 0 }, advice: '直接拍学院并完工', anti_pattern: '人口停滞时禁用', expected_outcome: '提升T+15科研', failure_condition: '城防受损' },
+      { category: 'economy', title: '动态权衡', condition: { has_housing_bottleneck: true }, advice: '先锁区域再切粮仓', anti_pattern: '缺少食物时禁用', expected_outcome: '兼顾锁价与增长', failure_condition: '双目标均退步' },
+    ],
+  }))
+  assert.equal(gepa.variants.length, 3)
+  assert.equal(gepa.variants[0].expectedOutcome, '缩短到4人口回合')
+  assert.equal(gepa.variants[0].failureCondition, '科研显著落后')
+
+  const baseLesson = {
+    id: 'auto:a', ruleset: 'ALL', origin: 'auto_reflect' as const, category: 'economy' as const,
+    title: 'A', condition: {}, advice: 'x', antiPattern: '', status: 'active' as const,
+    confidence: 0.6, stats: { hits: 0, settled: 0, wins: 0, regressions: 0, avgDelta: 0, gateRuns: 0, gatePasses: 0 },
+    sourcePlanIds: [],
+  }
+  const childLesson = { ...baseLesson, id: 'auto:b', parentId: 'auto:a' }
+  const builtin = { ...baseLesson, id: 'builtin:c', origin: 'builtin' as const }
+  assert.equal(canRollbackPair(childLesson, baseLesson, new Set(['auto:a'])), true)
+  assert.equal(canRollbackPair(childLesson, builtin, new Set(['builtin:c'])), false)
+  assert.equal(canRollbackPair(childLesson, { ...baseLesson, id: 'auto:unrelated' }, new Set(['auto:a'])), false)
 })

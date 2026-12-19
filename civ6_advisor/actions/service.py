@@ -1,5 +1,6 @@
 """Validate, bind and submit game requests through the Windows bridge."""
 
+import math
 import re
 import threading
 import time
@@ -188,8 +189,21 @@ class ActionService:
                         "name": cm[1], "turns_left": int(float(cm[2])),
                         "food": float(cm[3]), "production": float(cm[4]),
                         "science": float(cm[5]), "gold": float(cm[6]),
-                        "defense": int(float(cm[7])), "loyalty": float(cm[8]),
+                        "defense": int(float(cm[7])),
+                        "loyalty": float(cm[8]) if cm[8] else None,
                     })
+                    fields = ("housing", "amenities", "amenities_needed", "food_surplus",
+                              "food_stored", "food_threshold", "turns_until_growth",
+                              "turns_until_starvation", "happiness", "loyalty_per_turn",
+                              "production_cost", "production_progress", "power_required", "power_supplied",
+                              "culture", "faith")
+                    for field, value in zip(fields, cm[9:]):
+                        try:
+                            number = float(value)
+                            if math.isfinite(number):
+                                result["cities"][cm[0]][field] = number
+                        except (ValueError, TypeError):
+                            pass
         result["available_governments"] = extra[4].split(",") if len(extra) >= 5 and extra[4] else []
         result["builder_tasks"] = []
         if len(extra) >= 6 and extra[5]:
@@ -501,6 +515,83 @@ class ActionService:
                     result["active_district_sites"].append({
                         "city_id": int(dp[0]), "item": dp[1], "x": int(dp[2]), "y": int(dp[3]),
                     })
+        if len(extra) >= 25:
+            result["victory_progress"] = {}
+            for entry in filter(None, extra[24].split(";")):
+                fields = entry.split(",")
+                if len(fields) != 3:
+                    continue
+                try:
+                    value = float(fields[2])
+                    if math.isfinite(value) and value >= 0:
+                        result["victory_progress"].setdefault(fields[0], {})[fields[1]] = value
+                except ValueError:
+                    continue
+        if len(extra) >= 26 and extra[25]:
+            try:
+                value = float(extra[25])
+                if math.isfinite(value) and value >= 0:
+                    result["military_strength"] = value
+            except ValueError:
+                pass
+        if len(extra) >= 27 and extra[26]:
+            fields = extra[26].split(",")
+            if len(fields) == 4:
+                try:
+                    result["terminal"] = {"own_team": int(fields[0]), "winner_team": int(fields[1]),
+                                          "victory_type": fields[2], "eliminated": fields[3] == "1"}
+                except ValueError:
+                    pass
+        for key, value in zip(("tech_count", "civic_count"), extra[27:29]):
+            if value.isdigit():
+                result[key] = int(value)
+        def parse_measurements(fields, names):
+            values = {}
+            for name, value in zip(names, fields):
+                try:
+                    n = float(value)
+                    if math.isfinite(n) and n >= 0:
+                        values[name] = n
+                except ValueError:
+                    pass
+            return values
+        if len(extra) >= 30:
+            result["production_options"] = {}
+            for row in filter(None, extra[29].split(";")):
+                fields = row.split(",")
+                if len(fields) == 5:
+                    result["production_options"].setdefault(fields[0], []).append(
+                        {"item": fields[1], **parse_measurements(fields[2:], ("turns", "cost", "progress"))})
+        if len(extra) >= 31:
+            result["research_details"] = {}
+            for row in filter(None, extra[30].split(";")):
+                fields = row.split(",")
+                if len(fields) == 4:
+                    value = parse_measurements(fields[1:3], ("progress", "cost"))
+                    if fields[3] in ("0", "1"):
+                        value["boosted"] = fields[3] == "1"
+                    result["research_details"][fields[0]] = value
+        if len(extra) >= 32 and extra[31]:
+            for row in filter(None, extra[31].split(";")):
+                fields = row.split(",")
+                if len(fields) == 4 and fields[0] in result["cities"]:
+                    if fields[1] in ("0", "1"):
+                        result["cities"][fields[0]]["occupied"] = int(fields[1])
+                    if fields[2] in ("0", "1"):
+                        result["cities"][fields[0]]["under_siege"] = int(fields[2])
+                    if fields[3]:
+                        try:
+                            n = float(fields[3])
+                            if math.isfinite(n) and n >= 0:
+                                result["cities"][fields[0]]["turns_to_rebel"] = n
+                        except ValueError:
+                            pass
+        if len(extra) >= 33 and extra[32]:
+            fields = extra[32].split(",")
+            if len(fields) == 3:
+                ctx = parse_measurements(fields, ("current_era", "climate_level", "war_weariness"))
+                if ctx:
+                    result["strategic_context"] = ctx
         return result
 
     def inspect_map(self, game):

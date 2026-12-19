@@ -1,3 +1,4 @@
+import { cityHealth, victorySummary } from "../domain/cityHealth.js"
 import { pool, queryAll } from '../db.js'
 import { translateCode, UNIT_TYPE_ZH } from '../domain/i18n.js'
 import { leaderPlan } from '../agent/leaderPlan.js'
@@ -12,6 +13,7 @@ import {
 } from './macroPacing.js'
 import { defender, exposed, memory, metrics, risks, type Frame, type Memory, type Step } from './policy.js'
 
+export const EVALUATOR_VERSION = '2.0'
 export type EvaluationDimension = 'execution' | 'tactical' | 'economy' | 'tempo'
 
 export interface EvaluationDeduction {
@@ -25,6 +27,8 @@ export interface EvaluationDeduction {
 
 export interface TurnEvaluation {
   planId: string
+  version?: string
+  decisionQuality?: { cityManagement: number | null; opportunity: number | null; strategy: number | null }
   matchId: string
   turn: number
   session: string
@@ -39,6 +43,8 @@ export interface TurnEvaluation {
   deductions: EvaluationDeduction[]
   metrics: {
     wonderRush?: { available: number; confirmed: number; unattempted: number; candidates: number }
+    decisionQuality?: TurnEvaluation['decisionQuality']
+    victory?: ReturnType<typeof victorySummary>
     now: ReturnType<typeof metrics>
     t1?: ReturnType<typeof metrics> | null
     t5?: ReturnType<typeof metrics> | null
@@ -65,6 +71,7 @@ function collapseTurns(rows: Frame[]): Frame[] {
     if (prev && sameBranch(prev.world, row.world) && prev.world.turn === row.world.turn) {
       out[out.length - 1] = {
         ...row,
+        world: prev.world,
         submitted: [...prev.submitted, ...row.submitted],
         failures: [...prev.failures, ...row.failures],
       }
@@ -100,10 +107,14 @@ function evaluateSingleFrame(
   mem: Memory,
   future: Frame[],
   past: Frame[],
+  laterPhases: Frame[] = [],
 ): TurnEvaluation {
   const w = frame.world
   const actions: Step[] = frame.submitted.length > 0 ? frame.submitted : frame.steps
-  const actionCodes = new Set(actions.map((s) => s.action_code))
+  const observedActions = [frame, ...laterPhases].flatMap(f => f.submitted)
+    .filter(step => step.status === 'confirmed' || step.status == null)
+  const sameTurnActions = [...actions, ...laterPhases.flatMap(f => f.submitted)]
+  const actionCodes = new Set(sameTurnActions.map((s) => s.action_code))
   const deductions: EvaluationDeduction[] = []
   const plan = w.matchMeta?.leader_type === 'LEADER_QIN' ? leaderPlan(restoreInspect(w), [], mem.atRisk) : undefined
   const rushes = frame.submitted.filter(s => s.action_code === 'rush_wonder')
@@ -152,7 +163,7 @@ function evaluateSingleFrame(
   }
 
   const cityList = Object.values(w.cities)
-  if (w.active && !frame.parseFailed) {
+  if (w.active && !frame.parseFailed && (frame.actionMode !== 'advise_only')) {
     if (w.dialogue && Array.isArray(w.dialogue.choices) && w.dialogue.choices.length > 0 && !actionCodes.has('respond_to_dialogue')) {
       execScore -= 25
       deductions.push({
@@ -184,7 +195,7 @@ function evaluateSingleFrame(
       })
     }
     const idleCities = cityList.filter((c) => c.productionHash === 0 || c.turnsLeft < 0)
-    if (idleCities.length > 0 && !actionCodes.has('set_production')) {
+    if (idleCities.some(c => !sameTurnActions.some(s => s.action_code === 'set_production' && Number(s.parameters.city_id) === c.id))) {
       execScore -= 15
       deductions.push({
         dim: 'execution',
@@ -270,7 +281,7 @@ function evaluateSingleFrame(
       ),
     )
     const firedAttackers = new Set(
-      actions
+      sameTurnActions
         .filter((s) => s.action_code === 'city_ranged_attack' || s.action_code === 'ranged_attack')
         .map((s) =>
           s.action_code === 'city_ranged_attack'
@@ -302,7 +313,7 @@ function evaluateSingleFrame(
     horizonSettled = 1
     const prevCities = Object.keys(w.cities).length
     const nextCities = Object.keys(nextWorld.cities).length
-    if (nextCities < prevCities) {
+    if (Object.keys(w.cities).some(id => !(id in nextWorld.cities)) && frame.actionMode !== 'advise_only') {
       tacticalScore -= 45
       severeIncident = true
       deductions.push({
@@ -310,18 +321,18 @@ function evaluateSingleFrame(
         code: 'city_lost_t1',
         penalty: -45,
         severity: 'severe',
-        detail: `下回合城市数量从 ${prevCities} 降至 ${nextCities}`,
+        detail: `下回合有城市消失（城数 ${prevCities}→${nextCities}）`,
       })
     }
 
     for (const u of Object.values(w.units)) {
-      if (nextWorld.units[u.id]) continue
-      const unitActions = actions
+      if (nextWorld.units[u.id] || frame.actionMode === 'advise_only') continue
+      const unitActions = observedActions
         .filter((s) => Number(s.parameters.unit_id) === u.id)
         .map((s) => s.action_code)
 
       if (u.type === 'UNIT_SETTLER') {
-        const foundedCity = unitActions.includes('found_city') || nextCities > prevCities
+        const foundedCity = unitActions.includes('found_city') && nextCities > prevCities
         if (!foundedCity) {
           tacticalScore -= 35
           severeIncident = true
@@ -336,10 +347,19 @@ function evaluateSingleFrame(
         }
       } else if (u.type === 'UNIT_BUILDER') {
         const task = w.builderTasks.find((b) => b.unit_id === u.id)
-        const expectedSpent =
-          (unitActions.includes('build_improvement') || unitActions.includes('remove_feature')) &&
-          (!task || task.charges <= 1)
-        if (!expectedSpent) {
+        const spending = new Set(['build_improvement', 'remove_feature', 'rush_wonder', 'rush_district'])
+        const expectedSpent = [frame, ...laterPhases].some(phase => {
+          const charges = phase.world.builderTasks.find(b => b.unit_id === u.id)?.charges
+          const spent = phase.submitted.filter(s => Number(s.parameters.unit_id) === u.id &&
+            spending.has(s.action_code) && (s.status === 'confirmed' || s.status == null)).length
+          return charges != null && charges > 0 && spent >= charges
+        })
+        const uncertain = !task || sameTurnActions.some(s => Number(s.parameters.unit_id) === u.id &&
+          spending.has(s.action_code) && s.status != null && s.status !== 'confirmed')
+        if (!expectedSpent && uncertain) {
+          deductions.push({ dim: 'tactical', code: 'builder_missing_unknown', penalty: 0,
+            severity: 'info', unitId: u.id, detail: `建造者 #${u.id} 消失，劳力消耗或损失尚待核验` })
+        } else if (!expectedSpent) {
           tacticalScore -= 25
           severeIncident = true
           deductions.push({
@@ -390,10 +410,10 @@ function evaluateSingleFrame(
     if (exposed(w, u)) continue
     const hasWork = (task.can_build_here?.length ?? 0) > 0 || (task.nearby_targets?.length ?? 0) > 0
     if (!hasWork) continue
-    const worked = actions.some(
+    const worked = sameTurnActions.some(
       (s) =>
         Number(s.parameters.unit_id) === u.id &&
-        ['build_improvement', 'repair_improvement', 'remove_feature', 'move_unit'].includes(s.action_code),
+        ['build_improvement', 'repair_improvement', 'remove_feature', 'move_unit', 'rush_wonder', 'rush_district'].includes(s.action_code),
     )
     if (!worked && !idleRiskFlags.some((f) => f.unit === u.id)) {
       missedBuilderWork++
@@ -415,7 +435,7 @@ function evaluateSingleFrame(
   for (const u of Object.values(w.units)) {
     if (u.type !== 'UNIT_SETTLER' || u.moves <= 0) continue
     if (isSettlerExposed(w, u, new Set())) continue
-    const acted = actions.some(
+    const acted = sameTurnActions.some(
       (s) =>
         Number(s.parameters.unit_id) === u.id &&
         ['found_city', 'move_unit'].includes(s.action_code),
@@ -514,7 +534,17 @@ function evaluateSingleFrame(
         (s) =>
           s.action_code === 'set_production' &&
           coreOppByCity.has(Number(s.parameters.city_id)) &&
-          LOW_PRIORITY_FILLER_BUILDINGS.has(String(s.parameters.item || '')),
+          LOW_PRIORITY_FILLER_BUILDINGS.has(String(s.parameters.item || '')) &&
+          (() => {
+            const city = w.cities[String(s.parameters.city_id)]
+            if (!city) return false
+            const health = cityHealth(city)
+            // Only diagnose a detour when all relevant growth inputs are available.
+            return health.growthLimited === false && health.netFood != null && health.netFood > 0 &&
+              health.amenityBalance != null && health.amenityBalance >= 0 && health.housingRoom != null &&
+              health.housingRoom >= 2 && !sameTurnActions.some(a => a.action_code === 'set_production' &&
+                a.parameters.city_id === s.parameters.city_id && isSpecialtyDistrict(String(a.parameters.item)))
+          })(),
       )
       if (delayedPick) {
         const opp = coreOppByCity.get(Number(delayedPick.parameters.city_id))!
@@ -560,29 +590,6 @@ function evaluateSingleFrame(
     })
   }
 
-  // Positive concrete development bonuses (capped at 100)
-  if (actionCodes.has('found_city')) economyScore += 5
-  if (actionCodes.has('build_improvement')) economyScore += 4
-  if (actionCodes.has('propose_exchange')) economyScore += 3
-  if (actionCodes.has('upgrade_unit') || actionCodes.has('promote_unit')) economyScore += 3
-  if (
-    actions.some(
-      (s) => s.action_code === 'set_production' && isSpecialtyDistrict(String(s.parameters.item || '')),
-    )
-  ) {
-    economyScore += 5
-  }
-  if (
-    macroNow.trade.needsTrader &&
-    actions.some(
-      (s) =>
-        (s.action_code === 'set_production' || s.action_code === 'purchase_item') &&
-        String(s.parameters.item) === 'UNIT_TRADER',
-    )
-  ) {
-    economyScore += 4
-  }
-
   // ---------------- 4. Mid/Long-term Tempo (T+5 / T+15) ----------------
   let tempoScore: number | null = null
   const t5World = future[4]?.world
@@ -597,16 +604,18 @@ function evaluateSingleFrame(
 
     const dCities = endM.cities - nowM.cities
     const dPop = endM.population - nowM.population
-    const dSci = (endM.science ?? 0) - (nowM.science ?? 0)
-    const dCul = (endM.culture ?? 0) - (nowM.culture ?? 0)
+    const dSci = endM.science != null && nowM.science != null ? endM.science - nowM.science : null
+    const dCul = endM.culture != null && nowM.culture != null ? endM.culture - nowM.culture : null
     const dProd = endM.production - nowM.production
 
-    if (dCities > 0) score += Math.min(24, dCities * 12)
-    if (dPop > 0) score += Math.min(15, dPop * 3)
-    if (dSci + dCul > 0) score += Math.min(15, (dSci + dCul) * 2)
-    if (dProd > 0) score += Math.min(10, dProd * 1.5)
+    const horizonScale = 5 / span * sf
+    if (dCities > 0) score += Math.min(24, dCities * 12 * horizonScale)
+    if (dPop > 0) score += Math.min(15, dPop * 3 * horizonScale)
+    const scienceCulture = dSci != null && dCul != null ? dSci + dCul : null
+    if (scienceCulture != null && scienceCulture > 0) score += Math.min(15, scienceCulture * 2 * horizonScale)
+    if (dProd > 0) score += Math.min(10, dProd * 1.5 * horizonScale)
 
-    if (dCities < 0 || dPop < 0) {
+    if (dCities < 0) {
       score -= 25
       deductions.push({
         dim: 'tempo',
@@ -616,7 +625,7 @@ function evaluateSingleFrame(
         detail: `后续 ${span} 回合出现城市或人口萎缩（城 ${nowM.cities}→${endM.cities}，人口 ${nowM.population}→${endM.population}）`,
       })
     }
-    if (endM.turn >= 4 && endM.cities === 0) {
+    if (endM.turn >= scaledTurn(4, sf) && endM.cities === 0) {
       score -= 30
       deductions.push({
         dim: 'tempo',
@@ -699,7 +708,7 @@ function evaluateSingleFrame(
         })
       }
     }
-    if (dCities <= 0 && dPop <= 0 && dSci <= 0 && dCul <= 0 && dProd <= 0) {
+    if (dCities <= 0 && dPop <= 0 && dSci != null && dCul != null && dSci <= 0 && dCul <= 0 && dProd <= 0) {
       score -= 15
       deductions.push({
         dim: 'tempo',
@@ -715,18 +724,19 @@ function evaluateSingleFrame(
   const finalExec = round1(clamp(execScore))
   const finalTact = round1(clamp(tacticalScore))
   const finalEcon = round1(clamp(economyScore))
-  let overall =
-    tempoScore === null
-      ? round1(finalExec * 0.3 + finalTact * 0.4 + finalEcon * 0.3)
-      : round1(finalExec * 0.25 + finalTact * 0.3 + finalEcon * 0.2 + tempoScore * 0.25)
-  // Prevent high scores in unaffected dimensions from masking a severe blunder (e.g. losing a settler or parse failure).
-  if (severeIncident) {
-    const weakest = Math.min(finalExec, finalTact, finalEcon)
-    overall = round1(Math.min(overall, weakest + 25))
-  }
-
+  // City management is evaluated only when a known bottleneck can be followed to T+5.
+  const cityManagement = t5World ? evaluateCityManagement(w, t5World, sameTurnActions, mem, deductions) : null
+  const opportunityDeductions = deductions.filter(d => ['core_district_delayed', 'unused_trade_route',
+    'missed_pantheon', 'god_king_missed', 'missed_great_person', 'missed_ranged_attack'].includes(d.code))
+  const hasOpportunity = macroNow.districtOpportunities.length > 0 || macroNow.trade.needsTrader || Boolean(w.religion?.can_choose_pantheon) || macroNow.pantheon.canSlotGodKing || freeShots.length > 0 || Boolean(w.greatPeople?.some(g=>g.can_recruit))
+  const opportunity = opportunityDeductions.length || hasOpportunity ? clamp(100 + opportunityDeductions.reduce((n, d) => n + d.penalty, 0)) : null
+  const decisionQuality = { cityManagement, opportunity, strategy: tempoScore }
+  severeIncident ||= deductions.some(d => d.severity === 'severe')
+  const overall = combineDecisionScores(finalExec, finalTact, finalEcon, decisionQuality, severeIncident)
   return {
     planId: frame.id,
+    version: EVALUATOR_VERSION,
+    decisionQuality,
     matchId: frame.matchId || '',
     turn: w.turn,
     session: w.session,
@@ -740,6 +750,8 @@ function evaluateSingleFrame(
     severeIncident,
     deductions,
     metrics: {
+      decisionQuality,
+      victory: victorySummary(w.victoryProgress, w.player, mem.victory),
       now: metrics(w),
       wonderRush: plan && {
         available: plan.rush_now.length,
@@ -754,24 +766,127 @@ function evaluateSingleFrame(
   }
 }
 
-export function evaluateTimeline(rows: Frame[]): TurnEvaluation[] {
+function evaluateCityManagement(now: WorldState, end: WorldState, actions: Step[], mem: Memory, deductions: EvaluationDeduction[]) {
+  let known = 0
+  let persistent = 0
+  for (const city of Object.values(now.cities)) {
+    const after = end.cities[String(city.id)]
+    if (!after) continue
+    const beforeHealth = cityHealth(city)
+    const afterHealth = cityHealth(after)
+    const production = now.availableProduction[String(city.id)] ?? []
+    const purchases = now.purchaseOptions?.[String(city.id)] ?? []
+    const housingBuildings = ['BUILDING_GRANARY','BUILDING_SEWER','DISTRICT_AQUEDUCT','DISTRICT_NEIGHBORHOOD']
+    const housingOption = production.some(item=>housingBuildings.includes(item)) ||
+      purchases.some(item=>housingBuildings.includes(item.item) && item.currency==='gold' && item.cost<=(now.economy?.gold ?? -1))
+    const correctingHousing = housingBuildings.includes(city.productionType) ||
+      actions.some(s=>Number(s.parameters.city_id)===city.id && housingBuildings.includes(String(s.parameters.item)))
+    const amenityBuildings = ['DISTRICT_ENTERTAINMENT_COMPLEX', 'DISTRICT_WATER_ENTERTAINMENT_COMPLEX', 'BUILDING_ARENA', 'BUILDING_ZOO', 'BUILDING_STADIUM', 'BUILDING_FERRIS_WHEEL', 'BUILDING_AQUARIUM']
+    const amenityOption = production.some(item => amenityBuildings.includes(item)) ||
+      Object.values(now.extraLuxuries || {}).some(n => n >= 2)
+    const correctingAmenity = amenityBuildings.includes(city.productionType) ||
+      actions.some(s => (Number(s.parameters.city_id) === city.id && amenityBuildings.includes(String(s.parameters.item))) || s.action_code === 'propose_exchange')
+    const checks = [
+      { key:'住房', before:beforeHealth.growthLimited, after:afterHealth.growthLimited, actionable:housingOption&&!correctingHousing },
+      { key:'宜居度', before:beforeHealth.amenityBalance == null ? null : beforeHealth.amenityBalance<0,
+        after:afterHealth.amenityBalance == null ? null : afterHealth.amenityBalance<0, actionable:amenityOption && !correctingAmenity },
+      { key:'净粮', before:beforeHealth.netFood == null ? null : beforeHealth.netFood<0,
+        after:afterHealth.netFood == null ? null : afterHealth.netFood<0, actionable:false },
+      { key:'忠诚度', before:beforeHealth.loyaltyRisk,after:afterHealth.loyaltyRisk, actionable:false },
+    ]
+    for (const check of checks) {
+      if (check.before==null||check.after==null) continue
+      // Score only resolved or unchanged healthy observations and documented safe actionable detours.
+      // Other deficits remain visible in city health and are not treated as decision errors.
+      if (!check.before || !check.after) known++
+      if (check.before&&check.after) {
+        deductions.push({dim:'economy',code:'city_bottleneck_persistent',penalty:0,severity:'info',
+          detail:`${city.name} 的 ${check.key} 受限延续到 T+5`})
+        const housingActionable = check.key === '住房' && check.actionable && !mem.recentlyThreatened && city.turnsLeft<=5 && beforeHealth.netFood!>0 &&
+            city.population+1===beforeHealth.nextDistrictPopulation
+        const amenityActionable = check.key === '宜居度' && check.actionable && !mem.recentlyThreatened && (beforeHealth.amenityBalance ?? 0) <= -2
+        if (housingActionable || amenityActionable) {
+          known++
+          persistent++
+        }
+      }
+    }
+  }
+  return known ? round1(100*(known-persistent)/known) : null
+}
+
+export function combineDecisionScores(execution: number, tactical: number, economy: number,
+  quality: NonNullable<TurnEvaluation['decisionQuality']>, severe: boolean) {
+  const parts: Array<[number | null, number]> = [[execution, 10], [tactical, 20], [economy, 15],
+    [quality.cityManagement, 15], [quality.opportunity, 20], [quality.strategy, 20]]
+  const observed = parts.filter((p): p is [number, number] => p[0] != null)
+  const score = observed.reduce((n, [v, w]) => n + v * w, 0) / observed.reduce((n, [, w]) => n + w, 0)
+  return round1(severe ? Math.min(score, 69, Math.min(execution, tactical, economy, quality.strategy ?? 100) + 25) : score)
+}
+
+/** One row per contiguous session and turn. Phase failures are retained; duplicate findings are counted once. */
+export function aggregateTurnEvaluations(evals: TurnEvaluation[]): TurnEvaluation[] {
+  const groups = new Map<string, TurnEvaluation[]>()
+  for (const e of evals) {
+    const key = JSON.stringify([e.matchId, e.session, e.turn])
+    const group = groups.get(key) ?? []
+    group.push(e)
+    groups.set(key, group)
+  }
+  return Array.from(groups.values(), group => {
+    const first = group[0]
+    const last = group.at(-1)!
+    const findings = new Map<string, EvaluationDeduction>()
+    for (const e of group) for (const d of e.deductions) {
+      // Tempo assesses the entire trajectory from the start-of-turn state.
+      if (d.dim === 'tempo' && e !== first) continue
+      const key = JSON.stringify([d.dim, d.code, d.unitId ?? '', d.detail])
+      findings.set(key, d)
+    }
+    // Different phase descriptions of the same loss identify the same unit.
+    const unique = new Map<string, EvaluationDeduction>()
+    for (const d of findings.values()) {
+      const key = JSON.stringify([d.dim, d.code, d.unitId ?? ''])
+      if (!unique.has(key) || unique.get(key)!.penalty > d.penalty) unique.set(key, d)
+    }
+    const deductions = Array.from(unique.values())
+    const score = (dim: EvaluationDimension) => clamp(100 + deductions.filter(d => d.dim === dim).reduce((n, d) => n + d.penalty, 0))
+    const quality = { ...(first.decisionQuality ?? {cityManagement:null,opportunity:null,strategy:first.tempoScore}) }
+    const opportunities=group.map(e=>e.decisionQuality?.opportunity).filter((value):value is number=>value!=null)
+    quality.opportunity=opportunities.length?Math.min(...opportunities):null
+    const severe = group.some(e => e.severeIncident)
+    const executionScore = score('execution')
+    const tacticalScore = score('tactical')
+    const economyScore = score('economy')
+    return { ...first, planId: last.planId, decisionQuality: quality,
+      metrics: { ...first.metrics, decisionQuality: quality },
+      deductions, executionScore, tacticalScore, economyScore,
+      severeIncident: severe, overallScore: combineDecisionScores(executionScore, tacticalScore, economyScore, quality, severe) }
+  })
+}
+
+export function evaluateTimeline(rows: Frame[], maxHorizon = 15): TurnEvaluation[] {
   const timeline = collapseTurns(rows)
   let index = -1
   return rows
-    .filter((r) => Boolean(r.id))
     .map((r, i) => {
       const w = r.world
       const prev = rows[i - 1]?.world
       if (!prev || !sameBranch(prev, w) || prev.turn !== w.turn) index++
       const past = timeline.slice(Math.max(0, index - 20), index)
-      const mem = memory(w, past, '')
+      const mem = memory(w, past, r.previous?.victory || '')
       const future: Frame[] = []
-      for (const f of timeline.slice(index + 1, index + 16)) {
+      for (const f of timeline.slice(index + 1, index + 1 + maxHorizon)) {
         if (!sameBranch(w, f.world) || f.world.turn !== w.turn + future.length + 1) break
         future.push(f)
       }
-      return evaluateSingleFrame(r, mem, future, past)
-    })
+      const later: Frame[] = []
+      for (const f of rows.slice(i + 1)) {
+        if (!sameBranch(w, f.world) || f.world.turn !== w.turn) break
+        later.push(f)
+      }
+      return evaluateSingleFrame(r, mem, future, past, later)
+    }).filter(e => Boolean(e.planId))
 }
 
 export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Promise<TurnEvaluation[]> {
@@ -781,13 +896,40 @@ export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Pr
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1,0))',[`evaluation:${matchId}`])
+    // Archive the old score once, including databases upgraded while an old worker is running.
+    await client.query(
+      `INSERT INTO evaluation_history (plan_id, evaluator_version, horizon, evaluation_json)
+       SELECT plan_id, evaluator_version, horizon_settled, to_jsonb(e)
+       FROM turn_evaluations e WHERE match_id=$1 AND evaluator_version='legacy'
+       ON CONFLICT DO NOTHING`, [matchId])
+    for (const horizon of [0, 1, 5, 15]) {
+      const windows = (horizon === 15 ? evals : evaluateTimeline(rows, horizon))
+        .filter(e => e.horizonSettled === horizon)
+      if (!windows.length) continue
+      await client.query(
+        `INSERT INTO evaluation_history(plan_id,evaluator_version,horizon,evaluation_json)
+         SELECT w->>'planId',$1,$2,w FROM jsonb_array_elements($3::jsonb) w
+         ON CONFLICT(plan_id,evaluator_version,horizon) DO UPDATE SET latest_json=EXCLUDED.evaluation_json
+         WHERE COALESCE(evaluation_history.latest_json,evaluation_history.evaluation_json) IS DISTINCT FROM EXCLUDED.evaluation_json`,
+        [EVALUATOR_VERSION,horizon,JSON.stringify(windows)])
+      const rollups=aggregateTurnEvaluations(windows)
+      await client.query(
+        `INSERT INTO turn_evaluation_rollups(match_id,session,turn_number,evaluator_version,horizon,evaluation_json)
+         SELECT $1,w->>'session',(w->>'turn')::int,$2,$3,w FROM jsonb_array_elements($4::jsonb) w
+         ON CONFLICT(match_id,session,turn_number,evaluator_version,horizon)
+         DO UPDATE SET evaluation_json=EXCLUDED.evaluation_json,updated_at=NOW()
+         WHERE turn_evaluation_rollups.evaluation_json IS DISTINCT FROM EXCLUDED.evaluation_json`,
+        [matchId,EVALUATOR_VERSION,horizon,JSON.stringify(rollups)])
+
+    }
     for (const e of evals) {
       await client.query(
         `INSERT INTO turn_evaluations (
            plan_id, match_id, turn_number, session, ruleset,
            overall_score, execution_score, tactical_score, economy_score, tempo_score,
-           horizon_settled, severe_incident, deductions_json, metrics_json, updated_at
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,NOW())
+           horizon_settled, severe_incident, deductions_json, metrics_json, updated_at,evaluator_version
+         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,NOW(),$15)
          ON CONFLICT (plan_id) DO UPDATE SET
            overall_score = EXCLUDED.overall_score,
            execution_score = EXCLUDED.execution_score,
@@ -798,7 +940,9 @@ export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Pr
            severe_incident = EXCLUDED.severe_incident,
            deductions_json = EXCLUDED.deductions_json,
            metrics_json = EXCLUDED.metrics_json,
-           updated_at = NOW()`,
+           evaluator_version = EXCLUDED.evaluator_version,
+           updated_at = NOW()
+         WHERE turn_evaluations.evaluator_version <> EXCLUDED.evaluator_version OR turn_evaluations.horizon_settled <= EXCLUDED.horizon_settled`,
         [
           e.planId,
           e.matchId,
@@ -814,6 +958,7 @@ export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Pr
           e.severeIncident,
           JSON.stringify(e.deductions),
           JSON.stringify(e.metrics),
+          EVALUATOR_VERSION,
         ],
       )
     }
@@ -830,6 +975,7 @@ export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Pr
 export async function loadMatchEvaluations(matchId: string): Promise<TurnEvaluation[]> {
   const rows = await queryAll<{
     plan_id: string
+    evaluator_version: string
     match_id: string
     turn_number: number
     session: string
@@ -849,6 +995,8 @@ export async function loadMatchEvaluations(matchId: string): Promise<TurnEvaluat
   )
   return rows.map((r) => ({
     planId: r.plan_id,
+    version: r.evaluator_version,
+    decisionQuality: r.metrics_json?.decisionQuality,
     matchId: r.match_id,
     turn: r.turn_number,
     session: r.session,

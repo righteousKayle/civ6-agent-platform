@@ -1,10 +1,14 @@
+import { request } from '../../api'
 import { useEffect, useMemo, useState } from 'react'
 import {
   ChevronRight,
+  GitBranch,
   Globe,
+  History,
   Pencil,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldCheck,
   ShieldOff,
@@ -25,6 +29,7 @@ import {
   triggerLabel,
   type DynamicLesson,
   type GlobalLearningPayload,
+  type LessonLineage,
   type LessonStage,
 } from './types'
 
@@ -55,7 +60,7 @@ export function GlobalLessonsPanel({
   onClearHighlight: () => void
   onChangeRuleset: (ruleset: string) => void
   onRefresh: () => Promise<void>
-  onLessonAction: (action: 'status' | 'edit' | 'delete' | 'gate', body: Record<string, unknown>) => Promise<void>
+  onLessonAction: (action: 'status' | 'edit' | 'delete' | 'gate' | 'rollback' | 'evolve', body: Record<string, unknown>) => Promise<void>
   onOpenMatch: (matchId: string) => void
   onOpenExperiment: (group: string) => void
   notify: (text: string, tone?: 'lime' | 'amber') => void
@@ -74,7 +79,33 @@ export function GlobalLessonsPanel({
   const [editTitle, setEditTitle] = useState('')
   const [editAdvice, setEditAdvice] = useState('')
   const [editAnti, setEditAnti] = useState('')
+  const [editExpected, setEditExpected] = useState('')
+  const [editFailure, setEditFailure] = useState('')
   const [editCondJson, setEditCondJson] = useState('')
+  const [lineageLessonId, setLineageLessonId] = useState('')
+  const [lineageData, setLineageData] = useState<LessonLineage | null>(null)
+  const [lineageLoading, setLineageLoading] = useState(false)
+
+  async function toggleLineage(lessonId: string) {
+    if (lineageLessonId === lessonId) {
+      setLineageLessonId('')
+      setLineageData(null)
+      return
+    }
+    setLineageLessonId(lessonId)
+    setLineageLoading(true)
+    try {
+      const res = await request<{ lineage: LessonLineage }>(
+        `/api/learning/lessons/lineage?id=${encodeURIComponent(lessonId)}`,
+      )
+      setLineageData(res.lineage)
+    } catch (e) {
+      notify(e instanceof Error ? e.message : '读取版本历史失败', 'amber')
+      setLineageLessonId('')
+    } finally {
+      setLineageLoading(false)
+    }
+  }
 
   const lessons = data?.dynamicLessons ?? []
   const gateRuns = data?.gateRuns ?? []
@@ -216,12 +247,18 @@ export function GlobalLessonsPanel({
           <span className={`rounded px-2 py-0.5 text-xs ${origin.cls}`}>{origin.label}</span>
           <b className="text-sm text-text">{l.title}</b>
           <span className="ml-auto font-mono text-xs text-muted num">
-            置信度 {(l.confidence * 100).toFixed(0)}% · 命中 {l.stats.hits} · 结算 {l.stats.settled}（胜{' '}
+            置信度 {(l.confidence * 100).toFixed(0)}% · 命中 {l.stats.hits} · 历史结算 {l.stats.settled}（胜{' '}
             {l.stats.wins} / 退 {l.stats.regressions} · 均分差 {l.stats.avgDelta >= 0 ? '+' : ''}
             {l.stats.avgDelta}）
           </span>
         </div>
 
+        <div className="flex flex-wrap gap-2 text-xs text-muted">
+          {(data?.evidence ?? []).filter(e => e.lessonId===l.id).map(e => (
+            <span key={e.horizon} className="rounded bg-ink px-2 py-1">T+{e.horizon} 已执行 {e.confirmed}/{e.opportunities} · {e.independentMatches} 局</span>
+          ))}
+          <span className="rounded bg-ink px-2 py-1">独立对照 胜 {l.stats.controlledWins ?? 0} / 退 {l.stats.controlledRegressions ?? 0}</span>
+        </div>
         {/* Scope & Condition Strip */}
         <div className="flex flex-wrap items-center gap-1.5 rounded-lg bg-ink/80 px-2.5 py-2 text-xs">
           <span className="text-faint">生效范围</span>
@@ -271,6 +308,18 @@ export function GlobalLessonsPanel({
               placeholder="失效 / 反例条件"
             />
             <input
+              className="w-full rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+              value={editExpected}
+              onChange={(e) => setEditExpected(e.target.value)}
+              placeholder="预期收益（可选）"
+            />
+            <input
+              className="w-full rounded border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+              value={editFailure}
+              onChange={(e) => setEditFailure(e.target.value)}
+              placeholder="证伪 / 回滚条件（可选）"
+            />
+            <input
               className="w-full rounded border border-line bg-panel px-2.5 py-1.5 font-mono text-xs text-text"
               value={editCondJson}
               onChange={(e) => setEditCondJson(e.target.value)}
@@ -294,6 +343,8 @@ export function GlobalLessonsPanel({
                     title: editTitle,
                     advice: editAdvice,
                     antiPattern: editAnti,
+                    expectedOutcome: editExpected,
+                    failureCondition: editFailure,
                     condition: parsedCond,
                   })
                   setEditingLessonId('')
@@ -310,6 +361,23 @@ export function GlobalLessonsPanel({
           <>
             <p className="text-sm leading-relaxed text-text">{l.advice}</p>
             {l.antiPattern && <p className="text-xs text-muted">失效 / 反例条件：{l.antiPattern}</p>}
+            {l.expectedOutcome && <p className="text-xs text-sky-300/90">预期收益：{l.expectedOutcome}</p>}
+            {l.failureCondition && <p className="text-xs text-amber/90">证伪条件：{l.failureCondition}</p>}
+            {l.counterExamples && l.counterExamples.length > 0 && (
+              <details className="rounded bg-ink/80 px-2.5 py-1.5 text-xs text-muted">
+                <summary className="cursor-pointer hover:text-text">
+                  已记录反例（{l.counterExamples.length}）
+                </summary>
+                <ul className="mt-1 space-y-1">
+                  {l.counterExamples.slice(0, 5).map((ce, idx) => (
+                    <li key={idx}>
+                      · [{ce.source === 'auto_gate' ? '门禁' : ce.source === 'controlled_experiment' ? '对照' : '手动'}
+                      {ce.turn != null ? ` T${ce.turn}` : ''}] {ce.reason}
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
           </>
         )}
 
@@ -417,6 +485,8 @@ export function GlobalLessonsPanel({
               setEditTitle(l.title)
               setEditAdvice(l.advice)
               setEditAnti(l.antiPattern)
+              setEditExpected(l.expectedOutcome || '')
+              setEditFailure(l.failureCondition || '')
               setEditCondJson(JSON.stringify(l.condition))
             }}
           >
@@ -424,17 +494,84 @@ export function GlobalLessonsPanel({
             编辑
           </button>
           {l.origin !== 'builtin' && (
-            <button
-              type="button"
-              className={buttonCls + ' hover:border-amber hover:text-amber'}
-              disabled={!!busy}
-              onClick={() => void onLessonAction('delete', { lessonId: l.id })}
-            >
-              <Trash2 className="mr-1 inline h-3 w-3" />
-              删除
-            </button>
+            <>
+              <button
+                type="button"
+                className={buttonCls}
+                disabled={!!busy}
+                onClick={() => void toggleLineage(l.id)}
+              >
+                <History className="mr-1 inline h-3 w-3" />
+                版本历史
+              </button>
+              <button
+                type="button"
+                className={buttonCls}
+                disabled={!!busy}
+                onClick={() => void onLessonAction('evolve', { lessonId: l.id })}
+              >
+                <GitBranch className="mr-1 inline h-3 w-3" />
+                GEPA 演化候选
+              </button>
+              <button
+                type="button"
+                className={buttonCls + ' hover:border-amber hover:text-amber'}
+                disabled={!!busy}
+                onClick={() => void onLessonAction('delete', { lessonId: l.id })}
+              >
+                <Trash2 className="mr-1 inline h-3 w-3" />
+                删除
+              </button>
+            </>
           )}
         </div>
+
+        {lineageLessonId === l.id && (
+          <div className="space-y-2 rounded-lg border border-line bg-ink p-3 text-xs">
+            <div className="font-medium text-text">版本演化链与回滚</div>
+            {lineageLoading ? (
+              <p className="text-muted">加载中…</p>
+            ) : lineageData ? (
+              (() => {
+                const versions = [
+                  ...lineageData.ancestors.map((v) => ({ role: '父版本', lesson: v })),
+                  ...lineageData.siblings.map((v) => ({ role: '同代变体', lesson: v })),
+                  ...lineageData.descendants.map((v) => ({ role: '子版本', lesson: v })),
+                ]
+                if (!versions.length) {
+                  return <p className="text-muted">暂无父/子或同代演化版本。</p>
+                }
+                return (
+                  <div className="space-y-1.5">
+                    {versions.map(({ role, lesson: v }) => (
+                      <div key={v.id} className="flex flex-wrap items-center gap-2 rounded border border-line bg-panel px-2.5 py-2">
+                        <span className="rounded bg-raised px-1.5 py-0.5 text-[10px] text-muted">{role}</span>
+                        <span className={`rounded border px-1.5 py-0.5 text-[10px] ${statusBadge[v.status].cls}`}>
+                          {statusBadge[v.status].short}
+                        </span>
+                        <span className="font-medium text-text">{v.title}</span>
+                        <span className="font-mono text-[10px] text-faint">{v.id}</span>
+                        <button
+                          type="button"
+                          className={buttonCls + ' ml-auto py-1 text-[11px]'}
+                          disabled={!!busy || v.origin === 'builtin'}
+                          onClick={async () => {
+                            await onLessonAction('rollback', { lessonId: l.id, targetId: v.id })
+                            setLineageLessonId('')
+                            setLineageData(null)
+                          }}
+                        >
+                          <RotateCcw className="mr-1 inline h-3 w-3" />
+                          回滚到此版本
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )
+              })()
+            ) : null}
+          </div>
+        )}
       </article>
     )
   }
@@ -595,8 +732,21 @@ export function GlobalLessonsPanel({
                     <option value="all">全部来源</option>
                     <option value="builtin">内置护栏</option>
                     <option value="auto_reflect">自动复盘提炼</option>
-                    <option value="user_feedback">玩家纠偏归纳</option>
+                    <option value="user_feedback">玩家偏好与纠偏</option>
                   </select>
+                  <button
+                    type="button"
+                    aria-pressed={originFilter === 'user_feedback'}
+                    onClick={() => setOriginFilter(originFilter === 'user_feedback' ? 'all' : 'user_feedback')}
+                    className={
+                      'rounded-lg border px-2.5 py-1.5 text-xs transition-colors ' +
+                      (originFilter === 'user_feedback'
+                        ? 'border-purple-400/60 bg-purple-400/15 font-medium text-purple-200'
+                        : 'border-line bg-panel text-muted hover:text-text')
+                    }
+                  >
+                    仅看玩家偏好 ({lessons.filter((l) => l.origin === 'user_feedback').length})
+                  </button>
                   <div className="relative w-56">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
                     <input
