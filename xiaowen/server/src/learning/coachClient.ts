@@ -40,11 +40,13 @@ export function resolveCoachEndpoint(baseUrl: string): string {
 function callExternalCoach(args: CoachCompletionArgs): Promise<CoachCompletionResult> {
   const started = Date.now()
   const url = new URL(resolveCoachEndpoint(CONFIG.coachBaseUrl))
+  const isDeepSeek = /deepseek/i.test(CONFIG.coachBaseUrl) || /deepseek/i.test(CONFIG.coachModel)
   const payload = JSON.stringify({
     model: CONFIG.coachModel,
     messages: args.messages,
     temperature: args.temperature ?? 0.3,
-    max_tokens: args.maxTokens ?? 2048,
+    // Reserve headroom for reasoning tokens so the final answer is not truncated.
+    max_tokens: isDeepSeek ? Math.max(args.maxTokens ?? 2048, 8192) : (args.maxTokens ?? 2048),
     stream: false,
   })
   const body = Buffer.from(payload, 'utf-8')
@@ -85,7 +87,8 @@ function callExternalCoach(args: CoachCompletionArgs): Promise<CoachCompletionRe
             const msg = parsed.choices?.[0]?.message
             resolve({
               content: msg?.content || '',
-              reasoning: msg?.reasoning_content || '',
+              // Do not propagate chain-of-thought reasoning back to callers or logs.
+              reasoning: '',
               elapsed_ms: Date.now() - started,
               provider: 'external_coach',
             })
