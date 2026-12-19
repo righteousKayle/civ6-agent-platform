@@ -989,7 +989,12 @@ export function ThinkingChainPanel({
             })()}
             <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-ink px-3 py-1 font-mono text-[11px] text-muted num">
               <Clock className="h-3.5 w-3.5 text-lime" />
-              推演耗时 {formatDurationMs(thinkingDurationMs)}
+              推演耗时{' '}
+              {formatDurationMs(
+                isStreamingHere && liveStream?.kind === 'plan'
+                  ? liveStream.elapsedMs
+                  : thinkingDurationMs,
+              )}
             </span>
           </div>
         </div>
