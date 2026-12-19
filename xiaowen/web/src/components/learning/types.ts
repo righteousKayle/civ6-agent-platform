@@ -270,6 +270,26 @@ export type ExperimentComparison = {
   } | null
 }
 
+export type LlmTruncationEvent = {
+  id: number
+  call_site: string
+  provider: string
+  model: string
+  match_id: string | null
+  turn_number: number | null
+  max_tokens: number
+  reasoning_effort: string
+  reasoning_budget_tokens: number | null
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  reasoning_tokens: number | null
+  content_length: number
+  finish_reason: string
+  parse_failed: boolean
+  detail: string
+  created_at: string
+}
+
 export type GlobalLearningPayload = {
   evidence?:LessonEvidence[]
   evaluatorVersion?:string
@@ -279,6 +299,12 @@ export type GlobalLearningPayload = {
   dynamicLessons: DynamicLesson[]
   gateRuns: GateRun[]
   reflections: ReflectionLog[]
+  truncations?: {
+    last24h: number
+    last7d: number
+    total: number
+    recent: LlmTruncationEvent[]
+  }
   worker: WorkerStatus
 }
 

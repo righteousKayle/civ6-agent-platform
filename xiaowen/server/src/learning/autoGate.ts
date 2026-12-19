@@ -95,6 +95,7 @@ export async function blindJudgePlans(args: {
     temperature: 0.2,
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
+    callSite: 'blind_judge',
   })
 
   const parsed = extractJsonObject(res.content) as { winner?: unknown; reason?: unknown } | null

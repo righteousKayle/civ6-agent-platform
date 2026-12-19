@@ -216,14 +216,25 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
                             : `累计 ${usage.total_tokens.toLocaleString()} tokens`,
                         ].join('\n')
                         return (
-                          <span
-                            title={title}
-                            className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-muted num"
-                          >
-                            上下文 {formatTokenCount(peak)}
-                            {usage.context_window ? `/${formatTokenCount(usage.context_window)}` : ''}
-                            {pct ? ` (${pct})` : ''}
-                          </span>
+                          <>
+                            <span
+                              title={title}
+                              className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-muted num"
+                            >
+                              上下文 {formatTokenCount(peak)}
+                              {usage.context_window ? `/${formatTokenCount(usage.context_window)}` : ''}
+                              {pct ? ` (${pct})` : ''}
+                            </span>
+                            {usage.truncated_calls && usage.truncated_calls > 0 ? (
+                              <span
+                                title={`本回合存在 ${usage.truncated_calls} 次模型输出触达 max_tokens 截断（finish=${usage.last_finish_reason || 'length'}）`}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber/50 bg-[rgba(255,181,71,0.14)] px-2 py-0.5 font-mono text-[11px] font-medium text-amber"
+                              >
+                                <ShieldAlert className="h-3 w-3" />
+                                截断 ×{usage.truncated_calls}
+                              </span>
+                            ) : null}
+                          </>
                         )
                       })()}
                       <span className="rounded-full border border-line bg-raised px-2.5 py-0.5 text-[11px] text-muted">

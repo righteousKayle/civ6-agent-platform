@@ -2,6 +2,7 @@ import { winPredictionReadiness } from "../learning/winPrediction.js"
 import { monitoringReport } from "../learning/monitoring.js"
 import { configureExperiment, compareFrozenExperiments } from "../learning/experimentProtocol.js"
 import { listStrategicPlanHistory, summarizeStrategicMilestonesFromRecords } from "../agent/strategicPlanner.js"
+import { getLlmTruncationSummary } from "../agent/llmAudit.js"
 import type http from 'node:http'
 import { CONFIG } from '../config.js'
 import { pool, queryAll, queryOne } from '../db.js'
@@ -181,20 +182,29 @@ async function handleLessonAction(
 }
 
 export async function handleLearningRoutes(req: http.IncomingMessage, res: http.ServerResponse, url: URL) {
+  if (req.method === 'GET' && url.pathname === '/api/learning/truncations') {
+    const limit = Number(url.searchParams.get('limit') || 30)
+    const truncations = await getLlmTruncationSummary(Number.isFinite(limit) ? limit : 30)
+    sendJson(res, 200, truncations)
+    return true
+  }
+
   // 1. Global lesson library & global evolution audit (independent of any single match)
   if (req.method === 'GET' && url.pathname === '/api/learning/global') {
     const requestedRuleset = (url.searchParams.get('ruleset') || 'ALL').trim() || 'ALL'
-    const [rawLessons, rulesets, gateRuns, reflections] = await Promise.all([
+    const [rawLessons, rulesets, gateRuns, reflections, truncations] = await Promise.all([
       listAllLessons(requestedRuleset),
       listAvailableLessonRulesets(),
       listAutoGateRuns(requestedRuleset, 200),
       listGlobalReflectionLogs(requestedRuleset, 200),
+      getLlmTruncationSummary(25),
     ])
     const [dynamicLessons, evidence] = await Promise.all([enrichLessonsWithProvenance(rawLessons),lessonEvidenceSummary()])
     sendJson(res, 200, {
       evidence, evaluatorVersion: EVALUATOR_VERSION,
       version: VERSION,
       ruleset: requestedRuleset,
+      truncations,
       rulesets,
       dynamicLessons,
       gateRuns,

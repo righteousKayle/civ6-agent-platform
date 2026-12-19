@@ -405,3 +405,26 @@ CREATE TABLE IF NOT EXISTS match_strategic_plans (
 );
 CREATE INDEX IF NOT EXISTS idx_strategic_plans_branch_turn
   ON match_strategic_plans(match_id, session, player, ruleset, turn_number DESC, version DESC);
+
+-- LLM output truncation audit trail (records every max_tokens / finish_reason=length truncation)
+CREATE TABLE IF NOT EXISTS llm_truncation_events (
+  id SERIAL PRIMARY KEY,
+  call_site TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'local',
+  model TEXT NOT NULL DEFAULT '',
+  match_id TEXT,
+  turn_number INT,
+  max_tokens INT NOT NULL DEFAULT 0,
+  reasoning_effort TEXT NOT NULL DEFAULT '',
+  reasoning_budget_tokens INT,
+  prompt_tokens INT,
+  completion_tokens INT,
+  reasoning_tokens INT,
+  content_length INT NOT NULL DEFAULT 0,
+  finish_reason TEXT NOT NULL DEFAULT '',
+  parse_failed BOOLEAN NOT NULL DEFAULT FALSE,
+  detail TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_created ON llm_truncation_events(created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_site ON llm_truncation_events(call_site, created_at DESC);

@@ -53,6 +53,7 @@ export async function handleOverviewRoutes(
       enabled_strategies: string
       total_strategies: string
       wiki_entries: string
+      truncations_24h: string
     }>(`
       SELECT
         (SELECT COUNT(*) FROM matches WHERE status = 'ongoing') AS ongoing_matches,
@@ -60,7 +61,8 @@ export async function handleOverviewRoutes(
         (SELECT COUNT(*) FROM match_turns) AS total_turns,
         (SELECT COUNT(*) FROM strategies WHERE enabled = TRUE) AS enabled_strategies,
         (SELECT COUNT(*) FROM strategies) AS total_strategies,
-        (SELECT COUNT(*) FROM wiki_entries) AS wiki_entries
+        (SELECT COUNT(*) FROM wiki_entries) AS wiki_entries,
+        (SELECT COUNT(*) FROM llm_truncation_events WHERE created_at >= NOW() - INTERVAL '24 hours') AS truncations_24h
     `)
 
     const recentTurns = await queryAll<{
@@ -101,6 +103,7 @@ export async function handleOverviewRoutes(
         enabled_strategies: Number(counts?.enabled_strategies ?? 0),
         total_strategies: Number(counts?.total_strategies ?? 0),
         wiki_entries: Number(counts?.wiki_entries ?? 0),
+        truncations_24h: Number(counts?.truncations_24h ?? 0),
       },
       recent_turns: recentTurns,
     })

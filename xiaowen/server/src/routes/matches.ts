@@ -1304,6 +1304,7 @@ export async function handleMatchesRoutes(
 
     const userNote = typeof body.user_note === 'string' && body.user_note.trim() ? body.user_note.trim() : undefined
     const generated = await generateStrategicPlan({
+      matchId,
       world,
       inspect: inspect!,
       triggerReason: 'user_edit',

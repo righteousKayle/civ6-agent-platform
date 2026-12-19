@@ -441,6 +441,8 @@ export interface TurnContextUsage {
   last_total_tokens: number
   context_window: number
   calls: number
+  truncated_calls?: number
+  last_finish_reason?: string
   model?: string
 }
 

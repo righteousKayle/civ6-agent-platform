@@ -1,6 +1,7 @@
 import http from 'node:http'
 import https from 'node:https'
 import { CONFIG } from '../config.js'
+import { isLlmResponseTruncated, recordLlmTruncationEvent } from '../agent/llmAudit.js'
 import {
   streamLocalChatCompletion,
   type LocalModelPriority,
@@ -19,6 +20,9 @@ export interface CoachCompletionArgs {
   reasoningEffort?: ReasoningEffort
   reasoningBudgetTokens?: number
   priority?: LocalModelPriority
+  callSite?: string
+  matchId?: string
+  turnNumber?: number
 }
 
 export interface CoachCompletionResult {
@@ -26,6 +30,8 @@ export interface CoachCompletionResult {
   reasoning: string
   elapsed_ms: number
   provider: 'local' | 'external_coach'
+  finish_reason?: string
+  truncated?: boolean
 }
 
 export type CoachCompletionFn = (args: CoachCompletionArgs) => Promise<CoachCompletionResult>
@@ -41,12 +47,13 @@ function callExternalCoach(args: CoachCompletionArgs): Promise<CoachCompletionRe
   const started = Date.now()
   const url = new URL(resolveCoachEndpoint(CONFIG.coachBaseUrl))
   const isDeepSeek = /deepseek/i.test(CONFIG.coachBaseUrl) || /deepseek/i.test(CONFIG.coachModel)
+  const resolvedMaxTokens = isDeepSeek ? Math.max(args.maxTokens ?? 32768, 8192) : (args.maxTokens ?? 32768)
   const payload = JSON.stringify({
     model: CONFIG.coachModel,
     messages: args.messages,
     temperature: args.temperature ?? 0.3,
     // Reserve headroom for reasoning tokens so the final answer is not truncated.
-    max_tokens: isDeepSeek ? Math.max(args.maxTokens ?? 32768, 8192) : (args.maxTokens ?? 32768),
+    max_tokens: resolvedMaxTokens,
     stream: false,
   })
   const body = Buffer.from(payload, 'utf-8')
@@ -80,17 +87,53 @@ function callExternalCoach(args: CoachCompletionArgs): Promise<CoachCompletionRe
           }
           try {
             const parsed = JSON.parse(text) as {
+              model?: string
               choices?: Array<{
+                finish_reason?: string
                 message?: { content?: string; reasoning_content?: string }
               }>
+              usage?: {
+                prompt_tokens?: number
+                completion_tokens?: number
+                completion_tokens_details?: { reasoning_tokens?: number }
+              }
             }
-            const msg = parsed.choices?.[0]?.message
+            const choice = parsed.choices?.[0]
+            const msg = choice?.message
+            const content = msg?.content || ''
+            const finishReason = choice?.finish_reason
+            const truncated = isLlmResponseTruncated({
+              finishReason,
+              completionTokens: parsed.usage?.completion_tokens ?? null,
+              maxTokens: resolvedMaxTokens,
+            })
+            if (truncated) {
+              recordLlmTruncationEvent({
+                callSite: args.callSite || 'external_coach',
+                provider: 'external_coach',
+                model: parsed.model || CONFIG.coachModel,
+                matchId: args.matchId ?? null,
+                turnNumber: args.turnNumber ?? null,
+                maxTokens: resolvedMaxTokens,
+                reasoningEffort: args.reasoningEffort || '',
+                reasoningBudgetTokens: args.reasoningBudgetTokens ?? null,
+                promptTokens: parsed.usage?.prompt_tokens ?? null,
+                completionTokens: parsed.usage?.completion_tokens ?? null,
+                reasoningTokens: parsed.usage?.completion_tokens_details?.reasoning_tokens ?? null,
+                contentLength: content.length,
+                finishReason: finishReason || 'length',
+                parseFailed: content.trim().length === 0,
+                detail: '外部教练模型输出触达 max_tokens 发生截断',
+              })
+            }
             resolve({
-              content: msg?.content || '',
+              content,
               // Do not propagate chain-of-thought reasoning back to callers or logs.
               reasoning: '',
               elapsed_ms: Date.now() - started,
               provider: 'external_coach',
+              finish_reason: finishReason,
+              truncated,
             })
           } catch (err) {
             reject(new Error(`外部教练模型返回解析失败: ${err instanceof Error ? err.message : String(err)}`))
@@ -121,11 +164,16 @@ export async function runCoachCompletion(args: CoachCompletionArgs): Promise<Coa
     reasoningEffort: args.reasoningEffort ?? 'high',
     reasoningBudgetTokens: args.reasoningBudgetTokens ?? 16384,
     priority: args.priority ?? 'background',
+    callSite: args.callSite || 'local_coach',
+    matchId: args.matchId,
+    turnNumber: args.turnNumber,
   })
   return {
     content: local.content,
     reasoning: local.reasoning,
     elapsed_ms: local.elapsed_ms,
     provider: 'local',
+    finish_reason: local.finish_reason,
+    truncated: local.truncated,
   }
 }

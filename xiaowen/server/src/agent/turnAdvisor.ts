@@ -257,6 +257,7 @@ export interface TurnPlanningInput {
       samples: number
     }>
   }
+  matchId?: string
   riskFeedback?: string[]
   strategicPlan?: ReturnType<typeof buildTurnStrategicContext> | null
   userInstruction?: string
@@ -647,6 +648,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     presencePenalty: 0.6,
     reasoningEffort: intensityProfile.reasoningEffort,
     reasoningBudgetTokens: intensityProfile.reasoningBudgetTokens,
+    callSite: 'turn_advisor',
+    matchId: params.matchId,
+    turnNumber: inspect.turn,
     onDelta: params.onDelta,
   })
 
@@ -671,6 +675,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       presencePenalty: 1.2,
       reasoningEffort: 'low',
       reasoningBudgetTokens: 8192,
+      callSite: 'turn_advisor_retry',
+      matchId: params.matchId,
+      turnNumber: inspect.turn,
       onDelta: params.onDelta,
     })
     const retryAdvice = normalizeTurnAdviceFromModelStream(params, retryStreamed)
@@ -2382,6 +2389,8 @@ export async function invokeLocalModelForQuestion(params: {
     presencePenalty: 0.6,
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
+    callSite: 'turn_qa',
+    turnNumber: params.turnNumber,
     onDelta: params.onDelta,
   })
 

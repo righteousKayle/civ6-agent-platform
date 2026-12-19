@@ -810,6 +810,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       })
       try {
         const generated = await generateStrategicPlan({
+          matchId,
           world,
           inspect,
           triggerReason: triggerCheck.reason,
@@ -990,6 +991,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     const result = await reviewedPlan(
       world,
       {
+        matchId,
         learning,
         inspect,
         unitProgression: describeUnitProgression(gameState, inspect),
@@ -1289,6 +1291,21 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     duration_ms: advice.elapsed_ms,
     content: advice.thought_process,
   })
+
+  if (combinedContextUsage?.truncated_calls && combinedContextUsage.truncated_calls > 0) {
+    chain.push({
+      id: `trunc-${planId}`,
+      role: 'tool_call',
+      tool_name: 'llm_truncation_guard',
+      status: 'warning',
+      summary: `本回合检测到 ${combinedContextUsage.truncated_calls} 次模型输出触达 max_tokens 截断（finish=${combinedContextUsage.last_finish_reason || 'length'}），已记录至截断审计表`,
+      payload: {
+        truncated_calls: combinedContextUsage.truncated_calls,
+        last_finish_reason: combinedContextUsage.last_finish_reason || 'length',
+        context_usage: combinedContextUsage,
+      },
+    })
+  }
 
   if (advice.parse_failed) {
     chain.push({

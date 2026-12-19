@@ -608,3 +608,56 @@ test('parseStrategicPlanResponse sanitizes output and turnAdvisor injects strate
   assert.equal(advice.plan_updates?.[0].op, 'release_reservation')
   assert.equal(advice.request_strategy_refresh, true)
 })
+
+test('LLM truncation detector, event recorder hook, and context usage merge preserve truncation telemetry', async () => {
+  const { isLlmResponseTruncated, recordLlmTruncationEvent, setTruncationRecorderForTest } = await import(
+    '../agent/llmAudit.js'
+  )
+  const { mergeTurnContextUsage, usageToTurnContext } = await import('../agent/llmClient.js')
+
+  assert.equal(isLlmResponseTruncated({ finishReason: 'length', completionTokens: 2048, maxTokens: 4096 }), true)
+  assert.equal(isLlmResponseTruncated({ finishReason: 'stop', completionTokens: 4096, maxTokens: 4096 }), true)
+  assert.equal(isLlmResponseTruncated({ finishReason: 'stop', completionTokens: 1200, maxTokens: 4096 }), false)
+
+  const captured: Array<{ callSite: string; maxTokens: number }> = []
+  setTruncationRecorderForTest((ev) => captured.push({ callSite: ev.callSite, maxTokens: ev.maxTokens }))
+  try {
+    recordLlmTruncationEvent({
+      callSite: 'strategic_plan',
+      model: 'local-model',
+      maxTokens: 4096,
+      completionTokens: 4096,
+      reasoningTokens: 4096,
+      contentLength: 0,
+      finishReason: 'length',
+      parseFailed: true,
+    })
+  } finally {
+    setTruncationRecorderForTest(null)
+  }
+  assert.equal(captured.length, 1)
+  assert.equal(captured[0].callSite, 'strategic_plan')
+
+  const u1 = usageToTurnContext({
+    prompt_tokens: 1000,
+    completion_tokens: 4096,
+    total_tokens: 5096,
+    cached_tokens: 0,
+    reasoning_tokens: 4096,
+    context_window: 262144,
+    truncated: true,
+    finish_reason: 'length',
+  })
+  const u2 = usageToTurnContext({
+    prompt_tokens: 1200,
+    completion_tokens: 800,
+    total_tokens: 2000,
+    cached_tokens: 0,
+    reasoning_tokens: 400,
+    context_window: 262144,
+    finish_reason: 'stop',
+  })
+  const merged = mergeTurnContextUsage(u1, u2)
+  assert.equal(merged?.truncated_calls, 1)
+  assert.equal(merged?.calls, 2)
+})

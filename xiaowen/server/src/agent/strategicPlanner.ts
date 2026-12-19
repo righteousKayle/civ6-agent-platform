@@ -921,6 +921,7 @@ const STRATEGIC_PLAN_SYSTEM_PROMPT = `你是《文明 VI》资深战略参谋「
 }`
 
 export async function generateStrategicPlan(args: {
+  matchId?: string
   world: WorldState
   inspect: LiveInspectResult
   triggerReason: StrategicTriggerReason
@@ -1053,6 +1054,9 @@ export async function generateStrategicPlan(args: {
     reasoningEffort: 'high',
     reasoningBudgetTokens: 32768,
     priority: 'checkpoint',
+    callSite: 'strategic_plan',
+    matchId: args.matchId,
+    turnNumber: world.turn,
   })
 
   let doc = parseStrategicPlanResponse(streamed.content, parseArgs)
@@ -1083,6 +1087,9 @@ export async function generateStrategicPlan(args: {
       reasoningEffort: 'low',
       reasoningBudgetTokens: 4096,
       priority: 'checkpoint',
+      callSite: 'strategic_plan_retry',
+      matchId: args.matchId,
+      turnNumber: world.turn,
     })
     totalElapsedMs += retry.elapsed_ms
     const retryUsage = usageToTurnContext(retry.usage)

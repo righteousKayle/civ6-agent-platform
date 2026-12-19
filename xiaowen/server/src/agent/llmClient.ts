@@ -1,6 +1,7 @@
 import http from 'node:http'
 import https from 'node:https'
 import { CONFIG } from '../config.js'
+import { isLlmResponseTruncated, recordLlmTruncationEvent } from './llmAudit.js'
 
 export function resolveOpenAiEndpoint(baseUrl: string, suffix: 'chat/completions' | 'models'): string {
   const trimmed = baseUrl.replace(/\/+$/, '')
@@ -30,6 +31,8 @@ export interface LlmTokenUsage {
   reasoning_tokens: number
   context_window: number
   model?: string
+  truncated?: boolean
+  finish_reason?: string
 }
 
 export interface TurnContextUsage {
@@ -42,6 +45,8 @@ export interface TurnContextUsage {
   last_total_tokens: number
   context_window: number
   calls: number
+  truncated_calls?: number
+  last_finish_reason?: string
   model?: string
 }
 
@@ -142,6 +147,8 @@ export function usageToTurnContext(
     last_total_tokens: total,
     context_window: contextWindow,
     calls: 1,
+    ...(usage.truncated ? { truncated_calls: 1 } : {}),
+    ...(usage.finish_reason ? { last_finish_reason: usage.finish_reason } : {}),
     ...(usage.model ? { model: usage.model } : {}),
   }
 }
@@ -154,6 +161,7 @@ export function mergeTurnContextUsage(
   const hasNext = Boolean(next && Number(next.total_tokens || 0) > 0)
   if (!hasPrev && !hasNext) return undefined
   if (!hasPrev) {
+    const trunc = Math.max(0, Math.round(Number(next!.truncated_calls || 0)))
     return {
       prompt_tokens: Math.max(0, Math.round(Number(next!.prompt_tokens || 0))),
       completion_tokens: Math.max(0, Math.round(Number(next!.completion_tokens || 0))),
@@ -164,10 +172,13 @@ export function mergeTurnContextUsage(
       last_total_tokens: Math.max(0, Math.round(Number(next!.last_total_tokens ?? next!.total_tokens ?? 0))),
       context_window: Math.max(0, Math.round(Number(next!.context_window || 0))),
       calls: Math.max(1, Math.round(Number(next!.calls || 1))),
+      ...(trunc > 0 ? { truncated_calls: trunc } : {}),
+      ...(next!.last_finish_reason ? { last_finish_reason: next!.last_finish_reason } : {}),
       ...(next!.model ? { model: next!.model } : {}),
     }
   }
   if (!hasNext) {
+    const trunc = Math.max(0, Math.round(Number(prev!.truncated_calls || 0)))
     return {
       prompt_tokens: Math.max(0, Math.round(Number(prev!.prompt_tokens || 0))),
       completion_tokens: Math.max(0, Math.round(Number(prev!.completion_tokens || 0))),
@@ -178,11 +189,17 @@ export function mergeTurnContextUsage(
       last_total_tokens: Math.max(0, Math.round(Number(prev!.last_total_tokens ?? prev!.total_tokens ?? 0))),
       context_window: Math.max(0, Math.round(Number(prev!.context_window || 0))),
       calls: Math.max(1, Math.round(Number(prev!.calls || 1))),
+      ...(trunc > 0 ? { truncated_calls: trunc } : {}),
+      ...(prev!.last_finish_reason ? { last_finish_reason: prev!.last_finish_reason } : {}),
       ...(prev!.model ? { model: prev!.model } : {}),
     }
   }
   const p = prev!
   const n = next!
+  const mergedTrunc = Math.max(
+    0,
+    Math.round(Number(p.truncated_calls || 0) + Number(n.truncated_calls || 0))
+  )
   return {
     prompt_tokens: Math.max(0, Math.round(Number(p.prompt_tokens || 0) + Number(n.prompt_tokens || 0))),
     completion_tokens: Math.max(0, Math.round(Number(p.completion_tokens || 0) + Number(n.completion_tokens || 0))),
@@ -193,6 +210,10 @@ export function mergeTurnContextUsage(
     last_total_tokens: Math.max(0, Math.round(Number(n.last_total_tokens ?? n.total_tokens ?? p.last_total_tokens ?? 0))),
     context_window: Math.max(0, Math.round(Number(n.context_window || p.context_window || 0))),
     calls: Math.max(1, Math.round(Number(p.calls || 1) + Number(n.calls || 1))),
+    ...(mergedTrunc > 0 ? { truncated_calls: mergedTrunc } : {}),
+    ...(n.last_finish_reason || p.last_finish_reason
+      ? { last_finish_reason: n.last_finish_reason || p.last_finish_reason }
+      : {}),
     ...(n.model || p.model ? { model: n.model || p.model } : {}),
   }
 }
@@ -258,12 +279,16 @@ export function streamLocalChatCompletion(params: {
   reasoningEffort?: ReasoningEffort
   reasoningBudgetTokens?: number
   priority?: LocalModelPriority
+  callSite?: string
+  matchId?: string
+  turnNumber?: number
   onDelta?: (ev: StreamDeltaEvent) => void
 }): Promise<{
   content: string
   reasoning: string
   elapsed_ms: number
   finish_reason?: string
+  truncated?: boolean
   usage?: LlmTokenUsage
 }> {
   return withLocalModelSlot(() => {
@@ -426,11 +451,41 @@ export function streamLocalChatCompletion(params: {
 
         res.on('end', () => {
           void modelMetaPromise.then((meta) => {
+            const resolvedModel = capturedUsage?.model || meta.modelId || reportedModel || CONFIG.modelName
+            const truncated = isLlmResponseTruncated({
+              finishReason,
+              completionTokens: capturedUsage?.completion_tokens ?? null,
+              maxTokens: params.maxTokens,
+            })
+            if (truncated) {
+              recordLlmTruncationEvent({
+                callSite: params.callSite || 'unknown_local_call',
+                provider: 'local',
+                model: resolvedModel,
+                matchId: params.matchId ?? null,
+                turnNumber: params.turnNumber ?? null,
+                maxTokens: params.maxTokens,
+                reasoningEffort: params.reasoningEffort || '',
+                reasoningBudgetTokens: params.reasoningBudgetTokens ?? null,
+                promptTokens: capturedUsage?.prompt_tokens ?? null,
+                completionTokens: capturedUsage?.completion_tokens ?? null,
+                reasoningTokens: capturedUsage?.reasoning_tokens ?? null,
+                contentLength: contentTotal.length,
+                finishReason: finishReason || 'length',
+                parseFailed: contentTotal.trim().length === 0,
+                detail:
+                  contentTotal.trim().length === 0
+                    ? '输出在思考阶段即触达 max_tokens 上限，正文为空'
+                    : `输出触达 max_tokens (${params.maxTokens}) 发生截断`,
+              })
+            }
             const finalUsage = capturedUsage
               ? {
                   ...capturedUsage,
                   context_window: meta.contextWindow || capturedUsage.context_window || 0,
-                  ...(capturedUsage.model || meta.modelId ? { model: capturedUsage.model || meta.modelId } : {}),
+                  ...(resolvedModel ? { model: resolvedModel } : {}),
+                  ...(truncated ? { truncated: true } : {}),
+                  ...(finishReason ? { finish_reason: finishReason } : {}),
                 }
               : undefined
             resolve({
@@ -438,6 +493,7 @@ export function streamLocalChatCompletion(params: {
               reasoning: reasoningTotal,
               elapsed_ms: Date.now() - started,
               finish_reason: finishReason,
+              truncated,
               ...(finalUsage ? { usage: finalUsage } : {}),
             })
           })

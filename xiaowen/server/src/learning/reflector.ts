@@ -240,6 +240,9 @@ export async function reflectOnEvaluation(args: {
     temperature: 0.35,
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
+    callSite: 'reflector',
+    matchId: args.matchId,
+    turnNumber: args.evaluation.turn,
   })
 
   const { rootCause, proposals } = parseReflectionResponse(res.content)
@@ -538,6 +541,9 @@ export async function distillUserFeedback(args: {
     temperature: 0.25,
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
+    callSite: 'user_feedback',
+    matchId: args.matchId,
+    turnNumber: args.turn,
   })
 
   const { scope, summary, proposals } = parseUserFeedbackResponse(res.content)
@@ -1035,6 +1041,9 @@ export async function runStageMacroAudit(args: {
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
     priority: 'checkpoint',
+    callSite: 'macro_audit',
+    matchId: args.matchId,
+    turnNumber: args.checkpointTurn,
   })
 
   const { rootCause, missedOpportunities, proposals } = parseMacroAuditResponse(res.content)
@@ -1182,6 +1191,7 @@ export async function evolveCandidateStrategies(args: {
     temperature: 0.55,
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
+    callSite: 'gepa_evolve',
   })
   const { rationale, variants } = parseGepaResponse(res.content, 3)
   const createdCandidates: LearnedLesson[] = []

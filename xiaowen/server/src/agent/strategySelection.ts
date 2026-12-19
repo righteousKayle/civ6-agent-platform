@@ -44,6 +44,8 @@ export async function chooseTurnStrategies(
       temperature: 0.2,
       reasoningEffort: 'high',
       reasoningBudgetTokens: 16384,
+      callSite: 'strategy_selection',
+      turnNumber: typeof situation.turn === 'number' ? situation.turn : undefined,
     })
     const requested = extractJsonObject(result.content)?.strategy_ids
     let selection = fallback
