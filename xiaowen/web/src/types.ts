@@ -454,6 +454,8 @@ export interface MatchTurn {
   summary: string
   action_mode_used: 'auto' | 'manual' | 'advise_only' | string
   thinking_duration_ms: number
+  turn_total_duration_ms?: number
+  plan_revision_count?: number
   unit_action_count: number
   hostile_alert_level: string
   resources_json: TurnResources

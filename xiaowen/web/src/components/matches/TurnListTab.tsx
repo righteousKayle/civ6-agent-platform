@@ -199,6 +199,14 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
                       <span className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-text num">
                         {t.unit_action_count} 个单位动作
                       </span>
+                      {(t.turn_total_duration_ms ?? 0) > 0 && (
+                        <span
+                          title="从本回合首次观测到执行收尾的完整耗时（含多轮分步与排队）"
+                          className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-[#FB923C] num"
+                        >
+                          总耗时 {formatDurationMs(t.turn_total_duration_ms!)}
+                        </span>
+                      )}
                       <span className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-muted num">
                         思考 {formatDurationMs(t.thinking_duration_ms)}
                       </span>

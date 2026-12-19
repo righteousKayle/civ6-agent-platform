@@ -173,6 +173,10 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
     () => ascTurns.some((t) => (t.knowledge_loaded_count ?? 0) > 0),
     [ascTurns]
   )
+  const hasTurnTotalDuration = useMemo(
+    () => ascTurns.some((t) => (t.turn_total_duration_ms ?? 0) > 0),
+    [ascTurns]
+  )
 
   const gameData: TrendDatum[] = useMemo(
     () =>
@@ -209,6 +213,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
         return {
           label: `T${t.turn_number}`,
           values: {
+            turn_total_s: Number(((t.turn_total_duration_ms ?? 0) / 1000).toFixed(2)),
             thinking_s: Number(((t.thinking_duration_ms ?? 0) / 1000).toFixed(2)),
             token_speed: speed.value,
             peak_tokens_k: Number((peakTokens / 1000).toFixed(2)),
@@ -297,6 +302,18 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
 
   const agentSeries: TrendSeries[] = useMemo(
     () => [
+      ...(hasTurnTotalDuration
+        ? [
+            {
+              key: 'turn_total_s',
+              label: '回合总耗时',
+              color: '#FB923C',
+              axis: 'left' as const,
+              kind: 'line' as const,
+              unit: 's',
+            },
+          ]
+        : []),
       {
         key: 'thinking_s',
         label: '思考耗时',
@@ -375,7 +392,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           ]
         : []),
     ],
-    [hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
+    [hasTurnTotalDuration, hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
   )
 
   // Game summary KPIs
@@ -414,6 +431,20 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
     }
   }
   const maxMs = maxDurationTurn?.thinking_duration_ms ?? 0
+
+  const totalTurnDurations = effectiveAgentTurns
+    .map((t) => t.turn_total_duration_ms ?? 0)
+    .filter((ms) => ms > 0)
+  const avgTurnTotalMs = totalTurnDurations.length
+    ? totalTurnDurations.reduce((a, b) => a + b, 0) / totalTurnDurations.length
+    : 0
+  let maxTurnTotalTurn = effectiveAgentTurns[0]
+  for (const t of effectiveAgentTurns) {
+    if ((t.turn_total_duration_ms ?? 0) > (maxTurnTotalTurn?.turn_total_duration_ms ?? 0)) {
+      maxTurnTotalTurn = t
+    }
+  }
+  const maxTurnTotalMs = maxTurnTotalTurn?.turn_total_duration_ms ?? 0
 
   const speedSamples = effectiveAgentTurns.map((t) => getTokenSpeed(t).value).filter((v) => v > 0)
   const avgSpeed = speedSamples.length
@@ -460,7 +491,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           <p className="mt-0.5 text-[12px] text-muted">
             {activeTab === 'game'
               ? '悬停指标卡或图例高亮曲线，点击显隐、双击单看，拖动底部滑块缩放回合范围'
-              : '与游戏内数据共享回合范围，跟踪思考耗时、Token 速度、上下文峰值与策略/经验加载数'}
+              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、Token 速度、上下文峰值与策略/经验加载数'}
           </p>
         </div>
 
@@ -625,7 +656,20 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           focusedKeys={focusedKeys}
           onFocusKeysChange={setFocusedKeys}
           statsStrip={
-            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-5">
+              <StatCell
+                label="回合总耗时"
+                value={avgTurnTotalMs > 0 ? formatDurationMs(avgTurnTotalMs) : '—'}
+                sub={
+                  maxTurnTotalMs > 0
+                    ? `均值 · 峰值 ${formatDurationMs(maxTurnTotalMs)}${maxTurnTotalTurn ? ` (T${maxTurnTotalTurn.turn_number})` : ''}`
+                    : '暂无耗时'
+                }
+                accent="#FB923C"
+                active={isAnyFocused(['turn_total_s'])}
+                onMouseEnter={hasTurnTotalDuration ? () => setFocusedKeys(['turn_total_s']) : undefined}
+                onMouseLeave={hasTurnTotalDuration ? () => setFocusedKeys([]) : undefined}
+              />
               <StatCell
                 label="思考耗时"
                 value={avgMs > 0 ? formatDurationMs(avgMs) : '—'}
@@ -695,18 +739,26 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
             const lessonCount = turn.lesson_loaded_count ?? 0
             const appliedCount = turn.lesson_applied_count ?? 0
             const wikiCount = turn.knowledge_loaded_count ?? 0
+            const revCount = turn.plan_revision_count ?? 0
             const hasDetails =
               Boolean(usage?.total_tokens) ||
               speed.value > 0 ||
               stratCount > 0 ||
               candCount > 0 ||
               lessonCount > 0 ||
-              wikiCount > 0
+              wikiCount > 0 ||
+              revCount > 1
 
             return (
               <div className="mt-2 border-t border-line/80 pt-1.5">
                 {hasDetails && (
                   <div className="mb-1.5 space-y-0.5 font-mono text-[10px] text-muted num">
+                    {revCount > 1 && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-faint">本回合规划轮次</span>
+                        <span>{revCount} 轮</span>
+                      </div>
+                    )}
                     {usage?.total_tokens ? (
                       <div className="flex justify-between gap-2">
                         <span className="text-faint">输入 / 输出</span>

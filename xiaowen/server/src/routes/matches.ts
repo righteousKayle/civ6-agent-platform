@@ -1212,7 +1212,59 @@ export async function handleMatchesRoutes(
      FROM match_strategic_plans sp
      WHERE sp.match_id = match_turns.match_id AND sp.turn_number <= match_turns.turn_number
      ORDER BY sp.turn_number DESC, sp.version DESC
-     LIMIT 1) AS strategic_grand_thesis
+     LIMIT 1) AS strategic_grand_thesis,
+    COALESCE(
+      (SELECT COUNT(*)::int
+       FROM decision_plans dp
+       WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number),
+      0
+    ) AS plan_revision_count,
+    CASE
+      WHEN COALESCE(match_turns.thinking_duration_ms, 0) > 0
+        OR EXISTS (
+          SELECT 1 FROM decision_plans dp
+          WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number
+        )
+        OR EXISTS (
+          SELECT 1 FROM action_executions ae
+          WHERE ae.match_id = match_turns.match_id AND ae.turn_number = match_turns.turn_number
+        )
+      THEN ROUND(
+        GREATEST(
+          COALESCE(match_turns.thinking_duration_ms, 0)::numeric,
+          COALESCE(
+            EXTRACT(EPOCH FROM (
+              GREATEST(
+                COALESCE(
+                  (SELECT MAX(ae.updated_at) FROM action_executions ae
+                   WHERE ae.match_id = match_turns.match_id AND ae.turn_number = match_turns.turn_number),
+                  match_turns.created_at
+                ),
+                COALESCE(
+                  (SELECT MAX(dp.created_at) FROM decision_plans dp
+                   WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number),
+                  match_turns.created_at
+                ),
+                COALESCE(
+                  (SELECT MAX(o.observed_at) FROM observations o
+                   WHERE o.match_id = match_turns.match_id AND o.turn_number = match_turns.turn_number),
+                  match_turns.created_at
+                )
+              ) - LEAST(
+                COALESCE(
+                  (SELECT MIN(o.observed_at) FROM observations o
+                   WHERE o.match_id = match_turns.match_id AND o.turn_number = match_turns.turn_number),
+                  match_turns.created_at
+                ),
+                match_turns.created_at
+              )
+            )) * 1000.0,
+            0
+          )
+        )
+      )::int
+      ELSE 0
+    END AS turn_total_duration_ms
   `
 
   const turnsListMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/turns$/)

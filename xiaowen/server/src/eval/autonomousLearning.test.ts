@@ -1865,40 +1865,47 @@ test('stage macro audit checkpoint scheduler, digest builder, and small-model au
 
 test('local small model slot enforces strict concurrency 1 and prioritizes live/checkpoint over background', async () => {
   const { withLocalModelSlot } = await import('../agent/llmClient.js')
+  const { CONFIG } = await import('../config.js')
+  const prevConcurrency = CONFIG.modelMaxConcurrency
+  ;(CONFIG as { modelMaxConcurrency: number }).modelMaxConcurrency = 1
 
-  let inFlight = 0
-  let maxInFlight = 0
-  const order: string[] = []
+  try {
+    let inFlight = 0
+    let maxInFlight = 0
+    const order: string[] = []
 
-  const runTask = (name: string, delayMs: number, priority: 'live' | 'checkpoint' | 'background') =>
-    withLocalModelSlot(async () => {
-      inFlight++
-      maxInFlight = Math.max(maxInFlight, inFlight)
-      order.push(`start:${name}`)
-      await new Promise((r) => setTimeout(r, delayMs))
-      order.push(`end:${name}`)
-      inFlight--
-      return name
-    }, priority)
+    const runTask = (name: string, delayMs: number, priority: 'live' | 'checkpoint' | 'background') =>
+      withLocalModelSlot(async () => {
+        inFlight++
+        maxInFlight = Math.max(maxInFlight, inFlight)
+        order.push(`start:${name}`)
+        await new Promise((r) => setTimeout(r, delayMs))
+        order.push(`end:${name}`)
+        inFlight--
+        return name
+      }, priority)
 
-  const p1 = runTask('bg-1', 20, 'background')
-  const p2 = runTask('bg-2', 5, 'background')
-  const p3 = runTask('cp-1', 5, 'checkpoint')
-  const p4 = runTask('live-1', 5, 'live')
+    const p1 = runTask('bg-1', 20, 'background')
+    const p2 = runTask('bg-2', 5, 'background')
+    const p3 = runTask('cp-1', 5, 'checkpoint')
+    const p4 = runTask('live-1', 5, 'live')
 
-  await Promise.all([p1, p2, p3, p4])
-  assert.equal(maxInFlight, 1)
-  // bg-1 started immediately; then live-1 must run before cp-1, which must run before bg-2
-  assert.deepEqual(order, [
-    'start:bg-1',
-    'end:bg-1',
-    'start:live-1',
-    'end:live-1',
-    'start:cp-1',
-    'end:cp-1',
-    'start:bg-2',
-    'end:bg-2',
-  ])
+    await Promise.all([p1, p2, p3, p4])
+    assert.equal(maxInFlight, 1)
+    // bg-1 started immediately; then live-1 must run before cp-1, which must run before bg-2
+    assert.deepEqual(order, [
+      'start:bg-1',
+      'end:bg-1',
+      'start:live-1',
+      'end:live-1',
+      'start:cp-1',
+      'end:cp-1',
+      'start:bg-2',
+      'end:bg-2',
+    ])
+  } finally {
+    ;(CONFIG as { modelMaxConcurrency: number }).modelMaxConcurrency = prevConcurrency
+  }
 })
 
 test('core macro strategies match pantheon, campus, commercial, and trade windows in selectStrategies', async () => {
