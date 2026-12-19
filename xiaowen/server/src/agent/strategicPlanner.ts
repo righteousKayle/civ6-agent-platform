@@ -645,8 +645,15 @@ export function parseStrategicPlanResponse(
   const parsed = extractJsonObject(rawContent)
   if (!parsed || typeof parsed !== 'object') return null
 
-  const phaseName = typeof parsed.phase_name === 'string' ? parsed.phase_name.trim().slice(0, 48) : ''
-  const grandThesis = typeof parsed.grand_thesis === 'string' ? parsed.grand_thesis.trim().slice(0, 220) : ''
+  const phaseName =
+    (typeof parsed.phase_name === 'string' && parsed.phase_name.trim().slice(0, 48)) ||
+    (typeof parsed.phase === 'string' && parsed.phase.trim().slice(0, 48)) ||
+    ''
+  const grandThesis =
+    (typeof parsed.grand_thesis === 'string' && parsed.grand_thesis.trim().slice(0, 220)) ||
+    (typeof parsed.thesis === 'string' && parsed.thesis.trim().slice(0, 220)) ||
+    (typeof parsed.summary === 'string' && parsed.summary.trim().slice(0, 220)) ||
+    ''
   if (!phaseName || !grandThesis) return null
 
   const defaultHorizonEnd = args.turn + scaledTurn(25, args.speedFactor)
@@ -929,7 +936,12 @@ export async function generateStrategicPlan(args: {
   sites?: Site[]
   userNote?: string
   completionFn?: typeof streamLocalChatCompletion
-}): Promise<{ doc: StrategicPlanDoc | null; elapsedMs: number; usage?: TurnContextUsage }> {
+}): Promise<{
+  doc: StrategicPlanDoc | null
+  elapsedMs: number
+  usage?: TurnContextUsage
+  parseError?: string
+}> {
   const { world, inspect } = args
   const sf = gameSpeedFactor(world.matchMeta)
   const macro = analyzeMacroState(macroInputFromWorld(world), {
@@ -1021,31 +1033,84 @@ export async function generateStrategicPlan(args: {
   }
 
   const runCompletion = args.completionFn || streamLocalChatCompletion
-  const streamed = await runCompletion({
-    messages: [
-      { role: 'system', content: STRATEGIC_PLAN_SYSTEM_PROMPT },
-      { role: 'user', content: JSON.stringify(payload, null, 2) },
-    ],
-    maxTokens: 4096,
-    temperature: 0.55,
-    topP: 0.9,
-    presencePenalty: 0.4,
-    reasoningEffort: 'high',
-    reasoningBudgetTokens: 3072,
-    priority: 'checkpoint',
-  })
-
-  const doc = parseStrategicPlanResponse(streamed.content, {
+  const userJson = JSON.stringify(payload, null, 2)
+  const parseArgs = {
     turn: world.turn,
     victoryGoal: args.config.victory_goal,
     cities: cities.map((c) => ({ id: c.id, name: c.name })),
     speedFactor: sf,
+  }
+
+  const streamed = await runCompletion({
+    messages: [
+      { role: 'system', content: STRATEGIC_PLAN_SYSTEM_PROMPT },
+      { role: 'user', content: userJson },
+    ],
+    maxTokens: 65536,
+    temperature: 0.45,
+    topP: 0.9,
+    presencePenalty: 0.4,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 32768,
+    priority: 'checkpoint',
   })
+
+  let doc = parseStrategicPlanResponse(streamed.content, parseArgs)
+  let totalElapsedMs = streamed.elapsed_ms
+  let totalUsage = usageToTurnContext(streamed.usage)
+  let parseError: string | undefined
+
+  // If the first attempt was truncated during reasoning or returned invalid JSON,
+  // retry once with reasoning turned off so the model emits the structured JSON directly.
+  if (!doc) {
+    const firstFinish = streamed.finish_reason || 'unknown'
+    const firstLen = streamed.content.trim().length
+    console.warn(
+      `[strategic-plan] first attempt parse failed (finish_reason=${firstFinish}, content_len=${firstLen}, reasoning_len=${streamed.reasoning.length}), retrying directly without reasoning...`,
+    )
+    const retry = await runCompletion({
+      messages: [
+        { role: 'system', content: STRATEGIC_PLAN_SYSTEM_PROMPT },
+        {
+          role: 'user',
+          content: `${userJson}\n\n注意：上一次生成未输出完整合法 JSON。请不要长篇思考，直接输出单个合法 JSON 对象（必须包含 phase_name、horizon_turns、grand_thesis、milestones、tech_focus、civic_focus、city_roles、diplomacy_stance、resource_reservations、revision_reason）。`,
+        },
+      ],
+      maxTokens: 16384,
+      temperature: 0.3,
+      topP: 0.9,
+      presencePenalty: 0.8,
+      reasoningEffort: 'low',
+      reasoningBudgetTokens: 4096,
+      priority: 'checkpoint',
+    })
+    totalElapsedMs += retry.elapsed_ms
+    const retryUsage = usageToTurnContext(retry.usage)
+    if (totalUsage && retryUsage) {
+      totalUsage = {
+        ...retryUsage,
+        prompt_tokens: totalUsage.prompt_tokens + retryUsage.prompt_tokens,
+        completion_tokens: totalUsage.completion_tokens + retryUsage.completion_tokens,
+        total_tokens: totalUsage.total_tokens + retryUsage.total_tokens,
+        cached_tokens: totalUsage.cached_tokens + retryUsage.cached_tokens,
+        reasoning_tokens: totalUsage.reasoning_tokens + retryUsage.reasoning_tokens,
+        calls: totalUsage.calls + retryUsage.calls,
+      }
+    } else {
+      totalUsage = totalUsage || retryUsage
+    }
+    doc = parseStrategicPlanResponse(retry.content, parseArgs)
+    if (!doc) {
+      parseError = `两次生成均未解析出合法战略 JSON（首轮 finish=${firstFinish} len=${firstLen}，重试 finish=${retry.finish_reason || 'unknown'} len=${retry.content.trim().length}）`
+      console.warn(`[strategic-plan] ${parseError}`)
+    }
+  }
 
   return {
     doc,
-    elapsedMs: streamed.elapsed_ms,
-    usage: usageToTurnContext(streamed.usage),
+    elapsedMs: totalElapsedMs,
+    usage: totalUsage,
+    ...(parseError ? { parseError } : {}),
   }
 }
 

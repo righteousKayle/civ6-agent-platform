@@ -91,10 +91,10 @@ export async function blindJudgePlans(args: {
         ),
       },
     ],
-    maxTokens: 1024,
+    maxTokens: 32768,
     temperature: 0.2,
-    reasoningEffort: 'low',
-    reasoningBudgetTokens: 512,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 16384,
   })
 
   const parsed = extractJsonObject(res.content) as { winner?: unknown; reason?: unknown } | null

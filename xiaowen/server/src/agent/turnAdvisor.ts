@@ -597,10 +597,10 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
 
   const intensityProfile =
     params.config.thinking_intensity === 'deep'
-      ? { maxTokens: 65536, reasoningEffort: 'xhigh' as const, reasoningBudgetTokens: 32768 }
+      ? { maxTokens: 65536, reasoningEffort: 'xhigh' as const, reasoningBudgetTokens: 49152 }
       : params.config.thinking_intensity === 'fast'
-      ? { maxTokens: 16384, reasoningEffort: 'low' as const, reasoningBudgetTokens: 8192 }
-      : { maxTokens: 32768, reasoningEffort: 'high' as const, reasoningBudgetTokens: 16384 }
+      ? { maxTokens: 32768, reasoningEffort: 'high' as const, reasoningBudgetTokens: 16384 }
+      : { maxTokens: 65536, reasoningEffort: 'high' as const, reasoningBudgetTokens: 32768 }
 
   const runCompletion = params.completionFn || streamLocalChatCompletion
   const routed = !params.strategySelection && params.strategies.length
@@ -664,13 +664,13 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
           content: `${userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
         },
       ],
-      maxTokens: 16384,
+      maxTokens: 32768,
       temperature: 0.8,
       topP: 0.95,
       topK: 20,
       presencePenalty: 1.2,
       reasoningEffort: 'low',
-      reasoningBudgetTokens: 4096,
+      reasoningBudgetTokens: 8192,
       onDelta: params.onDelta,
     })
     const retryAdvice = normalizeTurnAdviceFromModelStream(params, retryStreamed)
@@ -2375,13 +2375,13 @@ export async function invokeLocalModelForQuestion(params: {
       ...historyMsgs,
       { role: 'user', content: params.question },
     ],
-    maxTokens: 16384,
+    maxTokens: 32768,
     temperature: 0.85,
     topP: 0.95,
     topK: 20,
     presencePenalty: 0.6,
-    reasoningEffort: 'low',
-    reasoningBudgetTokens: 8192,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 16384,
     onDelta: params.onDelta,
   })
 

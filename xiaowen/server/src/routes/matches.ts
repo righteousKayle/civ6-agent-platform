@@ -1320,7 +1320,7 @@ export async function handleMatchesRoutes(
       userNote,
     })
     if (!generated.doc) {
-      sendError(res, 502, '模型未能生成合法的长期战略 JSON，已保留原有战略')
+      sendError(res, 502, generated.parseError || '模型未能生成合法的长期战略 JSON，已保留原有战略')
       return true
     }
 

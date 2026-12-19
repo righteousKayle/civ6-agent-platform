@@ -46,7 +46,7 @@ function callExternalCoach(args: CoachCompletionArgs): Promise<CoachCompletionRe
     messages: args.messages,
     temperature: args.temperature ?? 0.3,
     // Reserve headroom for reasoning tokens so the final answer is not truncated.
-    max_tokens: isDeepSeek ? Math.max(args.maxTokens ?? 2048, 8192) : (args.maxTokens ?? 2048),
+    max_tokens: isDeepSeek ? Math.max(args.maxTokens ?? 32768, 8192) : (args.maxTokens ?? 32768),
     stream: false,
   })
   const body = Buffer.from(payload, 'utf-8')
@@ -113,13 +113,13 @@ export async function runCoachCompletion(args: CoachCompletionArgs): Promise<Coa
   }
   const local = await streamLocalChatCompletion({
     messages: args.messages,
-    maxTokens: args.maxTokens ?? 3072,
+    maxTokens: args.maxTokens ?? 32768,
     temperature: args.temperature ?? 0.4,
     topP: 0.9,
     topK: 20,
     presencePenalty: 0.4,
-    reasoningEffort: args.reasoningEffort ?? 'low',
-    reasoningBudgetTokens: args.reasoningBudgetTokens ?? 1536,
+    reasoningEffort: args.reasoningEffort ?? 'high',
+    reasoningBudgetTokens: args.reasoningBudgetTokens ?? 16384,
     priority: args.priority ?? 'background',
   })
   return {

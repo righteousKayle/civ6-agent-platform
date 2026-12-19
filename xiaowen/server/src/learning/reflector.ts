@@ -236,10 +236,10 @@ export async function reflectOnEvaluation(args: {
       { role: 'system', content: REFLECTOR_SYSTEM_PROMPT },
       { role: 'user', content: JSON.stringify(payload, null, 2) },
     ],
-    maxTokens: 2048,
+    maxTokens: 32768,
     temperature: 0.35,
-    reasoningEffort: 'low',
-    reasoningBudgetTokens: 1024,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 16384,
   })
 
   const { rootCause, proposals } = parseReflectionResponse(res.content)
@@ -534,10 +534,10 @@ export async function distillUserFeedback(args: {
       { role: 'system', content: USER_FEEDBACK_SYSTEM_PROMPT },
       { role: 'user', content: JSON.stringify(payload, null, 2) },
     ],
-    maxTokens: 2048,
+    maxTokens: 32768,
     temperature: 0.25,
-    reasoningEffort: 'low',
-    reasoningBudgetTokens: 1024,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 16384,
   })
 
   const { scope, summary, proposals } = parseUserFeedbackResponse(res.content)
@@ -1030,10 +1030,10 @@ export async function runStageMacroAudit(args: {
       { role: 'system', content: MACRO_AUDIT_SYSTEM_PROMPT },
       { role: 'user', content: JSON.stringify(payload, null, 2) },
     ],
-    maxTokens: 2048,
+    maxTokens: 32768,
     temperature: 0.3,
-    reasoningEffort: 'low',
-    reasoningBudgetTokens: 1024,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 16384,
     priority: 'checkpoint',
   })
 
@@ -1178,10 +1178,10 @@ export async function evolveCandidateStrategies(args: {
       { role: 'system', content: GEPA_SYSTEM_PROMPT },
       { role: 'user', content: JSON.stringify(payload, null, 2) },
     ],
-    maxTokens: 2048,
+    maxTokens: 32768,
     temperature: 0.55,
-    reasoningEffort: 'low',
-    reasoningBudgetTokens: 1024,
+    reasoningEffort: 'high',
+    reasoningBudgetTokens: 16384,
   })
   const { rationale, variants } = parseGepaResponse(res.content, 3)
   const createdCandidates: LearnedLesson[] = []

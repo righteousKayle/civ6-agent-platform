@@ -859,19 +859,42 @@ export function ResourcePanel({ turn, onFocusCoord }: ResourcePanelProps) {
         </div>
 
         <div className="mt-3.5 border-t border-line pt-2.5">
-          <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.06em] text-faint">
-            <ListChecks className="h-3 w-3 text-lime" />
-            当前计划与预留
-          </div>
-          {plans.length === 0 ? (
-            <span className="text-[11px] text-faint">暂无活跃计划</span>
-          ) : (
-            <div className="flex flex-wrap gap-2">
-              {plans.map((p) => (
-                <PlanCompactTile key={p.id} plan={p} />
-              ))}
-            </div>
-          )}
+          {(() => {
+            const longTermAndLive = plans.filter((p) => !p.id.startsWith('c:'))
+            const shortCommitments = plans.filter((p) => p.id.startsWith('c:'))
+            return (
+              <div className="space-y-3">
+                <div>
+                  <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.06em] text-faint">
+                    <ListChecks className="h-3 w-3 text-lime" />
+                    长期战略与即时待办
+                  </div>
+                  {longTermAndLive.length === 0 ? (
+                    <span className="text-[11px] text-faint">暂无活跃计划</span>
+                  ) : (
+                    <div className="flex flex-wrap gap-2">
+                      {longTermAndLive.map((p) => (
+                        <PlanCompactTile key={p.id} plan={p} />
+                      ))}
+                    </div>
+                  )}
+                </div>
+                {shortCommitments.length > 0 && (
+                  <div className="border-t border-line/60 pt-2">
+                    <div className="mb-1.5 flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-[0.06em] text-sky-300/80">
+                      <ListChecks className="h-3 w-3 text-sky-300" />
+                      短期承诺（10T）
+                    </div>
+                    <div className="flex flex-wrap gap-2">
+                      {shortCommitments.map((p) => (
+                        <PlanCompactTile key={p.id} plan={p} />
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            )
+          })()}
         </div>
       </section>
 

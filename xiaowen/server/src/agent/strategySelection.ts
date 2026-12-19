@@ -40,10 +40,10 @@ export async function chooseTurnStrategies(
           }),
         },
       ],
-      maxTokens: 4096,
+      maxTokens: 32768,
       temperature: 0.2,
-      reasoningEffort: 'low',
-      reasoningBudgetTokens: 2048,
+      reasoningEffort: 'high',
+      reasoningBudgetTokens: 16384,
     })
     const requested = extractJsonObject(result.content)?.strategy_ids
     let selection = fallback

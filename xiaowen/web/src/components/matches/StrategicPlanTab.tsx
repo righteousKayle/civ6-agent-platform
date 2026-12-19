@@ -421,93 +421,49 @@ export function StrategicPlanTab({
             </div>
           </section>
 
-          {/* Reservations & Active Commitments */}
-          <section className="space-y-4 xl:col-span-5">
-            <div className="rounded-[16px] border border-line bg-panel p-5">
-              <div className="flex items-center gap-2">
-                <Coins className="h-4 w-4 text-lime" />
-                <h4 className="font-display text-[15px] font-semibold text-text">资源预留</h4>
-              </div>
-              <div className="mt-3 space-y-2">
-                {doc.resource_reservations.length === 0 ? (
-                  <p className="text-[12px] text-faint">当前无资源预留，资金与信仰可自由支配。</p>
-                ) : (
-                  doc.resource_reservations.map((r) => {
-                    const rs = progress?.reservations?.find((item) => item.id === r.id)
-                    return (
-                      <div
-                        key={r.id}
-                        className="flex items-start justify-between gap-2 rounded-[10px] border border-line bg-raised/60 px-3 py-2.5"
-                      >
-                        <div>
-                          <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium text-text">
-                            <span className="font-mono text-lime">
-                              {RESOURCE_LABEL[r.resource] || r.resource} {r.amount}
-                            </span>
-                            <span className="font-mono text-[11px] text-faint">至 T{r.until_turn}</span>
-                            {rs?.current_balance != null && (
-                              <span className="font-mono text-[11px] text-muted">
-                                当前 {rs.current_balance} · 自由 {rs.free_balance}
-                              </span>
-                            )}
-                          </div>
-                          <p className="mt-0.5 text-[11.5px] text-muted">{r.purpose}</p>
-                        </div>
-                        <button
-                          type="button"
-                          disabled={busyAction !== null}
-                          onClick={() => void handleReleaseReservation(current, r.id)}
-                          className="shrink-0 rounded-[8px] border border-line-strong bg-ink px-2 py-1 text-[11px] text-muted hover:border-amber hover:text-amber"
-                        >
-                          释放
-                        </button>
-                      </div>
-                    )
-                  })
-                )}
-              </div>
+          {/* Resource Reservations (Long-term Strategic Layer) */}
+          <section className="rounded-[16px] border border-line bg-panel p-5 xl:col-span-5">
+            <div className="flex items-center gap-2">
+              <Coins className="h-4 w-4 text-lime" />
+              <h4 className="font-display text-[15px] font-semibold text-text">战略资源预留</h4>
             </div>
-
-            <div className="rounded-[16px] border border-line bg-panel p-5">
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Clock className="h-4 w-4 text-lime" />
-                  <h4 className="font-display text-[15px] font-semibold text-text">待履约十回合承诺（回流中）</h4>
-                </div>
-                {commitments && (
-                  <span className="font-mono text-[11px] text-faint">
-                    近期已兑现 {commitments.recently_fulfilled_count}
-                  </span>
-                )}
-              </div>
-              <div className="mt-3 space-y-2">
-                {!commitments || commitments.active.length === 0 ? (
-                  <p className="text-[12px] text-faint">当前无待履约承诺。</p>
-                ) : (
-                  commitments.active.map((c) => (
+            <div className="mt-3 space-y-2">
+              {doc.resource_reservations.length === 0 ? (
+                <p className="text-[12px] text-faint">当前无资源预留，资金与信仰可自由支配。</p>
+              ) : (
+                doc.resource_reservations.map((r) => {
+                  const rs = progress?.reservations?.find((item) => item.id === r.id)
+                  return (
                     <div
-                      key={c.id}
-                      className="rounded-[10px] border border-line bg-raised/60 px-3 py-2 text-[12px]"
+                      key={r.id}
+                      className="flex items-start justify-between gap-2 rounded-[10px] border border-line bg-raised/60 px-3 py-2.5"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-1.5">
-                        <span className="font-mono font-medium text-text">{c.action_code}</span>
-                        <span className="font-mono text-[11px] text-lime">
-                          T{c.created_turn}→T{c.due_turn}（剩 {c.turns_remaining}T）
-                        </span>
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2 text-[12.5px] font-medium text-text">
+                          <span className="font-mono text-lime">
+                            {RESOURCE_LABEL[r.resource] || r.resource} {r.amount}
+                          </span>
+                          <span className="font-mono text-[11px] text-faint">至 T{r.until_turn}</span>
+                          {rs?.current_balance != null && (
+                            <span className="font-mono text-[11px] text-muted">
+                              当前 {rs.current_balance} · 自由 {rs.free_balance}
+                            </span>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-muted">{r.purpose}</p>
                       </div>
-                      <div className="mt-0.5 font-mono text-[11px] text-muted">
-                        {JSON.stringify(c.parameters)}
-                      </div>
-                      {c.pause_reason && (
-                        <div className="mt-1 text-[11px] text-amber">已暂停：{c.pause_reason}</div>
-                      )}
-                      {c.stale_reason && (
-                        <div className="mt-1 text-[11px] text-amber">预检提示：{c.stale_reason}</div>
-                      )}
+                      <button
+                        type="button"
+                        disabled={busyAction !== null}
+                        onClick={() => void handleReleaseReservation(current, r.id)}
+                        className="shrink-0 rounded-[8px] border border-line-strong bg-ink px-2 py-1 text-[11px] text-muted hover:border-amber hover:text-amber"
+                      >
+                        释放
+                      </button>
                     </div>
-                  ))
-                )}
-              </div>
+                  )
+                })
+              )}
             </div>
           </section>
 
@@ -616,6 +572,76 @@ export function StrategicPlanTab({
           </section>
         </div>
       )}
+
+      {/* Independent Short-Term Commitments Section (separated from 15-50T Strategic Plan) */}
+      <section className="rounded-[16px] border border-line bg-panel p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Clock className="h-4 w-4 text-sky-300" />
+            <h4 className="font-display text-[15px] font-semibold text-text">短期承诺（10T 动作追踪）</h4>
+            <span className="rounded-full border border-sky-400/35 bg-sky-400/10 px-2 py-0.5 font-mono text-[10.5px] text-sky-300">
+              待履约 {commitments?.active.length ?? 0}
+            </span>
+          </div>
+          {commitments && (
+            <span className="font-mono text-[11px] text-faint">
+              近 5T 已兑现 {commitments.recently_fulfilled_count} · 近期逾期 {commitments.recently_overdue.length}
+            </span>
+          )}
+        </div>
+        <p className="mt-1 text-[11.5px] text-muted">
+          与上方 15–50T 长期战略独立：短期承诺由每回合规划自动生成，用于未来 10 回合内的具体动作回流与兑现核验。
+        </p>
+        <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
+          {!commitments || (commitments.active.length === 0 && commitments.recently_overdue.length === 0) ? (
+            <p className="text-[12px] text-faint">当前无待履约或近期逾期的十回合承诺。</p>
+          ) : (
+            <>
+              {commitments.active.map((c) => (
+                <div
+                  key={c.id}
+                  className="rounded-[10px] border border-line bg-raised/60 px-3 py-2 text-[12px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-mono font-medium text-sky-300">{c.action_code}</span>
+                    <span className="font-mono text-[11px] text-lime">
+                      T{c.created_turn}→T{c.due_turn}（剩 {c.turns_remaining}T）
+                    </span>
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-muted">
+                    {JSON.stringify(c.parameters)}
+                  </div>
+                  {c.pause_reason && (
+                    <div className="mt-1 text-[11px] text-amber">已暂停：{c.pause_reason}</div>
+                  )}
+                  {c.stale_reason && (
+                    <div className="mt-1 text-[11px] text-amber">预检提示：{c.stale_reason}</div>
+                  )}
+                </div>
+              ))}
+              {commitments.recently_overdue.map((c) => (
+                <div
+                  key={`overdue-${c.id}`}
+                  className="rounded-[10px] border border-amber/35 bg-[rgba(255,181,71,0.06)] px-3 py-2 text-[12px]"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                    <span className="font-mono font-medium text-amber">{c.action_code}</span>
+                    <span className="font-mono text-[11px] text-amber">
+                      T{c.created_turn}→T{c.due_turn}（已逾期 {c.turns_overdue}T）
+                    </span>
+                  </div>
+                  <div className="mt-0.5 font-mono text-[11px] text-muted">
+                    {JSON.stringify(c.parameters)}
+                  </div>
+                  {c.stale_reason && (
+                    <div className="mt-1 text-[11px] text-amber">{c.stale_reason}</div>
+                  )}
+                </div>
+              ))}
+            </>
+          )}
+        </div>
+      </section>
 
       {/* Version History */}
       {data && data.history.length > 1 && (

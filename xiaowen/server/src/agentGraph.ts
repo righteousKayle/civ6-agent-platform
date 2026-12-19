@@ -748,6 +748,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     elapsedMs: number
     phaseName: string
     grandThesis: string
+    failed?: boolean
+    error?: string
   } | null = null
   let strategicRefreshUsage = undefined as ReturnType<typeof mergeTurnContextUsage>
 
@@ -855,9 +857,30 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
             version: strategicPlanRecord.version,
             turnNumber: world.turn,
           })
+        } else {
+          strategicRefreshNote = {
+            version: strategicPlanRecord?.version ?? 0,
+            trigger: triggerCheck.reason,
+            detail: triggerCheck.detail,
+            elapsedMs: generated.elapsedMs,
+            phaseName: '生成失败',
+            grandThesis: '',
+            failed: true,
+            error: generated.parseError || '模型未输出合法长期战略 JSON',
+          }
         }
       } catch (err) {
         console.error('[strategic-plan] refresh failed, falling back to prior plan:', err)
+        strategicRefreshNote = {
+          version: strategicPlanRecord?.version ?? 0,
+          trigger: triggerCheck.reason,
+          detail: triggerCheck.detail,
+          elapsedMs: 0,
+          phaseName: '生成异常',
+          grandThesis: '',
+          failed: true,
+          error: err instanceof Error ? err.message : String(err),
+        }
       }
     } else if (strategicPlanRecord && strategicProgress) {
       await updateStrategicPlanInPlace(strategicPlanRecord.id, {
@@ -1188,8 +1211,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       id: `strategic-${planId}`,
       role: 'tool_call',
       tool_name: 'refresh_strategic_plan',
-      status: 'ok',
-      summary: `已更新本局长期战略 v${strategicRefreshNote.version}（${strategicRefreshNote.phaseName} · ${(strategicRefreshNote.elapsedMs / 1000).toFixed(1)}s）— ${strategicRefreshNote.detail}`,
+      status: strategicRefreshNote.failed ? 'warning' : 'ok',
+      summary: strategicRefreshNote.failed
+        ? `本局长期战略刷新未成功（${(strategicRefreshNote.elapsedMs / 1000).toFixed(1)}s）：${strategicRefreshNote.error || strategicRefreshNote.detail}`
+        : `已更新本局长期战略 v${strategicRefreshNote.version}（${strategicRefreshNote.phaseName} · ${(strategicRefreshNote.elapsedMs / 1000).toFixed(1)}s）— ${strategicRefreshNote.detail}`,
       payload: {
         ...strategicRefreshNote,
         plan: strategicPlanRecord?.plan_json ?? null,
