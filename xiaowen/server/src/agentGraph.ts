@@ -35,7 +35,7 @@ import {
   type StrategicPlanRecord,
   type StrategicProgressSnapshot,
 } from './agent/strategicPlanner.js'
-import { mergeTurnContextUsage } from './agent/llmClient.js'
+import { mergeTurnContextUsage, type TurnContextUsage } from './agent/llmClient.js'
 import { frames } from './learning/review.js'
 import { defender } from './learning/policy.js'
 import { executeVerifiedAction, extractPlannedBaseline } from './execution/executor.js'
@@ -1147,6 +1147,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   }
 
   const combinedContextUsage = mergeTurnContextUsage(strategicRefreshUsage, advice.context_usage)
+  const revisionDurationMs = advice.elapsed_ms + (strategicRefreshNote?.elapsedMs ?? 0)
   const trace = {
     version: VERSION,
     protocolKey: protocol?.pairing_key,
@@ -1167,7 +1168,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     appliedLessons: reportedLessonIds,
     strategies: strategyIds,
     strategy_selection: advice.strategy_selection ?? null,
-    duration: advice.elapsed_ms,
+    duration: revisionDurationMs,
+    strategicRefreshDurationMs: strategicRefreshNote?.elapsedMs ?? 0,
     context_usage: combinedContextUsage || null,
     feedback,
     warnings,
@@ -1214,10 +1216,29 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   const existing = await queryOne<{
     thinking_chain_json: Array<Record<string, unknown>>
     unit_final_actions_json: Array<Record<string, unknown>>
+    thinking_duration_ms: number | null
+    context_usage_json: Partial<TurnContextUsage> | null
   }>(
-    `SELECT thinking_chain_json, unit_final_actions_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
+    `SELECT thinking_chain_json, unit_final_actions_json, thinking_duration_ms, context_usage_json
+     FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
     [matchId, payload.turnNumber]
   )
+  const cumulativeThinkingDurationMs =
+    Math.max(0, Number(existing?.thinking_duration_ms || 0)) + revisionDurationMs
+  const mergedTurnUsage = mergeTurnContextUsage(existing?.context_usage_json, combinedContextUsage)
+  const cumulativeContextUsage = mergedTurnUsage
+    ? {
+        ...mergedTurnUsage,
+        last_prompt_tokens: Math.max(
+          Number(existing?.context_usage_json?.last_prompt_tokens || 0),
+          Number(mergedTurnUsage.last_prompt_tokens || 0),
+        ),
+        last_total_tokens: Math.max(
+          Number(existing?.context_usage_json?.last_total_tokens || 0),
+          Number(mergedTurnUsage.last_total_tokens || 0),
+        ),
+      }
+    : undefined
   const combinedTurnActions = mergeTurnActionsForPhase(existing?.unit_final_actions_json, plannedSteps)
 
   const priorChain = Array.isArray(existing?.thinking_chain_json) ? existing.thinking_chain_json : []
@@ -1470,7 +1491,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       turnStatus,
       advice.turn_summary,
       cfg.action_mode,
-      advice.elapsed_ms,
+      cumulativeThinkingDurationMs,
       combinedTurnActions.length,
       payload.hostileAlert,
       JSON.stringify(payload.resources),
@@ -1481,7 +1502,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       JSON.stringify(chain),
       JSON.stringify(combinedTurnActions),
       JSON.stringify(mapPayload),
-      JSON.stringify(combinedContextUsage || {}),
+      JSON.stringify(cumulativeContextUsage || {}),
     ]
   )
 

@@ -992,7 +992,7 @@ export function ThinkingChainPanel({
               推演耗时{' '}
               {formatDurationMs(
                 isStreamingHere && liveStream?.kind === 'plan'
-                  ? liveStream.elapsedMs
+                  ? (thinkingDurationMs || 0) + liveStream.elapsedMs
                   : thinkingDurationMs,
               )}
             </span>

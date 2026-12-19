@@ -82,7 +82,40 @@ export async function handleOverviewRoutes(
         t.turn_number,
         t.summary,
         t.hostile_alert_level,
-        t.thinking_duration_ms,
+        COALESCE(
+          NULLIF(
+            ROUND((
+              SELECT COALESCE(SUM(
+                CASE
+                  WHEN (dp.learning_json->>'duration') ~ '^[0-9]+(\\.[0-9]+)?$'
+                  THEN (dp.learning_json->>'duration')::numeric
+                  ELSE 0
+                END
+              ), 0)
+              + CASE
+                  WHEN NOT COALESCE(BOOL_OR(dp.learning_json ? 'strategicRefreshDurationMs'), false)
+                    AND jsonb_typeof(t.thinking_chain_json) = 'array'
+                  THEN COALESCE(
+                    (SELECT SUM(
+                       CASE
+                         WHEN (el->'payload'->>'elapsedMs') ~ '^[0-9]+(\\.[0-9]+)?$'
+                         THEN (el->'payload'->>'elapsedMs')::numeric
+                         ELSE 0
+                       END
+                     )
+                     FROM jsonb_array_elements(t.thinking_chain_json) el
+                     WHERE el->>'tool_name' = 'refresh_strategic_plan'),
+                    0
+                  )
+                  ELSE 0
+                END
+              FROM decision_plans dp
+              WHERE dp.match_id = t.match_id AND dp.turn_number = t.turn_number
+            ))::int,
+            0
+          ),
+          t.thinking_duration_ms
+        ) AS thinking_duration_ms,
         t.unit_action_count,
         t.action_mode_used,
         t.created_at

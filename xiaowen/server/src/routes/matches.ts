@@ -1114,28 +1114,175 @@ export async function handleMatchesRoutes(
     }
   }
 
-  const turnDetailMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/turns\/(\d+)$/)
-  if (turnDetailMatch && req.method === 'GET') {
-    const matchId = decodeURIComponent(turnDetailMatch[1])
-    const turnNumber = Number(turnDetailMatch[2])
-    const turn = await queryOne(
-      `SELECT * FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
-      [matchId, turnNumber]
-    )
-    if (!turn) {
-      sendError(res, 404, '未找到该回合详情')
-      return true
-    }
-    const navTurns = await queryAll<{ turn_number: number }>(
-      `SELECT turn_number FROM match_turns WHERE match_id = $1 ORDER BY turn_number ASC`,
-      [matchId]
-    )
-    sendJson(res, 200, {
-      turn,
-      turn_numbers: navTurns.map((r) => r.turn_number),
-    })
-    return true
-  }
+  const TURN_PLAN_AGG_JOIN_SQL = `
+    LEFT JOIN LATERAL (
+      SELECT
+        COUNT(*)::int AS plan_revision_count,
+        MAX(dp.created_at) AS max_plan_created_at,
+        COALESCE(
+          SUM(
+            CASE
+              WHEN (dp.learning_json->>'duration') ~ '^[0-9]+(\\.[0-9]+)?$'
+              THEN (dp.learning_json->>'duration')::numeric
+              ELSE 0
+            END
+          ),
+          0
+        ) AS sum_thinking_duration_ms,
+        COALESCE(BOOL_OR(dp.learning_json ? 'strategicRefreshDurationMs'), false) AS has_explicit_strategic_dur,
+        BOOL_OR(
+          jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+          AND (dp.learning_json->'context_usage'->>'total_tokens') ~ '^[0-9]+$'
+          AND (dp.learning_json->'context_usage'->>'total_tokens')::bigint > 0
+        ) AS has_plan_usage,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'prompt_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'prompt_tokens')::bigint
+            ELSE 0
+          END
+        ) AS sum_prompt_tokens,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'completion_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'completion_tokens')::bigint
+            ELSE 0
+          END
+        ) AS sum_completion_tokens,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'total_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'total_tokens')::bigint
+            ELSE 0
+          END
+        ) AS sum_total_tokens,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'cached_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'cached_tokens')::bigint
+            ELSE 0
+          END
+        ) AS sum_cached_tokens,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'reasoning_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'reasoning_tokens')::bigint
+            ELSE 0
+          END
+        ) AS sum_reasoning_tokens,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'total_tokens') ~ '^[0-9]+$'
+              AND (dp.learning_json->'context_usage'->>'total_tokens')::bigint > 0
+            THEN GREATEST(
+              1,
+              CASE
+                WHEN (dp.learning_json->'context_usage'->>'calls') ~ '^[0-9]+$'
+                THEN (dp.learning_json->'context_usage'->>'calls')::int
+                ELSE 1
+              END
+            )
+            ELSE 0
+          END
+        )::int AS sum_calls,
+        SUM(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'truncated_calls') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'truncated_calls')::int
+            ELSE 0
+          END
+        )::int AS sum_truncated_calls,
+        MAX(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'last_prompt_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'last_prompt_tokens')::bigint
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'prompt_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'prompt_tokens')::bigint
+            ELSE 0
+          END
+        ) AS max_last_prompt_tokens,
+        MAX(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'last_total_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'last_total_tokens')::bigint
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'total_tokens') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'total_tokens')::bigint
+            ELSE 0
+          END
+        ) AS max_last_total_tokens,
+        MAX(
+          CASE
+            WHEN jsonb_typeof(dp.learning_json->'context_usage') = 'object'
+              AND (dp.learning_json->'context_usage'->>'context_window') ~ '^[0-9]+$'
+            THEN (dp.learning_json->'context_usage'->>'context_window')::bigint
+            ELSE 0
+          END
+        ) AS max_context_window,
+        (ARRAY_AGG(dp.learning_json->'context_usage'->>'model' ORDER BY dp.revision DESC)
+          FILTER (WHERE NULLIF(dp.learning_json->'context_usage'->>'model', '') IS NOT NULL))[1] AS latest_model,
+        (ARRAY_AGG(dp.learning_json->'context_usage'->>'last_finish_reason' ORDER BY dp.revision DESC)
+          FILTER (WHERE NULLIF(dp.learning_json->'context_usage'->>'last_finish_reason', '') IS NOT NULL))[1] AS latest_finish_reason
+      FROM decision_plans dp
+      WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number
+    ) dp_agg ON true
+  `
+
+  const LEGACY_STRATEGIC_REFRESH_MS_SQL = `
+    CASE
+      WHEN NOT COALESCE(dp_agg.has_explicit_strategic_dur, false)
+        AND jsonb_typeof(match_turns.thinking_chain_json) = 'array'
+      THEN COALESCE(
+        (SELECT SUM(
+           CASE
+             WHEN (el->'payload'->>'elapsedMs') ~ '^[0-9]+(\\.[0-9]+)?$'
+             THEN (el->'payload'->>'elapsedMs')::numeric
+             ELSE 0
+           END
+         )
+         FROM jsonb_array_elements(match_turns.thinking_chain_json) el
+         WHERE el->>'tool_name' = 'refresh_strategic_plan'),
+        0
+      )
+      ELSE 0
+    END
+  `
+
+  const TURN_AGGREGATED_USAGE_SQL = `
+    CASE
+      WHEN COALESCE(dp_agg.sum_thinking_duration_ms, 0) > 0
+      THEN ROUND(dp_agg.sum_thinking_duration_ms + (${LEGACY_STRATEGIC_REFRESH_MS_SQL}))::int
+      ELSE match_turns.thinking_duration_ms
+    END AS thinking_duration_ms,
+    CASE
+      WHEN COALESCE(dp_agg.has_plan_usage, false) THEN
+        jsonb_strip_nulls(jsonb_build_object(
+          'prompt_tokens', dp_agg.sum_prompt_tokens,
+          'completion_tokens', dp_agg.sum_completion_tokens,
+          'total_tokens', dp_agg.sum_total_tokens,
+          'cached_tokens', dp_agg.sum_cached_tokens,
+          'reasoning_tokens', dp_agg.sum_reasoning_tokens,
+          'last_prompt_tokens', dp_agg.max_last_prompt_tokens,
+          'last_total_tokens', dp_agg.max_last_total_tokens,
+          'context_window', dp_agg.max_context_window,
+          'calls', dp_agg.sum_calls,
+          'truncated_calls', NULLIF(dp_agg.sum_truncated_calls, 0),
+          'last_finish_reason', dp_agg.latest_finish_reason,
+          'model', dp_agg.latest_model
+        ))
+      ELSE match_turns.context_usage_json
+    END AS context_usage_json
+  `
 
   const TURN_AGENT_METRICS_SQL = `
     CASE WHEN jsonb_typeof(thinking_chain_json) = 'array' THEN
@@ -1213,24 +1360,18 @@ export async function handleMatchesRoutes(
      WHERE sp.match_id = match_turns.match_id AND sp.turn_number <= match_turns.turn_number
      ORDER BY sp.turn_number DESC, sp.version DESC
      LIMIT 1) AS strategic_grand_thesis,
-    COALESCE(
-      (SELECT COUNT(*)::int
-       FROM decision_plans dp
-       WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number),
-      0
-    ) AS plan_revision_count,
+    COALESCE(dp_agg.plan_revision_count, 0) AS plan_revision_count,
     CASE
-      WHEN COALESCE(match_turns.thinking_duration_ms, 0) > 0
-        OR EXISTS (
-          SELECT 1 FROM decision_plans dp
-          WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number
-        )
+      WHEN COALESCE(dp_agg.sum_thinking_duration_ms, 0) > 0
+        OR COALESCE(match_turns.thinking_duration_ms, 0) > 0
+        OR COALESCE(dp_agg.plan_revision_count, 0) > 0
         OR EXISTS (
           SELECT 1 FROM action_executions ae
           WHERE ae.match_id = match_turns.match_id AND ae.turn_number = match_turns.turn_number
         )
       THEN ROUND(
         GREATEST(
+          COALESCE(dp_agg.sum_thinking_duration_ms, 0) + (${LEGACY_STRATEGIC_REFRESH_MS_SQL}),
           COALESCE(match_turns.thinking_duration_ms, 0)::numeric,
           COALESCE(
             EXTRACT(EPOCH FROM (
@@ -1240,11 +1381,7 @@ export async function handleMatchesRoutes(
                    WHERE ae.match_id = match_turns.match_id AND ae.turn_number = match_turns.turn_number),
                   match_turns.created_at
                 ),
-                COALESCE(
-                  (SELECT MAX(dp.created_at) FROM decision_plans dp
-                   WHERE dp.match_id = match_turns.match_id AND dp.turn_number = match_turns.turn_number),
-                  match_turns.created_at
-                ),
+                COALESCE(dp_agg.max_plan_created_at, match_turns.created_at),
                 COALESCE(
                   (SELECT MAX(o.observed_at) FROM observations o
                    WHERE o.match_id = match_turns.match_id AND o.turn_number = match_turns.turn_number),
@@ -1267,20 +1404,57 @@ export async function handleMatchesRoutes(
     END AS turn_total_duration_ms
   `
 
+  const turnDetailMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/turns\/(\d+)$/)
+  if (turnDetailMatch && req.method === 'GET') {
+    const matchId = decodeURIComponent(turnDetailMatch[1])
+    const turnNumber = Number(turnDetailMatch[2])
+    const turn = await queryOne(
+      `SELECT
+         match_turns.id, match_turns.match_id, match_turns.turn_number, match_turns.status,
+         match_turns.summary, match_turns.action_mode_used, match_turns.unit_action_count,
+         match_turns.hostile_alert_level, match_turns.resources_json, match_turns.units_json,
+         match_turns.cities_json, match_turns.factions_json, match_turns.plans_json,
+         match_turns.thinking_chain_json, match_turns.unit_final_actions_json,
+         match_turns.map_json, match_turns.created_at,
+         ${TURN_AGGREGATED_USAGE_SQL},
+         ${TURN_AGENT_METRICS_SQL}
+       FROM match_turns
+       ${TURN_PLAN_AGG_JOIN_SQL}
+       WHERE match_turns.match_id = $1 AND match_turns.turn_number = $2`,
+      [matchId, turnNumber]
+    )
+    if (!turn) {
+      sendError(res, 404, '未找到该回合详情')
+      return true
+    }
+    const navTurns = await queryAll<{ turn_number: number }>(
+      `SELECT turn_number FROM match_turns WHERE match_id = $1 ORDER BY turn_number ASC`,
+      [matchId]
+    )
+    sendJson(res, 200, {
+      turn,
+      turn_numbers: navTurns.map((r) => r.turn_number),
+    })
+    return true
+  }
+
   const turnsListMatch = url.pathname.match(/^\/api\/matches\/([^/]+)\/turns$/)
   if (turnsListMatch && req.method === 'GET') {
     const matchId = decodeURIComponent(turnsListMatch[1])
     const turns = await queryAll(
       `SELECT
-         id, match_id, turn_number, status, summary, action_mode_used,
-         thinking_duration_ms, unit_action_count, hostile_alert_level,
-         resources_json, units_json, cities_json, factions_json, plans_json,
-         unit_final_actions_json, context_usage_json,
+         match_turns.id, match_turns.match_id, match_turns.turn_number, match_turns.status,
+         match_turns.summary, match_turns.action_mode_used, match_turns.unit_action_count,
+         match_turns.hostile_alert_level, match_turns.resources_json, match_turns.units_json,
+         match_turns.cities_json, match_turns.factions_json, match_turns.plans_json,
+         match_turns.unit_final_actions_json,
+         ${TURN_AGGREGATED_USAGE_SQL},
          ${TURN_AGENT_METRICS_SQL},
-         created_at
+         match_turns.created_at
        FROM match_turns
-       WHERE match_id = $1
-       ORDER BY turn_number DESC`,
+       ${TURN_PLAN_AGG_JOIN_SQL}
+       WHERE match_turns.match_id = $1
+       ORDER BY match_turns.turn_number DESC`,
       [matchId]
     )
     sendJson(res, 200, { items: turns })
@@ -1619,18 +1793,19 @@ export async function handleMatchesRoutes(
       const config = await queryOne(`SELECT * FROM match_configs WHERE match_id = $1`, [matchId])
       const turns = await queryAll(
         `SELECT
-           id, match_id, turn_number, status, summary, action_mode_used,
-           thinking_duration_ms, unit_action_count, hostile_alert_level,
-           resources_json,
-           jsonb_array_length(units_json) AS unit_count,
-           jsonb_array_length(cities_json) AS city_count,
-           unit_final_actions_json,
-           context_usage_json,
+           match_turns.id, match_turns.match_id, match_turns.turn_number, match_turns.status,
+           match_turns.summary, match_turns.action_mode_used, match_turns.unit_action_count,
+           match_turns.hostile_alert_level, match_turns.resources_json,
+           jsonb_array_length(match_turns.units_json) AS unit_count,
+           jsonb_array_length(match_turns.cities_json) AS city_count,
+           match_turns.unit_final_actions_json,
+           ${TURN_AGGREGATED_USAGE_SQL},
            ${TURN_AGENT_METRICS_SQL},
-           created_at
+           match_turns.created_at
          FROM match_turns
-         WHERE match_id = $1
-         ORDER BY turn_number DESC`,
+         ${TURN_PLAN_AGG_JOIN_SQL}
+         WHERE match_turns.match_id = $1
+         ORDER BY match_turns.turn_number DESC`,
         [matchId]
       )
       sendJson(res, 200, { match, config, turns })
