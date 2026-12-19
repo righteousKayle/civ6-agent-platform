@@ -650,16 +650,11 @@ export function findDueMacroCheckpoint(args: {
     if (frameCount >= 3 && !auditedCheckpoints.has('CP_END')) {
       return { checkpointTurn: currentTurn, isFinal: true, marker: 'CP_END' }
     }
-    return null
   }
   if (frameCount < 5) return null
   const checkpoints = macroCheckpointTurns(speedFactor)
-  const eligible = checkpoints.filter((cp) => cp <= currentTurn)
-  if (eligible.length === 0) return null
-  const latestCp = eligible[eligible.length - 1]
-  const marker = `CP${latestCp}`
-  if (auditedCheckpoints.has(marker)) return null
-  return { checkpointTurn: latestCp, isFinal: false, marker }
+  const next = checkpoints.find((cp) => cp <= currentTurn && !auditedCheckpoints.has(`CP${cp}`))
+  return next == null ? null : { checkpointTurn: next, isFinal: false, marker: `CP${next}` }
 }
 
 export interface PeerBestSnapshot {
@@ -754,7 +749,7 @@ export function buildMacroAuditDigest(args: {
   isFinal?: boolean
   peerBest?: PeerBestSnapshot | null
 }): StageMacroAuditDigest {
-  const timeline = collapseFramesByTurn(args.matchFrames)
+  const timeline = collapseFramesByTurn(args.matchFrames.filter((f) => f.world.turn <= args.checkpointTurn))
   const latest = timeline.at(-1)
   const firstTurn = timeline[0]?.world.turn ?? 1
   const endTurn = latest?.world.turn ?? args.checkpointTurn
@@ -1000,7 +995,7 @@ export async function runStageMacroAudit(args: {
   persist?: boolean
 }): Promise<StageMacroAuditResult> {
   const persist = args.persist !== false
-  const latest = args.matchFrames.at(-1)
+  const latest = args.matchFrames.filter((f) => f.world.turn <= args.checkpointTurn).at(-1)
   const ruleset = latest?.world.ruleset || 'RULESET_EXPANSION_2'
   const existing = args.existingLessons ?? (persist ? await listLessons(ruleset) : [])
   const peerBest =

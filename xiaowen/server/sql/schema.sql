@@ -79,11 +79,17 @@ CREATE TABLE IF NOT EXISTS match_configs (
   intent_style TEXT NOT NULL DEFAULT '防守反击',
   style_tags JSONB NOT NULL DEFAULT '[]'::jsonb,
   hard_constraints JSONB NOT NULL DEFAULT '[]'::jsonb,
-  thinking_intensity TEXT NOT NULL DEFAULT 'standard' CHECK (thinking_intensity IN ('fast', 'standard', 'deep')),
+  thinking_intensity TEXT NOT NULL DEFAULT 'adaptive',
   thinking_scope JSONB NOT NULL DEFAULT '["tactical","economy","diplomacy","grand_strategy"]'::jsonb,
   action_mode TEXT NOT NULL DEFAULT 'manual' CHECK (action_mode IN ('auto', 'manual', 'advise_only')),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE match_configs
+  ALTER COLUMN thinking_intensity SET DEFAULT 'adaptive',
+  DROP CONSTRAINT IF EXISTS match_configs_thinking_intensity_check,
+  ADD CONSTRAINT match_configs_thinking_intensity_check
+    CHECK (thinking_intensity IN ('fast', 'standard', 'deep', 'adaptive'));
 
 CREATE TABLE IF NOT EXISTS match_turns (
   id SERIAL PRIMARY KEY,

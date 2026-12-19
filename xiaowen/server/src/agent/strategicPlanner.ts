@@ -3,11 +3,13 @@ import type { LiveInspectResult } from '../bridge/mcpClient.js'
 import { pool, queryAll, queryOne } from '../db.js'
 import { cityHealth, victorySummary } from '../domain/cityHealth.js'
 import { translateCode } from '../domain/i18n.js'
+import { queryWikiByCodes, retrievePlayerIdentity } from '../domain/knowledgeRetriever.js'
 import type { WorldState } from '../domain/world.js'
 import { analyzeMacroState, gameSpeedFactor, macroInputFromWorld, scaledTurn } from '../learning/macroPacing.js'
 import type { CommitmentReconciliation, PlanUpdate, ReservationResource } from '../learning/monitoring.js'
 import type { Frame } from '../learning/policy.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
+import { needsFullReview } from './planningEffort.js'
 import { extractJsonObject, streamLocalChatCompletion, type TurnContextUsage, usageToTurnContext } from './llmClient.js'
 
 export type MilestoneMetricKind =
@@ -296,6 +298,70 @@ function balanceForResource(world: WorldState, resource: ReservationResource): n
   }
 }
 
+function validWonderCode(target: unknown): target is string {
+  return typeof target === 'string' && /^BUILDING_[A-Z0-9_]+$/.test(target)
+}
+
+function realDiplomaticPlayer(player: { player_id: number; civ_type?: string }, ownPlayer: number): boolean {
+  return player.player_id >= 0 && player.player_id !== ownPlayer && player.player_id !== 62 &&
+    player.player_id !== 63 && player.civ_type !== 'CIVILIZATION_FREE_CITIES'
+}
+
+/** Correct unsupported targets in generated strategic plans using the observed game and catalog. */
+export function sanitizeStrategicPlanForWorld(
+  doc: StrategicPlanDoc,
+  world: WorldState,
+  knownNonWonders = new Set<string>(),
+  knownWonders?: ReadonlySet<string>,
+): StrategicPlanDoc {
+  const majors = (world.metCivs ?? []).filter((c) => realDiplomaticPlayer(c, world.player))
+  const players = [...majors, ...(world.cityStates ?? []).filter((c) => realDiplomaticPlayer(c, world.player))]
+  const observedWonders = new Set([
+    ...(world.builtWonders ?? []).map((w) => w.wonder),
+    ...(world.activeWonderSites ?? []).map((w) => w.item),
+    ...(world.placementCandidates ?? []).flatMap((c) => c.items.filter((w) => w.kind === 'WONDER').map((w) => w.item)),
+  ])
+  const cityIds = new Set(Object.values(world.cities).map((city) => city.id))
+  const hasResourceTradePartner = majors.some((c) => !c.at_war)
+  return {
+    ...doc,
+    milestones: doc.milestones.filter((m) => {
+      if (m.metric_check?.kind !== 'wonder') return true
+      const target = m.metric_check.target
+      if (!validWonderCode(target)) return false
+      if (observedWonders.has(target) || knownWonders?.has(target)) return true
+      if (knownNonWonders.has(target)) return false
+      const isImprovementAlias = translateCode(target) === target &&
+        translateCode(target.replace('BUILDING_', 'IMPROVEMENT_')) !== target.replace('BUILDING_', 'IMPROVEMENT_')
+      if (isImprovementAlias) return false
+      // New model output is checked against the imported catalog. Existing
+      // plans may contain a previously validated custom/modded wonder code.
+      return !knownWonders || translateCode(target) !== target
+    }),
+    tech_focus: doc.tech_focus.map((t) => /自由城市|CIVILIZATION_FREE_CITIES/i.test(t.eureka_plan ?? '')
+      ? { ...t, eureka_plan: undefined } : t),
+    civic_focus: doc.civic_focus.map((c) => /自由城市|CIVILIZATION_FREE_CITIES/i.test(c.inspiration_plan ?? '')
+      ? { ...c, inspiration_plan: undefined } : c),
+    city_roles: doc.city_roles.filter((c) => cityIds.has(c.city_id)),
+    diplomacy_stance: doc.diplomacy_stance.flatMap((d) => {
+      const player = d.target_player != null
+        ? players.find((c) => c.player_id === d.target_player)
+        : players.find((c) => c.name === d.civ_name)
+      return player ? [{ ...d, target_player: player.player_id, civ_name: player.name }] : []
+    }),
+    resource_reservations: doc.resource_reservations.filter((r) => {
+      if (r.resource !== 'iron' && r.resource !== 'horses') return true
+      const income = r.resource === 'iron'
+        ? world.strategicResources?.RESOURCE_IRON?.per_turn ?? world.economy?.iron_per_turn
+        : world.strategicResources?.RESOURCE_HORSES?.per_turn ?? world.economy?.horses_per_turn
+      // A future unlock remains a strategic goal; there is nothing to reserve
+      // yet if no stock, income, or currently known trade/upgrade option exists.
+      return !(balanceForResource(world, r.resource) === 0 && income === 0 &&
+        !hasResourceTradePartner && !world.unitUpgrades?.length)
+    }),
+  }
+}
+
 /**
  * Deterministic progress evaluator (0 LLM cost).
  * Evaluates milestone achievement, resource reservation headroom, and crisis pause/resume cues.
@@ -528,6 +594,7 @@ export function shouldRefreshStrategicPlan(args: {
   victoryGoal: string
   requestedByModel?: boolean
   force?: boolean
+  adaptive?: boolean
 }): RefreshTriggerCheck {
   const { world, latestPlan, progress, victoryGoal, requestedByModel, force } = args
 
@@ -622,7 +689,18 @@ export function shouldRefreshStrategicPlan(args: {
 
   const sf = gameSpeedFactor(world.matchMeta)
   const period = scaledTurn(15, sf)
+  if (args.adaptive && world.turn >= latestPlan.plan_json.horizon_turns[1]) {
+    return {
+      shouldRefresh: true,
+      reason: 'periodic',
+      detail: '本阶段长期战略已到规划期限，续期并检查下一阶段目标',
+    }
+  }
   if (turnsSincePlan >= period) {
+    if (args.adaptive && progress && progress.counts.active > 0 &&
+      progress.counts.overdue_active === 0 && !progress.crisis && !progress.resumable_after_crisis.length) {
+      return { shouldRefresh: false, reason: null, detail: '阶段复核：目标仍有效且未逾期，沿用原战略至出现重要变化或规划期限结束' }
+    }
     return {
       shouldRefresh: true,
       reason: 'periodic',
@@ -693,8 +771,10 @@ export function parseStrategicPlanResponse(
         const mc = obj.metric_check as Record<string, unknown>
         const kind = String(mc.kind || '').trim() as MilestoneMetricKind
         if (VALID_METRIC_KINDS.has(kind)) {
-          if (kind === 'wonder' && typeof mc.target === 'string' && mc.target.trim()) {
-            metricCheck = { kind, target: mc.target.trim().toUpperCase() }
+          if (kind === 'wonder') {
+            const target = typeof mc.target === 'string' ? mc.target.trim().toUpperCase() : ''
+            if (!validWonderCode(target)) continue
+            metricCheck = { kind, target }
           } else if (kind === 'pantheon' || kind === 'classical_gov') {
             metricCheck = { kind, target: 1 }
           } else {
@@ -768,7 +848,7 @@ export function parseStrategicPlanResponse(
           const obj = r as Record<string, unknown>
           const cid = Number(obj.city_id)
           const role = typeof obj.role === 'string' ? obj.role.trim().slice(0, 100) : ''
-          if (!Number.isFinite(cid) || !role) return []
+          if (!Number.isFinite(cid) || !role || !validCityMap.has(cid)) return []
           const cityName =
             validCityMap.get(cid) ||
             (typeof obj.city_name === 'string' && obj.city_name.trim() ? obj.city_name.trim().slice(0, 40) : `城市#${cid}`)
@@ -884,9 +964,9 @@ const STRATEGIC_PLAN_SYSTEM_PROMPT = `你是《文明 VI》资深战略参谋「
 3. 连续性优先：若 previous_plan 中存在仍然合理且尚未完成的里程碑、城市定位或资源预留，应**沿用原 id 和主线**，只在前提失效、达成或局势发生实质变化时调整，并在 revision_reason 说明变更理由。
 4. milestones 设 3–5 项最关键的可检验中长期目标（按游戏速度缩放的绝对回合 due_turn）。尽量填写 metric_check 以便系统每回合自动追踪真实进度：
    - kind 可选值：cities | population | campus | holy_site | commercial | gov_plaza | trade_used | pantheon | classical_gov | tech_count | civic_count | military_strength | wonder
-   - wonder 的 target 填官方代码如 "BUILDING_PYRAMIDS"；pantheon / classical_gov 的 target 填 1；其余填目标整数。
-5. resource_reservations 仅在确实需要为关键节点（如升级部队、抢万神殿、买地/买粮仓/赞助伟人）留资源时填写（最多 4 项），避免无意义的过度囤积。
-6. 主动结合 my_identity（领袖与文明特色）与 leader_plan（如有）设计本局路线。
+   - wonder 的 target 只填真实的世界奇观代码如 "BUILDING_PYRAMIDS"，不得将地块改良（包括中国长城 IMPROVEMENT_GREAT_WALL）当作奇观，也不得填数字；pantheon / classical_gov 的 target 填 1；其余填目标整数。
+5. resource_reservations 仅为确有用途、可取得的资源设置合理预留（最多 4 项）。没有库存、当前产量或可验证获得渠道的战略资源应先作为解锁发展目标；不要将它设为当前预留，也不必因日常积累过程反复调整行动。
+6. 主动结合 my_identity（领袖与文明特色）与 leader_plan（如有）设计本局路线。外交目标仅使用已接触的真实文明或城邦，不能对自由城市派代表团或安排外交关系。
 
 严格输出单个 JSON 对象：
 {
@@ -922,6 +1002,7 @@ const STRATEGIC_PLAN_SYSTEM_PROMPT = `你是《文明 VI》资深战略参谋「
 
 export async function generateStrategicPlan(args: {
   matchId?: string
+  adaptive?: boolean
   world: WorldState
   inspect: LiveInspectResult
   triggerReason: StrategicTriggerReason
@@ -957,6 +1038,11 @@ export async function generateStrategicPlan(args: {
     districts: world.cityDistricts?.[String(c.id)] || [],
     health: cityHealth(c),
   }))
+  const identity = world.matchMeta ? await retrievePlayerIdentity({
+    leaderCode: world.matchMeta.leader_type,
+    leaderName: world.matchMeta.leader_name,
+    civilizationName: world.matchMeta.civilization_name,
+  }) : null
 
   const payload = {
     turn: world.turn,
@@ -971,6 +1057,7 @@ export async function generateStrategicPlan(args: {
           civilization: world.matchMeta.civilization_name,
           difficulty: world.matchMeta.difficulty_name,
           map_type: world.matchMeta.map_script,
+          ...(identity?.identity || {}),
         }
       : null,
     player_config: args.config,
@@ -1004,12 +1091,12 @@ export async function generateStrategicPlan(args: {
       })),
     },
     leader_plan: leaderPlan(inspect, args.sites, []) || null,
-    met_civs: (world.metCivs || []).map((c) => ({
+    met_civs: (world.metCivs || []).filter((c) => realDiplomaticPlayer(c, world.player)).map((c) => ({
       player_id: c.player_id,
       name: c.name,
       at_war: c.at_war,
     })),
-    city_states: (world.cityStates || []).slice(0, 8).map((cs) => ({
+    city_states: (world.cityStates || []).filter((c) => realDiplomaticPlayer(c, world.player)).slice(0, 8).map((cs) => ({
       player_id: cs.player_id,
       name: cs.name,
       envoys_sent: cs.envoys_sent,
@@ -1035,6 +1122,13 @@ export async function generateStrategicPlan(args: {
 
   const runCompletion = args.completionFn || streamLocalChatCompletion
   const userJson = JSON.stringify(payload)
+  const compact = Boolean(
+    args.adaptive && !args.userNote && !needsFullReview(inspect) &&
+    (args.triggerReason === 'initial' || args.triggerReason === 'periodic')
+  )
+  const systemPrompt = compact && args.triggerReason === 'periodic'
+    ? STRATEGIC_PLAN_SYSTEM_PROMPT + '\n本次为定期刷新。集中分析上一版以来的变化、未达标里程碑及新增机会，沿用仍然有效的主线、目标和 ID。'
+    : STRATEGIC_PLAN_SYSTEM_PROMPT
   const parseArgs = {
     turn: world.turn,
     victoryGoal: args.config.victory_goal,
@@ -1044,7 +1138,7 @@ export async function generateStrategicPlan(args: {
 
   const streamed = await runCompletion({
     messages: [
-      { role: 'system', content: STRATEGIC_PLAN_SYSTEM_PROMPT },
+      { role: 'system', content: systemPrompt },
       { role: 'user', content: userJson },
     ],
     maxTokens: 65536,
@@ -1052,7 +1146,9 @@ export async function generateStrategicPlan(args: {
     topP: 0.9,
     presencePenalty: 0.4,
     reasoningEffort: 'high',
-    reasoningBudgetTokens: 32768,
+    reasoningBudgetTokens: compact
+      ? (args.triggerReason === 'initial' ? 8192 : 4096)
+      : 32768,
     priority: 'checkpoint',
     callSite: 'strategic_plan',
     matchId: args.matchId,
@@ -1064,13 +1160,12 @@ export async function generateStrategicPlan(args: {
   let totalUsage = usageToTurnContext(streamed.usage)
   let parseError: string | undefined
 
-  // If the first attempt was truncated during reasoning or returned invalid JSON,
-  // retry once with reasoning turned off so the model emits the structured JSON directly.
+  // Retry invalid JSON once, restoring the full budget after a compact attempt.
   if (!doc) {
     const firstFinish = streamed.finish_reason || 'unknown'
     const firstLen = streamed.content.trim().length
     console.warn(
-      `[strategic-plan] first attempt parse failed (finish_reason=${firstFinish}, content_len=${firstLen}, reasoning_len=${streamed.reasoning.length}), retrying directly without reasoning...`,
+      `[strategic-plan] first attempt parse failed (finish_reason=${firstFinish}, content_len=${firstLen}, reasoning_len=${streamed.reasoning.length}), retrying structured output...`,
     )
     const retry = await runCompletion({
       messages: [
@@ -1080,12 +1175,12 @@ export async function generateStrategicPlan(args: {
           content: `${userJson}\n\n注意：上一次生成未输出完整合法 JSON。请不要长篇思考，直接输出单个合法 JSON 对象（必须包含 phase_name、horizon_turns、grand_thesis、milestones、tech_focus、civic_focus、city_roles、diplomacy_stance、resource_reservations、revision_reason）。`,
         },
       ],
-      maxTokens: 16384,
+      maxTokens: compact ? 65536 : 16384,
       temperature: 0.3,
       topP: 0.9,
       presencePenalty: 0.8,
-      reasoningEffort: 'low',
-      reasoningBudgetTokens: 4096,
+      reasoningEffort: compact ? 'high' : 'low',
+      reasoningBudgetTokens: compact ? 32768 : 4096,
       priority: 'checkpoint',
       callSite: 'strategic_plan_retry',
       matchId: args.matchId,
@@ -1113,6 +1208,15 @@ export async function generateStrategicPlan(args: {
     }
   }
 
+  if (doc) {
+    const wonderTargets = doc.milestones.flatMap((m) =>
+      m.metric_check?.kind === 'wonder' && validWonderCode(m.metric_check.target) ? [m.metric_check.target] : []
+    )
+    const known = await queryWikiByCodes(wonderTargets)
+    const knownWonders = new Set(known.filter((r) => r.entity_type === 'WONDER').map((r) => r.entity_code))
+    const knownNonWonders = new Set(known.filter((r) => !knownWonders.has(r.entity_code)).map((r) => r.entity_code))
+    doc = sanitizeStrategicPlanForWorld(doc, world, knownNonWonders, knownWonders)
+  }
   return {
     doc,
     elapsedMs: totalElapsedMs,

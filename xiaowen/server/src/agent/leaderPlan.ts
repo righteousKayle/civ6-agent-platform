@@ -72,16 +72,29 @@ export function leaderPlan(i: LiveInspectResult, sites: Site[] = [], unsafe: num
   }
 }
 
-export function reviewLeaderPlan(plan: ReturnType<typeof leaderPlan>, steps: Step[]) {
+export function reviewLeaderPlan(
+  plan: ReturnType<typeof leaderPlan>,
+  steps: Step[],
+  allowExplainedTradeoff = false,
+) {
   if (!plan) return []
   const reminders: string[] = []
   for (const id of plan.rush_now) {
     if (!steps.some(s => s.action_code === 'rush_wonder' && s.parameters.unit_id === id))
       reminders.push('建造者 ' + id + ' 当前可加速奇观，请复核剩余工期与收益。')
   }
-  if (plan.reserve_last_charge != null && steps.some(s => s.action_code === 'build_improvement' &&
-      s.parameters.unit_id === plan.reserve_last_charge))
-    reminders.push('改良将耗尽最后一次劳动力，请比较预留给奇观或补造工人的收益。')
+  const lastCharge = plan.reserve_last_charge != null
+    ? steps.find(s => s.action_code === 'build_improvement' && s.parameters.unit_id === plan.reserve_last_charge)
+    : undefined
+  if (lastCharge) {
+    // A last-charge comparison can be accepted in the first plan if there are
+    // no currently actionable wonders and its reason explains the tradeoff.
+    const reason = lastCharge.reason ?? ''
+    const explained = allowExplainedTradeoff && !plan.active.length && !plan.choices.length && !plan.rush_now.length &&
+      /(?:无|暂无|没有|未解锁|未发现|缺少)[^，。；]{0,12}奇观|奇观[^，。；]{0,12}(?:无合法|不可建|未解锁|无落格)/.test(reason) &&
+      /粮|住房|人口|产能|生产|扩张|科技|补造|防御|安全/.test(reason)
+    if (!explained) reminders.push('改良将耗尽最后一次劳动力，请比较预留给奇观或补造工人的收益。')
+  }
   for (const step of steps) {
     if (step.action_code !== 'set_production' || step.parameters.item === 'UNIT_BUILDER') continue
     const options = plan.choices.filter(c => c.city_id === step.parameters.city_id && c.pair && c.percent >= 30)

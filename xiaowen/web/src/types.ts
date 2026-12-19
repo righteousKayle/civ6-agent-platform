@@ -45,7 +45,7 @@ export interface MatchConfig {
   intent_style: string
   style_tags: string[]
   hard_constraints: string[]
-  thinking_intensity: 'fast' | 'standard' | 'deep'
+  thinking_intensity: 'fast' | 'standard' | 'deep' | 'adaptive'
   thinking_scope: string[]
   action_mode: 'auto' | 'manual' | 'advise_only'
   enable_long_term_plan?: boolean
@@ -81,7 +81,7 @@ export interface MatchSummary {
   load_all_strategies?: boolean
   victory_goal?: string
   intent_style?: string
-  thinking_intensity?: 'fast' | 'standard' | 'deep'
+  thinking_intensity?: MatchConfig['thinking_intensity']
   action_mode?: 'auto' | 'manual' | 'advise_only'
   experiment_group?: string
   run_index?: number
@@ -278,6 +278,15 @@ export interface TurnPlan {
   next_step: string
 }
 
+export interface ModelRequestProfile {
+  callSite?: string
+  maxTokens: number
+  reasoningEffort?: 'off' | 'low' | 'high' | 'xhigh'
+  reasoningBudgetTokens?: number
+  thinkingIntensity?: string
+  adaptiveTier?: 'quiet' | 'routine' | 'continuation' | 'review' | 'important' | 'deep'
+}
+
 export interface ThinkingStep {
   id: string
   role: 'system' | 'thought' | 'tool_call' | 'strategy_match' | 'decision' | 'user' | 'assistant'
@@ -289,6 +298,7 @@ export interface ThinkingStep {
   status?: string
   summary?: string
   payload?: Record<string, unknown>
+  model_requests?: ModelRequestProfile[]
   strategy_id?: string
   strategy_title?: string
   verdict?: string
@@ -534,6 +544,8 @@ export interface LiveStreamSnapshot {
   reasoning: string
   content: string
   elapsedMs: number
+  totalElapsedMs?: number
+  modelRequest?: ModelRequestProfile
 }
 
 export interface StrategicMilestone {

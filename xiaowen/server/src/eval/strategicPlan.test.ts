@@ -14,12 +14,17 @@ import {
   applyPlanUpdatesToDoc,
   buildTurnStrategicContext,
   evaluateStrategicProgress,
+  generateStrategicPlan,
   parseStrategicPlanResponse,
+  sanitizeStrategicPlanForWorld,
   shouldRefreshStrategicPlan,
   type StrategicPlanDoc,
   type StrategicPlanRecord,
 } from '../agent/strategicPlanner.js'
-import { invokeLocalModelForTurn } from '../agent/turnAdvisor.js'
+import { invokeLocalModelForTurn, type TurnPlanningInput } from '../agent/turnAdvisor.js'
+import { turnPlanningEffort, verifiedDeferredBatch } from '../agent/planningEffort.js'
+import { describeModelRequest } from '../agent/llmClient.js'
+import { reviewedPlan } from '../learning/planning.js'
 import { memory } from '../learning/policy.js'
 
 function makeWorld(overrides: Partial<WorldState> = {}): WorldState {
@@ -116,6 +121,330 @@ function makeFrame(id: string, world: WorldState, extra: Partial<Frame> = {}): F
     ...extra,
   }
 }
+
+function adaptiveInput(world = makeWorld({ units: {}, blocker: 'NO_ENDTURN_BLOCKING' })): TurnPlanningInput {
+  return {
+    inspect: restoreInspect(world),
+    world,
+    units: [],
+    cities: [{ id: 1, name: '西安', production_item: 'BUILDING_GRANARY' }],
+    config: {
+      victory_goal: '科技胜利',
+      intent_style: '稳健发育',
+      hard_constraints: [],
+      thinking_intensity: 'adaptive',
+      thinking_scope: ['grand_strategy', 'tactical'],
+      action_mode: 'auto',
+    },
+    strategies: [{ id: 'defense', title: '补防御', trigger_condition: '缺守军', steps: ['补投石兵'] }],
+    learning: { memory: memory(world, [], '科技胜利'), lessons: [] },
+    knowledgeRetrieverFn: async () => ({ total_matched: 0, matched_titles: [] }),
+  }
+}
+
+test('adaptive planning consolidates small strategy catalogs while retaining optional actions and usage', async () => {
+  const input = adaptiveInput(makeWorld({
+    units: {},
+    blocker: 'NO_ENDTURN_BLOCKING',
+    purchaseOptions: { 1: [{ item: 'UNIT_SLINGER', currency: 'gold', cost: 140 }] },
+  }))
+  let calls = 0
+  const advice = await invokeLocalModelForTurn({
+    ...input,
+    completionFn: async (request) => {
+      calls++
+      assert.equal(request.callSite, 'turn_advisor')
+      assert.equal(request.reasoningBudgetTokens, 2048)
+      assert.equal(request.reasoningEffort, 'high')
+      assert.equal(request.adaptiveTier, 'routine')
+      const prompt = JSON.parse(request.messages[1].content)
+      assert.deepEqual(prompt.active_strategies, input.strategies)
+      assert.equal(prompt.can_end, true)
+      assert.equal(prompt.purchase_options['1'][0].item, 'UNIT_SLINGER')
+      assert.match(prompt.planning_focus, /可执行机会/)
+      return {
+        reasoning: '',
+        elapsed_ms: 10,
+        usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cached_tokens: 0, reasoning_tokens: 10, context_window: 4096 },
+        content: JSON.stringify({ steps: [
+          { action_code: 'purchase_item', parameters: { city_id: 1, item: 'UNIT_SLINGER', currency: 'gold' } },
+          { action_code: 'end_turn', parameters: {} },
+        ] }),
+      }
+    },
+  })
+  assert.equal(calls, 1)
+  assert.equal(advice.adaptive_tier, 'routine')
+  assert.equal(advice.strategy_selection?.mode, 'inline')
+  assert.equal(advice.context_usage?.calls, 1)
+  assert.deepEqual(advice.unit_final_actions.map((step) => step.action_code), ['purchase_item', 'end_turn'])
+})
+
+test('adaptive planning still selects from large strategy catalogs and retains lower-ranked choices', async () => {
+  const input = adaptiveInput()
+  input.strategies = Array.from({ length: 9 }, (_, i) => ({
+    id: `s${i}`, title: '策略', trigger_condition: '条件', steps: ['行动'],
+  }))
+  const sites: string[] = []
+  const advice = await invokeLocalModelForTurn({
+    ...input,
+    completionFn: async (request) => {
+      sites.push(request.callSite!)
+      const prompt = JSON.parse(request.messages[1].content)
+      if (request.callSite === 'strategy_selection') {
+        assert.equal(prompt.strategy_catalog.length, 9)
+        assert.equal(request.reasoningEffort, 'high')
+        assert.equal(request.reasoningBudgetTokens, 1024)
+        return { content: '{"strategy_ids":["s8"]}', reasoning: '', elapsed_ms: 2 }
+      }
+      assert.deepEqual(prompt.active_strategies.map((s: { id: string }) => s.id), ['s8'])
+      return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 10 }
+    },
+  })
+  assert.deepEqual(sites, ['strategy_selection', 'turn_advisor'])
+  assert.deepEqual(advice.strategy_selection, { ids: ['s8'], candidateCount: 9, mode: 'selected' })
+  assert.equal(advice.elapsed_ms, 12)
+  assert.equal(advice.strategy_selection_duration_ms, 2)
+})
+
+test('adaptive continuation requires every deferred step to have been confirmed and rechecks the fresh state', async () => {
+  const phase = { sameTurnPhases: 1, deferredEndTurn: true, pendingStepsCount: 2 }
+  const row = { status: 'confirmed', player_override_detected: false, action_code: 'move_unit' }
+  assert.equal(verifiedDeferredBatch(phase, [row, row]), true)
+  for (const executions of [
+    [row],
+    [row, { ...row, status: 'unverified' }],
+    [row, { ...row, status: 'blocked' }],
+    [row, { ...row, player_override_detected: true }],
+    [row, { ...row, action_code: 'end_turn' }],
+  ]) assert.equal(verifiedDeferredBatch(phase, executions), false)
+  assert.equal(verifiedDeferredBatch({ ...phase, deferredEndTurn: false }, [row, row]), false)
+
+  const input = adaptiveInput()
+  const executedSteps = [{ action_code: 'move_unit', parameters: { unit_id: 11, x: 5, y: 6 } }]
+  const context = {
+    phaseIndex: 2, maxPhases: 6, executedSteps, previousBatchVerified: true, previousContinuationNote: '检查建造者是否可改良',
+  }
+  const advice = await invokeLocalModelForTurn({
+    ...input,
+    sameTurnContext: context,
+    completionFn: async (request) => {
+      assert.equal(request.reasoningBudgetTokens, 1536)
+      assert.equal(request.reasoningEffort, 'high')
+      const prompt = JSON.parse(request.messages[1].content)
+      assert.deepEqual(prompt.same_turn_context.executed_steps, executedSteps)
+      assert.equal(prompt.same_turn_context.previous_continuation_note, context.previousContinuationNote)
+      assert.match(prompt.planning_focus, /前一批动作已核验/)
+      return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 1 }
+    },
+  })
+  assert.equal(advice.adaptive_tier, 'continuation')
+  assert.deepEqual(advice.unit_final_actions.map((step) => step.action_code), ['end_turn'])
+  const pending = { pending: false, important: false }
+  assert.equal(turnPlanningEffort({
+    ...input,
+    sameTurnContext: { ...context, previousBatchVerified: false },
+  }, pending).tier, 'deep')
+  assert.equal(turnPlanningEffort({
+    ...input,
+    sameTurnContext: context,
+    inspect: { ...input.inspect, visible_hostiles: [{ x: 5, y: 6 }] },
+  }, pending).tier, 'deep')
+})
+
+test('adaptive effort increases for mandatory or important choices and restores deep reasoning on uncertainty', async () => {
+  const input = adaptiveInput()
+  const opportunities = { pending: false, important: false }
+  assert.equal(turnPlanningEffort({
+    ...input, config: { ...input.config, thinking_intensity: '' },
+  }, opportunities).tier, 'quiet')
+  assert.equal(turnPlanningEffort(input, { ...opportunities, pending: true }).tier, 'routine')
+  const freeCity = {
+    player_id: 62, name: '自由城市', category: 'minor', envoys_sent: 0, is_suzerain: false,
+    at_war: true, civ_type: 'CIVILIZATION_FREE_CITIES',
+  }
+  assert.equal(turnPlanningEffort({
+    ...input, inspect: { ...input.inspect, city_states: [freeCity] },
+  }, opportunities).tier, 'quiet')
+  assert.equal(turnPlanningEffort({
+    ...input, inspect: { ...input.inspect, city_states: [{ ...freeCity, player_id: 10, civ_type: 'CIVILIZATION_GENEVA' }] },
+  }, opportunities).tier, 'deep')
+  assert.equal(turnPlanningEffort(input, { ...opportunities, important: true }).profile.reasoningBudgetTokens, 4096)
+  assert.equal(turnPlanningEffort(input, { ...opportunities, complex: true }).profile.reasoningBudgetTokens, 8192)
+  assert.equal(turnPlanningEffort({
+    ...input, inspect: { ...input.inspect, blocker: 'ENDTURN_BLOCKING_RESEARCH' },
+  }, opportunities).tier, 'routine')
+  for (const changed of [
+    { forceFullReview: true },
+    { userInstruction: '重新分析' },
+    { riskFeedback: ['保护建造者'] },
+    { blockedActions: [{ action_code: 'move_unit' }] },
+    { inspect: { ...input.inspect, combat_observed: false } },
+    { inspect: { ...input.inspect, met_civs: [{ ...input.inspect.met_civs![0], at_war: true }] } },
+  ]) {
+    assert.equal(turnPlanningEffort({ ...input, ...changed }, opportunities).profile.reasoningEffort, 'xhigh')
+  }
+  for (const [thinking_intensity, budget] of [['fast', 16384], ['standard', 32768], ['deep', 49152]] as const) {
+    const effort = turnPlanningEffort({ ...input, config: { ...input.config, thinking_intensity } }, opportunities)
+    assert.equal(effort.tier, undefined)
+    assert.equal(effort.profile.reasoningBudgetTokens, budget)
+  }
+  const budgets: number[] = []
+  const tiers: Array<string | undefined> = []
+  const advice = await invokeLocalModelForTurn({
+    ...input,
+    completionFn: async (request) => {
+      budgets.push(request.reasoningBudgetTokens!)
+      tiers.push(request.adaptiveTier)
+      return { content: budgets.length === 1 ? '' : '{"steps":[]}', reasoning: '', elapsed_ms: 10 }
+    },
+  })
+  assert.deepEqual(budgets, [1024, 49152])
+  assert.deepEqual(tiers, ['quiet', 'deep'])
+  assert.equal(advice.adaptive_tier, 'deep')
+  assert.equal(advice.parse_failed, false)
+  assert.equal(advice.elapsed_ms, 20)
+})
+
+test('request profile exposes the exact output limit and only the reasoning budget sent to the provider', () => {
+  const params = {
+    callSite: 'turn_advisor',
+    maxTokens: 32768,
+    reasoningBudgetTokens: 4096,
+    reasoningEffort: 'low' as const,
+    thinkingIntensity: 'adaptive',
+    adaptiveTier: 'continuation' as const,
+  }
+  assert.deepEqual(describeModelRequest(params, true), params)
+  const { reasoningBudgetTokens: _, ...withoutBudget } = params
+  assert.deepEqual(describeModelRequest(params, false), withoutBudget)
+})
+
+test('passive resource shortages do not raise effort, but an affordable conflicting decision does', () => {
+  const base = makeWorld()
+  const w = makeWorld({
+    turn: 7, units: {}, blocker: 'NO_ENDTURN_BLOCKING', metCivs: [],
+    economy: { ...base.economy!, gold: 42, iron: 0, iron_per_turn: 0 },
+    cityStates: [
+      { player_id: 62, name: '自由城市', category: 'minor', civ_type: 'CIVILIZATION_FREE_CITIES', envoys_sent: 0, is_suzerain: false, at_war: true },
+      { player_id: 10, name: '日内瓦', category: 'minor', envoys_sent: 0, is_suzerain: false, at_war: false },
+    ],
+  })
+  const doc: StrategicPlanDoc = {
+    phase_name: '扩张', horizon_turns: [2, 35], grand_thesis: '发展首都',
+    milestones: [
+      { id: 'city', title: '新城', due_turn: 35, status: 'active', metric_check: { kind: 'cities', target: 2 } },
+      { id: 'invalid-wonder', title: '长城奇观', due_turn: 30, status: 'active', metric_check: { kind: 'wonder', target: 1 } },
+      { id: 'improvement', title: '长城', due_turn: 35, status: 'active', metric_check: { kind: 'wonder', target: 'IMPROVEMENT_GREAT_WALL' } },
+      { id: 'granary', title: '粮仓奇观', due_turn: 35, status: 'active', metric_check: { kind: 'wonder', target: 'BUILDING_GRANARY' } },
+      { id: 'pyramids', title: '金字塔', due_turn: 35, status: 'active', metric_check: { kind: 'wonder', target: 'BUILDING_PYRAMIDS' } },
+    ],
+    tech_focus: [{ code: 'TECH_WRITING', reason: '学院', eureka_plan: '结识自由城市' }],
+    civic_focus: [],
+    city_roles: [{ city_id: 999, city_name: '不存在的城', role: '错误', next_projects: [] }],
+    diplomacy_stance: [
+      { target_player: 62, civ_name: '自由城市', stance: 'peace_trade', note: '派代表团' },
+      { target_player: 10, civ_name: '日内瓦', stance: 'peace_trade', note: '维持城邦关系' },
+    ],
+    resource_reservations: [
+      { id: 'gold', resource: 'gold', amount: 60, purpose: '备用金', until_turn: 40 },
+      { id: 'iron', resource: 'iron', amount: 30, purpose: '尚不可获得的铁', until_turn: 12 },
+    ],
+    revision_reason: '开局',
+  }
+  const validated = sanitizeStrategicPlanForWorld(doc, w, new Set(['BUILDING_GRANARY']), new Set(['BUILDING_PYRAMIDS']))
+  assert.deepEqual(validated.milestones.map((m) => m.id), ['city', 'pyramids'])
+  assert.deepEqual(validated.diplomacy_stance.map((d) => d.target_player), [10])
+  assert.deepEqual(validated.resource_reservations.map((r) => r.id), ['gold'])
+  assert.equal(validated.tech_focus[0].eureka_plan, undefined)
+  assert.equal(validated.city_roles.length, 0)
+
+  // Even a pre-existing unvalidated reservation may not cause a high-cost
+  // plan just because the empire has yet to accumulate its target stock.
+  const progress = evaluateStrategicProgress(w, doc, { crisis: false }).progress
+  const record: StrategicPlanRecord = {
+    id: 's', match_id: 'm', session: w.session, player: w.player, ruleset: w.ruleset,
+    turn_number: 2, version: 1, trigger_reason: 'initial', victory_goal: '科技胜利',
+    locked_by_user: false, plan_json: doc, progress_json: progress, created_at: '',
+  }
+  const input = { ...adaptiveInput(w), strategicPlan: buildTurnStrategicContext(record, progress) }
+  assert.equal(turnPlanningEffort(input, { pending: false, important: false }).tier, 'quiet')
+  assert.equal(turnPlanningEffort(input, { pending: true, important: false }).tier, 'routine')
+  assert.equal(turnPlanningEffort({
+    ...input,
+    inspect: { ...input.inspect, purchase_options: { 1: [{ item: 'UNIT_SLINGER', currency: 'gold', cost: 40 }] } },
+  }, { pending: true, important: false }).tier, 'important')
+})
+
+test('soft last-charge feedback reviews the existing plan at a bounded budget and keeps it if the review fails', async () => {
+  const w = makeWorld({
+    units: { 11: { id: 11, type: 'UNIT_BUILDER', x: 5, y: 6, moves: 2, damage: 0, activity: -1 } },
+    matchMeta: { leader_type: 'LEADER_QIN' }, research: 'TECH_MASONRY',
+    blocker: 'ENDTURN_BLOCKING_UNITS',
+    builderTasks: [{ unit_id: 11, x: 5, y: 6, charges: 1, can_build_here: ['IMPROVEMENT_FARM'], nearby_targets: [] }],
+  })
+  const input = adaptiveInput(w)
+  input.units = [{ id: 11, name: '工人', type: '建造者', raw_type: 'UNIT_BUILDER', x: 5, y: 6, mp: 2, hp: 100 }]
+  const requests: Array<[string | undefined, number | undefined]> = []
+  const response = JSON.stringify({ steps: [
+    { action_code: 'build_improvement', unit_id: 11, parameters: { unit_id: 11, item: 'IMPROVEMENT_FARM' }, reason: '补粮' },
+    { action_code: 'end_turn', parameters: {} },
+  ] })
+  const result = await reviewedPlan(w, {
+    ...input, learning: input.learning!,
+    completionFn: async (request) => {
+      requests.push([request.adaptiveTier, request.reasoningBudgetTokens])
+      const prompt = JSON.parse(request.messages[1].content)
+      if (requests.length === 2) {
+        assert.ok(prompt.risk_feedback.length)
+        assert.equal(prompt.advisory_review.unit_final_actions[0].action_code, 'build_improvement')
+      }
+      return { content: requests.length === 1 ? response : '', reasoning: '', elapsed_ms: 1 }
+    },
+  })
+  assert.deepEqual(requests, [['routine', 2048], ['review', 2048]])
+  assert.equal(result.advice.parse_failed, false)
+  assert.equal(result.advice.unit_final_actions[0].action_code, 'build_improvement')
+  assert.ok(result.feedback.some((message) => message.includes('保留初版')))
+})
+
+test('adaptive strategic refresh keeps event-triggered planning deep and backs off to full budget on malformed output', async () => {
+  const world = makeWorld()
+  const args = {
+    adaptive: true,
+    world,
+    inspect: restoreInspect(world),
+    triggerDetail: '测试',
+    config: { victory_goal: '科技胜利', intent_style: '', hard_constraints: [] },
+    previousPlan: null,
+    previousProgress: null,
+  }
+  const response = '{"phase_name":"铺城","grand_thesis":"优先发展科技"}'
+  for (const [reason, budget] of [['initial', 8192], ['periodic', 4096], ['city_change', 32768], ['user_edit', 32768]] as const) {
+    const plan = await generateStrategicPlan({
+      ...args,
+      triggerReason: reason,
+      completionFn: async (request) => {
+        assert.equal(request.reasoningBudgetTokens, budget)
+        if (reason === 'periodic') assert.match(request.messages[0].content, /上一版以来的变化/)
+        return { content: response, reasoning: '', elapsed_ms: 1 }
+      },
+    })
+    assert.ok(plan.doc)
+  }
+  const budgets: number[] = []
+  const plan = await generateStrategicPlan({
+    ...args,
+    triggerReason: 'periodic',
+    completionFn: async (request) => {
+      budgets.push(request.reasoningBudgetTokens!)
+      return { content: budgets.length === 1 ? '' : response, reasoning: '', elapsed_ms: 1 }
+    },
+  })
+  assert.ok(plan.doc)
+  assert.deepEqual(budgets, [4096, 32768])
+  assert.equal(plan.elapsedMs, 2)
+})
 
 test('reconcileCommitments feeds back active promises, detects stale targets, isolates branches, and tracks four-state monitoring', () => {
   const cCampus = parseCommitments(
@@ -452,6 +781,20 @@ test('shouldRefreshStrategicPlan triggers on structural changes, 15T cadence, an
     }).reason,
     'periodic',
   )
+  assert.equal(shouldRefreshStrategicPlan({
+    world: makeWorld({ turn: 35 }),
+    latestPlan: baseRecord,
+    progress: baseRecord.progress_json as never,
+    victoryGoal: '科技胜利',
+    adaptive: true,
+  }).shouldRefresh, false)
+  assert.equal(shouldRefreshStrategicPlan({
+    world: makeWorld({ turn: 45 }),
+    latestPlan: baseRecord,
+    progress: baseRecord.progress_json as never,
+    victoryGoal: '科技胜利',
+    adaptive: true,
+  }).reason, 'periodic')
 
   // Locked plan suppresses automatic refresh (including periodic/war), but honors manual force
   assert.equal(

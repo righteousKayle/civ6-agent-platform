@@ -8,13 +8,21 @@ const skillPath = new URL('../../skills/select-turn-strategies/SKILL.md', import
 export interface StrategySelection {
   ids: string[]
   candidateCount: number
-  mode: 'selected' | 'fallback'
+  mode: 'selected' | 'fallback' | 'inline'
+}
+
+export function inlineTurnStrategies(strategies: TurnPlanningInput['strategies']): StrategySelection | undefined {
+  // Expand every candidate only when the complete list fits a small prompt.
+  if (!strategies.length || strategies.length > Math.min(CONFIG.turnStrategyLimit, 8)) return
+  if (JSON.stringify(strategies).length > 3072) return
+  return { ids: strategies.map((s) => s.id), candidateCount: strategies.length, mode: 'inline' }
 }
 
 export async function chooseTurnStrategies(
   strategies: TurnPlanningInput['strategies'],
   situation: Record<string, unknown>,
   complete: typeof streamLocalChatCompletion,
+  options: { compact?: boolean; matchId?: string } = {},
 ) {
   const maxStrategies = CONFIG.turnStrategyLimit
   const candidateCount = strategies.length
@@ -40,11 +48,12 @@ export async function chooseTurnStrategies(
           }),
         },
       ],
-      maxTokens: 32768,
+      maxTokens: options.compact ? 8192 : 32768,
       temperature: 0.2,
       reasoningEffort: 'high',
-      reasoningBudgetTokens: 16384,
+      reasoningBudgetTokens: options.compact ? 1024 : 16384,
       callSite: 'strategy_selection',
+      matchId: options.matchId,
       turnNumber: typeof situation.turn === 'number' ? situation.turn : undefined,
     })
     const requested = extractJsonObject(result.content)?.strategy_ids

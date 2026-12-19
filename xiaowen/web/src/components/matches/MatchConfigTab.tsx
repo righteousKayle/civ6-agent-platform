@@ -225,7 +225,7 @@ export function MatchConfigTab({ config, strategies, modelPreset, onSave, confir
 
             <div className="mt-4">
               <div className="mb-2 text-[12px] text-muted">思考强度</div>
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
                 {THINKING_INTENSITIES.map((item) => {
                   const active = draft.thinking_intensity === item.id
                   return (

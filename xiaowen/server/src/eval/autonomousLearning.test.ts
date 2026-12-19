@@ -1805,6 +1805,10 @@ test('stage macro audit checkpoint scheduler, digest builder, and small-model au
     { checkpointTurn: 30, isFinal: false, marker: 'CP30' },
   )
   assert.deepEqual(
+    findDueMacroCheckpoint({ currentTurn: 45, speedFactor: 1, frameCount: 45, auditedCheckpoints: new Set() }),
+    { checkpointTurn: 15, isFinal: false, marker: 'CP15' },
+  )
+  assert.deepEqual(
     findDueMacroCheckpoint({ currentTurn: 42, speedFactor: 1, frameCount: 10, finished: true, auditedCheckpoints: new Set(['CP15']) }),
     { checkpointTurn: 42, isFinal: true, marker: 'CP_END' },
   )
@@ -1820,7 +1824,7 @@ test('stage macro audit checkpoint scheduler, digest builder, and small-model au
   )
 
   const digest = buildMacroAuditDigest({
-    matchFrames: stageFrames,
+    matchFrames: [...stageFrames, makeFrame('future', makeWorld({ turn: 30 }))],
     victoryGoal: '科技胜利',
     checkpointTurn: 25,
     marker: 'CP25',

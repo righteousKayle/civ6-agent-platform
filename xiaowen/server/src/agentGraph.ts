@@ -7,6 +7,7 @@ import { risks, VERSION } from './learning/policy.js'
 import { recordLessonApplications } from './learning/lifecycle.js'
 import {
   registerLiveBusyChecker,
+  registerLiveRunChecker,
   registerTurnUpdatedNotifier,
   runPendingStageMacroAuditIfDue,
   scheduleAutonomousLearning,
@@ -30,12 +31,14 @@ import {
   generateStrategicPlan,
   getLatestStrategicPlan,
   saveStrategicPlanVersion,
+  sanitizeStrategicPlanForWorld,
   shouldRefreshStrategicPlan,
   updateStrategicPlanInPlace,
   type StrategicPlanRecord,
   type StrategicProgressSnapshot,
 } from './agent/strategicPlanner.js'
-import { mergeTurnContextUsage, type TurnContextUsage } from './agent/llmClient.js'
+import { describeModelRequest, mergeTurnContextUsage, streamLocalChatCompletion, type ModelRequestProfile, type TurnContextUsage } from './agent/llmClient.js'
+import { ADAPTIVE_POLICY_VERSION, DEFAULT_THINKING_INTENSITY, verifiedDeferredBatch } from './agent/planningEffort.js'
 import { frames } from './learning/review.js'
 import { defender } from './learning/policy.js'
 import { executeVerifiedAction, extractPlannedBaseline } from './execution/executor.js'
@@ -128,12 +131,15 @@ export interface LiveStreamSnapshot {
   reasoning: string
   content: string
   elapsedMs: number
+  totalElapsedMs?: number
+  modelRequest?: ModelRequestProfile
 }
 
 const runtimeMap = new Map<string, AgentRuntimeStatus>()
 registerLiveBusyChecker(() =>
   Array.from(runtimeMap.values()).some((s) => s.running && s.phase === 'thinking'),
 )
+registerLiveRunChecker(() => Array.from(runtimeMap.values()).some((s) => s.running))
 registerTurnUpdatedNotifier((matchId, turnNumber) => {
   broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
 })
@@ -176,6 +182,50 @@ export function broadcastMatchEvent(matchId: string, event: string, data: unknow
 export function updateLiveStream(matchId: string, snap: LiveStreamSnapshot): void {
   streamBuffers.set(matchId, snap)
   broadcastMatchEvent(matchId, 'stream', snap)
+}
+
+export function createLiveCompletionReporter(
+  matchId: string,
+  turnNumber: number,
+  kind: LiveStreamSnapshot['kind'],
+  thinkingIntensity?: string,
+) {
+  const requests: ModelRequestProfile[] = []
+  let completedElapsedMs = 0
+  const completionFn: typeof streamLocalChatCompletion = async (args) => {
+    const modelRequest = describeModelRequest({ ...args, thinkingIntensity })
+    requests.push(modelRequest)
+    const elapsedBeforeRequest = completedElapsedMs
+    const startedAt = Date.now()
+    const publish = (reasoning: string, content: string, elapsedMs: number) => {
+      updateLiveStream(matchId, {
+        active: true, kind, turnNumber, reasoning, content, elapsedMs,
+        totalElapsedMs: elapsedBeforeRequest + elapsedMs, modelRequest,
+      })
+    }
+    publish('', '', 0)
+    let lastEmitAt = 0
+    try {
+      const result = await streamLocalChatCompletion({
+        ...args,
+        matchId: args.matchId ?? matchId,
+        onDelta: (ev) => {
+          args.onDelta?.(ev)
+          const now = Date.now()
+          if (now - lastEmitAt >= 80) {
+            lastEmitAt = now
+            publish(ev.reasoningTotal, ev.contentTotal, ev.elapsedMs)
+          }
+        },
+      })
+      completedElapsedMs += result.elapsed_ms
+      return result
+    } catch (err) {
+      completedElapsedMs += Date.now() - startedAt
+      throw err
+    }
+  }
+  return { requests, completionFn, get elapsedMs() { return completedElapsedMs } }
 }
 
 export function clearLiveStream(matchId: string, turnNumber: number): void {
@@ -280,7 +330,7 @@ async function loadMatchConfig(matchId: string) {
     auto_stop_turn: cfg?.auto_stop_turn ?? null,
     style_tags: cfg?.style_tags ?? [],
     hard_constraints: cfg?.hard_constraints ?? [],
-    thinking_intensity: cfg?.thinking_intensity || 'standard',
+    thinking_intensity: cfg?.thinking_intensity || DEFAULT_THINKING_INTENSITY,
     thinking_scope: cfg?.thinking_scope ?? ['tactical', 'economy', 'diplomacy', 'grand_strategy'],
     action_mode: (cfg?.action_mode || 'manual') as 'auto' | 'manual' | 'advise_only',
     enable_long_term_plan: cfg?.enable_long_term_plan ?? true,
@@ -741,10 +791,9 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   const payload = buildTurnPayloadFromLive(gameState, inspect)
   const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
 
-  // Stage checkpoint macro audit: pause before turn planning every 15T (standard speed) up to T150
-  // (scaled by game speed) and wait for the single-concurrency local small model to complete
-  // the opportunity-cost audit so fresh macro lessons apply immediately on this turn.
-  if (!userInstruction && !pauseFlags.has(matchId)) {
+  // Adaptive runs defer candidate-generating stage audits to the idle worker;
+  // the other modes preserve their existing synchronous checkpoint behavior.
+  if (cfg.thinking_intensity !== 'adaptive' && !userInstruction && !pauseFlags.has(matchId)) {
     await runPendingStageMacroAuditIfDue(matchId, {
       currentWorld: world,
       victoryGoal: cfg.victory_goal,
@@ -782,6 +831,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       )
     : [])
   const strategyCandidates = selectStrategies(allStrategies, world, learning.memory)
+  const modelReporter = createLiveCompletionReporter(matchId, payload.turnNumber, 'plan', cfg.thinking_intensity)
 
   // L1 Persistent Strategic Plan: deterministic progress sync + event/periodic refresh
   let strategicPlanRecord: StrategicPlanRecord | null = null
@@ -820,8 +870,12 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     )
     const requestedByModel = Boolean(lastPlanReqRow?.req)
 
+    const previousStrategicPlan = strategicPlanRecord
     if (strategicPlanRecord) {
-      const evaluated = evaluateStrategicProgress(world, strategicPlanRecord.plan_json, {
+      const document = cfg.thinking_intensity === 'adaptive' && !strategicPlanRecord.locked_by_user
+        ? sanitizeStrategicPlanForWorld(strategicPlanRecord.plan_json, world)
+        : strategicPlanRecord.plan_json
+      const evaluated = evaluateStrategicProgress(world, document, {
         victoryGoal: cfg.victory_goal,
         crisis: isCrisis,
         pantheonChosen: learning.memory.pantheonChosen,
@@ -837,13 +891,17 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
 
     const triggerCheck = shouldRefreshStrategicPlan({
       world,
-      latestPlan: strategicPlanRecord,
+      latestPlan: previousStrategicPlan,
       progress: strategicProgress,
       victoryGoal: cfg.victory_goal,
       requestedByModel,
+      adaptive: cfg.thinking_intensity === 'adaptive',
     })
 
-    if (triggerCheck.shouldRefresh && triggerCheck.reason && !pauseFlags.has(matchId) && state.sameTurnPhases === 0) {
+    const structuralRefresh = triggerCheck.reason === 'war_peace' || triggerCheck.reason === 'city_change' ||
+      triggerCheck.reason === 'era_change' || triggerCheck.reason === 'user_edit'
+    if (triggerCheck.shouldRefresh && triggerCheck.reason && !pauseFlags.has(matchId) &&
+      (state.sameTurnPhases === 0 || (cfg.thinking_intensity === 'adaptive' && structuralRefresh))) {
       updateRuntime(matchId, {
         running: true,
         phase: 'thinking',
@@ -859,6 +917,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
           inspect,
           triggerReason: triggerCheck.reason,
           triggerDetail: triggerCheck.detail,
+          adaptive: cfg.thinking_intensity === 'adaptive' && !isCrisis &&
+            !learning.memory.recentlyThreatened && state.nextRoute !== 'rethink',
           config: {
             victory_goal: cfg.victory_goal,
             intent_style: cfg.intent_style,
@@ -869,6 +929,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
           commitments: learning.commitments,
           sites: learning.sites,
           userNote: userInstruction || undefined,
+          completionFn: modelReporter.completionFn,
         })
         strategicRefreshUsage = generated.usage
         if (generated.doc) {
@@ -926,8 +987,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
           failed: true,
           error: err instanceof Error ? err.message : String(err),
         }
+      } finally {
+        clearLiveStream(matchId, payload.turnNumber)
       }
-    } else if (strategicPlanRecord && strategicProgress) {
+    } else if (strategicPlanRecord && strategicProgress && !triggerCheck.shouldRefresh) {
       await updateStrategicPlanInPlace(strategicPlanRecord.id, {
         plan: strategicPlanRecord.plan_json,
         progress: strategicProgress,
@@ -946,9 +1009,9 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     reasoning: '',
     content: '',
     elapsedMs: 0,
+    totalElapsedMs: modelReporter.elapsedMs,
   })
 
-  let lastEmitAt = 0
   let advice
   let feedback: string[] = []
   try {
@@ -1004,22 +1067,33 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       currency: typeof b.parameters_json?.currency === 'string' ? b.parameters_json.currency : undefined,
       detail: b.submit_detail || undefined,
     }))
-    const confirmedRows = await queryAll<{
+    const adaptive = cfg.thinking_intensity === 'adaptive'
+    const executionRows = await queryAll<{
+      plan_id: string | null
       action_code: string
       parameters_json: Record<string, unknown>
       verification_summary: string
+      status: string
+      player_override_detected: boolean
     }>(
-      `SELECT action_code, parameters_json, verification_summary
+      `SELECT plan_id, action_code, parameters_json, verification_summary, status, player_override_detected
        FROM action_executions
        WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
-         AND status = 'confirmed'
+         AND ($4::boolean OR status = 'confirmed')
        ORDER BY created_at ASC`,
-      [matchId, world.session, world.turn]
+      [matchId, world.session, world.turn, adaptive]
     )
+    const confirmedRows = executionRows.filter((row) => row.status === 'confirmed')
+    const previousBatch = adaptive && state.planId
+      ? executionRows.filter((row) => row.plan_id === state.planId)
+      : []
+    // A cheaper continuation requires an intentionally deferred batch whose
+    // every step was verified. Interrupted batches need a full review.
+    const previousBatchVerified = verifiedDeferredBatch(state, previousBatch)
     const effectiveTurnUserInstruction = userInstruction || state.turnUserInstruction || ''
     const phaseIndex = state.sameTurnPhases + 1
     const sameTurnContext =
-      state.sameTurnPhases > 0 || confirmedRows.length > 0 || Boolean(state.turnContinuationNote)
+      state.sameTurnPhases > 0 || executionRows.length > 0 || Boolean(state.turnContinuationNote)
         ? {
             phaseIndex,
             maxPhases: MAX_SAME_TURN_PHASES,
@@ -1030,6 +1104,15 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
             })),
             previousContinuationNote: state.turnContinuationNote || undefined,
             turnUserInstruction: effectiveTurnUserInstruction || undefined,
+            ...(adaptive ? {
+              previousBatchVerified,
+              unconfirmedSteps: executionRows.filter((row) => row.status !== 'confirmed').map((row) => ({
+                action_code: row.action_code,
+                parameters: row.parameters_json || {},
+                summary: row.verification_summary || undefined,
+                status: row.status,
+              })),
+            } : {}),
           }
         : undefined
     const result = await reviewedPlan(
@@ -1047,23 +1130,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
         config: cfg,
         strategies: strategyCandidates,
         strategicPlan: strategicContextForTurn,
+        forceFullReview: state.nextRoute === 'rethink',
         userInstruction: userInstruction || undefined,
         sameTurnContext,
-        onDelta: (ev) => {
-          const now = Date.now()
-          // Throttle SSE broadcast to ~12fps so browser renders smoothly without flooding
-          if (now - lastEmitAt >= 80) {
-            lastEmitAt = now
-            updateLiveStream(matchId, {
-              active: true,
-              kind: 'plan',
-              turnNumber: payload.turnNumber,
-              reasoning: ev.reasoningTotal,
-              content: ev.contentTotal,
-              elapsedMs: ev.elapsedMs,
-            })
-          }
-        },
+        completionFn: modelReporter.completionFn,
       },
       () => pauseFlags.has(matchId)
     )
@@ -1124,7 +1194,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       const guardCount = Object.values(world.units || {}).filter(defender).length
       const isCrisis =
         learning.memory.atRisk.length > 0 || (learning.memory.recentlyThreatened && guardCount <= 1)
-      const reEvaluated = evaluateStrategicProgress(world, applied.doc, {
+      const document = cfg.thinking_intensity === 'adaptive' && !strategicPlanRecord.locked_by_user
+        ? sanitizeStrategicPlanForWorld(applied.doc, world)
+        : applied.doc
+      const reEvaluated = evaluateStrategicProgress(world, document, {
         victoryGoal: cfg.victory_goal,
         crisis: isCrisis,
         pantheonChosen: learning.memory.pantheonChosen,
@@ -1168,6 +1241,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     appliedLessons: reportedLessonIds,
     strategies: strategyIds,
     strategy_selection: advice.strategy_selection ?? null,
+    strategySelectionDurationMs: advice.strategy_selection_duration_ms ?? 0,
+    adaptiveTier: advice.adaptive_tier ?? null,
+    adaptivePolicyVersion: cfg.thinking_intensity === 'adaptive' ? ADAPTIVE_POLICY_VERSION : null,
+    modelRequests: modelReporter.requests,
     duration: revisionDurationMs,
     strategicRefreshDurationMs: strategicRefreshNote?.elapsedMs ?? 0,
     context_usage: combinedContextUsage || null,
@@ -1282,6 +1359,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       summary: strategicRefreshNote.failed
         ? `本局长期战略刷新未成功（${(strategicRefreshNote.elapsedMs / 1000).toFixed(1)}s）：${strategicRefreshNote.error || strategicRefreshNote.detail}`
         : `已更新本局长期战略 v${strategicRefreshNote.version}（${strategicRefreshNote.phaseName} · ${(strategicRefreshNote.elapsedMs / 1000).toFixed(1)}s）— ${strategicRefreshNote.detail}`,
+      model_requests: modelReporter.requests.filter((r) => r.callSite?.startsWith('strategic_plan')),
       payload: {
         ...strategicRefreshNote,
         plan: strategicPlanRecord?.plan_json ?? null,
@@ -1336,25 +1414,38 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   if (advice.strategy_selection) {
     const { candidateCount, mode } = advice.strategy_selection
     const titles = matchedStrategies.map((s) => s.title)
-    const selectionLabel = mode === 'fallback' ? '选择失败，按优先级展开' : '展开'
+    const selectionLabel = mode === 'inline' ? '合并到回合推演，展开' :
+      mode === 'fallback' ? '选择失败，按优先级展开' : '展开'
     chain.push({
       id: 'strat-' + planId,
       role: 'tool_call',
       tool_name: 'select_turn_strategies',
       status: mode === 'fallback' ? 'warning' : 'ok',
       summary: `${candidateCount} 条候选策略 · ${selectionLabel} ${titles.length} 条${titles.length ? ' · ' + titles.join('、') : ''}`,
-      payload: { ...advice.strategy_selection, titles },
+      model_requests: modelReporter.requests.filter((r) => r.callSite === 'strategy_selection'),
+      payload: { ...advice.strategy_selection, titles, elapsedMs: advice.strategy_selection_duration_ms ?? 0 },
     })
   }
 
+  const thinkingLabel = advice.adaptive_tier
+    ? {
+        quiet: '自适应 · 常规收尾',
+        routine: '自适应 · 常规推演',
+        continuation: '自适应 · 同回合续步',
+        review: '自适应 · 局部复核',
+        important: '自适应 · 重要决策',
+        deep: '自适应 · 深度推演',
+      }[advice.adaptive_tier]
+    : '深度推演'
   chain.push({
     id: `thought-${Date.now()}`,
     role: 'thought',
     title: userInstruction
       ? `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 结合指令重新推演 (Rev #${revision})`
-      : `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 小文（${CONFIG.modelPreset}）深度推演 (Rev #${revision})`,
+      : `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 小文（${CONFIG.modelPreset}）${thinkingLabel} (Rev #${revision})`,
     duration_ms: advice.elapsed_ms,
     content: advice.thought_process,
+    model_requests: modelReporter.requests.filter((r) => r.callSite?.startsWith('turn_advisor')),
   })
 
   if (combinedContextUsage?.truncated_calls && combinedContextUsage.truncated_calls > 0) {
@@ -1400,6 +1491,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       matched_lessons: matchedLessons,
       strategy_candidate_count: advice.strategy_selection?.candidateCount ?? strategyCandidates.length,
       strategy_mode: advice.strategy_selection?.mode ?? null,
+      adaptive_tier: advice.adaptive_tier ?? null,
       defer_end_turn: Boolean(advice.defer_end_turn),
       continuation_note: advice.continuation_note || null,
       phase_index: phaseIndexForDisplay,

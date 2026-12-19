@@ -575,6 +575,7 @@ export interface AutonomousWorkerStatus {
 }
 
 let liveBusyCheck: () => boolean = () => false
+let liveRunCheck: () => boolean = () => false
 let turnUpdatedNotifier: (matchId: string, turnNumber: number) => void = () => {}
 let workerRunning = false
 let pendingMatchIds = new Set<string>()
@@ -589,6 +590,10 @@ let workerStatus: AutonomousWorkerStatus = {
 
 export function registerLiveBusyChecker(fn: () => boolean): void {
   liveBusyCheck = fn
+}
+
+export function registerLiveRunChecker(fn: () => boolean): void {
+  liveRunCheck = fn
 }
 
 export function registerTurnUpdatedNotifier(fn: (matchId: string, turnNumber: number) => void): void {
@@ -640,14 +645,8 @@ async function appendMacroAuditReceiptToTurnChain(
   turnNumber: number,
   audit: StageMacroAuditResult,
 ): Promise<void> {
-  const row = await queryOne<{ thinking_chain_json: Array<Record<string, unknown>> }>(
-    `SELECT thinking_chain_json FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
-    [matchId, turnNumber],
-  )
-  if (!row) return
-  const chain = Array.isArray(row.thinking_chain_json) ? [...row.thinking_chain_json] : []
   const titles = audit.createdOrUpdated.map((l) => `「${l.title}」`).join('、')
-  chain.push({
+  const entry = {
     id: `macro-audit-${audit.marker}-${Date.now()}`,
     role: 'tool_call',
     tool_name: 'stage_macro_audit',
@@ -670,20 +669,20 @@ async function appendMacroAuditReceiptToTurnChain(
         advice: l.advice,
       })),
     },
-  })
-  await pool.query(
-    `UPDATE match_turns SET thinking_chain_json = $3::jsonb WHERE match_id = $1 AND turn_number = $2`,
-    [matchId, turnNumber, JSON.stringify(chain)],
+  }
+  const result = await pool.query(
+    `UPDATE match_turns SET thinking_chain_json = thinking_chain_json || $3::jsonb
+     WHERE match_id = $1 AND turn_number = $2`,
+    [matchId, turnNumber, JSON.stringify([entry])],
   )
-  turnUpdatedNotifier(matchId, turnNumber)
+  if (result.rowCount) turnUpdatedNotifier(matchId, turnNumber)
 }
 
 const activeMacroAudits = new Set<string>()
 
 /**
- * Synchronously checks and runs a stage macro audit at checkpoint turns (e.g., every 15T up to T150
- * scaled by game speed, or match end). Designed to be awaited right inside the live agent loop so
- * single-concurrency local small models trigger macro audits deterministically without contention.
+ * Checks and runs a due stage audit. The idle worker can catch up previously
+ * deferred checkpoints, while non-adaptive runs may still await it inline.
  */
 export async function runPendingStageMacroAuditIfDue(
   matchId: string,
@@ -712,7 +711,7 @@ export async function runPendingStageMacroAuditIfDue(
     if (!preDue) return null
   }
 
-  const rows = options.preloadedFrames ?? (await frames(matchId))
+  const rows = options.preloadedFrames ?? (options.currentWorld ? await frames(matchId) : await evaluationFrames(matchId))
   const latestWorld = options.currentWorld ?? rows.at(-1)?.world
   if (!latestWorld) return null
 
@@ -751,6 +750,14 @@ export async function runPendingStageMacroAuditIfDue(
         auditedCheckpoints: audited,
       })
   if (!due) return null
+  // When the idle worker catches up a missed checkpoint, keep its input and
+  // receipt anchored to that checkpoint rather than letting future turns leak in.
+  const checkpointFrames = matchFrames.filter((f) =>
+    f.world.session === latestWorld.session && f.world.player === latestWorld.player &&
+    f.world.host === latestWorld.host && f.world.ruleset === latestWorld.ruleset &&
+    f.world.turn <= due.checkpointTurn
+  )
+  if (!checkpointFrames.length) return null
 
   activeMacroAudits.add(matchId)
   try {
@@ -771,10 +778,10 @@ export async function runPendingStageMacroAuditIfDue(
       marker: due.marker,
       isFinal: due.isFinal,
       victoryGoal,
-      matchFrames,
+      matchFrames: checkpointFrames,
     })
 
-    await appendMacroAuditReceiptToTurnChain(matchId, latestWorld.turn, result)
+    await appendMacroAuditReceiptToTurnChain(matchId, due.checkpointTurn, result)
     workerStatus.lastRunAt = new Date().toISOString()
     workerStatus.lastSummary = `阶段宏观审计 ${result.turnRange}：${result.rootCause}`
     workerStatus.lastError = ''
@@ -867,12 +874,30 @@ export async function runAutonomousLearningCycle(
       reflections++
     }
 
-    // 1.5. Run stage macro audit if a checkpoint turn (T15/T30/T45/...) has not yet been audited
-    if (options.skipIdleWait || (await waitUntilIdle(120000))) {
-      const macroAuditRes = await runPendingStageMacroAuditIfDue(matchId)
-      if (macroAuditRes) reflections++
-    } else {
-      deferred = true
+    // 1.5. Stage audits produce candidate lessons, so do not reserve the
+    // single local model during a running automatic game.
+    const lastWorld = rows.at(-1)?.world
+    if (lastWorld) {
+      const audited = await getAuditedMacroCheckpoints(matchId)
+      const checkpoint = findDueMacroCheckpoint({
+        currentTurn: lastWorld.turn, speedFactor: gameSpeedFactor(lastWorld.matchMeta),
+        frameCount: rows.length, finished: lastWorld.finished, auditedCheckpoints: audited,
+      })
+      if (checkpoint) {
+        if (options.skipIdleWait || (!liveRunCheck() && await waitUntilIdle(120000) && !liveRunCheck())) {
+          const macroAuditRes = await runPendingStageMacroAuditIfDue(matchId, { preloadedFrames: rows })
+          if (macroAuditRes) {
+            reflections++
+            audited.add(macroAuditRes.marker)
+            if (findDueMacroCheckpoint({
+              currentTurn: lastWorld.turn, speedFactor: gameSpeedFactor(lastWorld.matchMeta),
+              frameCount: rows.length, finished: lastWorld.finished, auditedCheckpoints: audited,
+            })) deferred = true
+          }
+        } else {
+          deferred = true
+        }
+      }
     }
 
     // 2. Run automatic low-score / severe-incident / milestone reflection
@@ -1085,6 +1110,40 @@ export function startAutonomousIdleSweeper(intervalMs = 60000): void {
         if (unreflectedFeedback) {
           scheduleAutonomousLearning(unreflectedFeedback.match_id)
           return
+        }
+        // Recover deferred adaptive checkpoints after a server restart even if
+        // there is no pending feedback or lesson candidate to wake the worker.
+        if (!liveRunCheck()) {
+          const matches = await queryAll<{
+            id: string
+            world_json: WorldState
+            frame_count: number
+          }>(
+            `SELECT m.id, o.world_json,
+               (SELECT count(*)::int FROM decision_plans p
+                WHERE p.match_id=m.id AND p.session=o.session) AS frame_count
+             FROM matches m JOIN match_configs c ON c.match_id=m.id
+             JOIN LATERAL (
+               SELECT world_json, session FROM observations
+               WHERE match_id=m.id AND quality='trusted'
+               ORDER BY observed_at DESC LIMIT 1
+             ) o ON true
+             WHERE c.thinking_intensity='adaptive'
+               AND NOT EXISTS (SELECT 1 FROM experiment_protocols p WHERE p.match_id=m.id)
+             ORDER BY m.updated_at DESC`,
+          )
+          for (const match of matches) {
+            const w = match.world_json
+            const due = findDueMacroCheckpoint({
+              currentTurn: w.turn, speedFactor: gameSpeedFactor(w.matchMeta),
+              frameCount: match.frame_count, finished: w.finished,
+              auditedCheckpoints: await getAuditedMacroCheckpoints(match.id),
+            })
+            if (due && !liveRunCheck()) {
+              scheduleAutonomousLearning(match.id)
+              return
+            }
+          }
         }
         const pendingCandidates = await queryAll<{
           ruleset: string

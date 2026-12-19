@@ -53,6 +53,11 @@ export const THINKING_INTENSITIES = [
     label: '深度',
     desc: '完整多步推演与反事实分支对比，展示完整 Agent 思考链路。',
   },
+  {
+    id: 'adaptive' as const,
+    label: '自适应',
+    desc: '常规和续步回合精简推理，重要决策提高预算，遇敌或受阻时恢复深度推演。',
+  },
 ]
 
 export const THINKING_SCOPES = [
@@ -97,6 +102,7 @@ export const INTENSITY_LABEL: Record<string, string> = {
   fast: '快速',
   standard: '标准',
   deep: '深度',
+  adaptive: '自适应',
 }
 
 export const EXECUTION_STATUS_LABEL: Record<string, string> = {

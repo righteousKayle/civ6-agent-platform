@@ -22,9 +22,9 @@ import {
   Wrench,
   Zap,
 } from 'lucide-react'
-import { BRAND, EXECUTION_STATUS_LABEL } from '../../content'
+import { BRAND, EXECUTION_STATUS_LABEL, INTENSITY_LABEL } from '../../content'
 import { formatContextPct, formatDurationMs, formatTokenCount } from '../../lib/chart'
-import type { LiveStreamSnapshot, ThinkingStep, TurnContextUsage, UnitFinalAction } from '../../types'
+import type { LiveStreamSnapshot, ModelRequestProfile, ThinkingStep, TurnContextUsage, UnitFinalAction } from '../../types'
 
 interface ThinkingChainPanelProps {
   turnNumber: number
@@ -258,6 +258,60 @@ function HighlightedThoughtText({
   )
 }
 
+const MODEL_REQUEST_LABELS: Record<string, string> = {
+  strategy_selection: '策略筛选',
+  strategic_plan: '长期战略',
+  strategic_plan_retry: '长期战略重试',
+  turn_advisor: '回合规划',
+  turn_advisor_retry: '回合规划重试',
+  turn_qa: '问答',
+}
+
+const ADAPTIVE_TIER_LABELS: Record<NonNullable<ModelRequestProfile['adaptiveTier']>, string> = {
+  quiet: '常规收尾',
+  routine: '常规推演',
+  continuation: '同回合续步',
+  review: '局部复核',
+  important: '重要决策',
+  deep: '深度推演',
+}
+
+function ModelRequestDetails({ requests }: { requests?: ModelRequestProfile[] }) {
+  if (!requests?.length) return null
+  return (
+    <div className="space-y-1">
+      {requests.map((request, idx) => (
+        <div
+          key={idx}
+          className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-[11px] text-muted"
+        >
+          <span className="font-medium text-text/80">
+            {MODEL_REQUEST_LABELS[request.callSite || ''] || '模型请求'}
+            {requests.length > 1 ? ` #${idx + 1}` : ''}
+          </span>
+          {request.thinkingIntensity && (
+            <span className="rounded bg-lime/10 px-1.5 py-0.5 text-lime">
+              {INTENSITY_LABEL[request.thinkingIntensity] || request.thinkingIntensity}
+              {request.adaptiveTier && ` · ${ADAPTIVE_TIER_LABELS[request.adaptiveTier]}`}
+            </span>
+          )}
+          <span title="请求中的 reasoning_effort">
+            强度 <span className="font-mono font-medium text-text">{request.reasoningEffort || '默认'}</span>
+          </span>
+          <span title="模型请求允许的最大输出 token 数">
+            max_tokens <span className="font-mono font-medium text-text">{request.maxTokens.toLocaleString()}</span>
+          </span>
+          {request.reasoningBudgetTokens !== undefined && (
+            <span title="发送给模型的 reasoning_budget_tokens">
+              推理预算 <span className="font-mono font-medium text-text">{request.reasoningBudgetTokens.toLocaleString()}</span>
+            </span>
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
 function ThoughtStepCard({
   step,
   dynamicTerms,
@@ -287,6 +341,9 @@ function ThoughtStepCard({
               {step.title || `Thought for ${formatDurationMs(step.duration_ms || 0)}`}
             </span>
           </div>
+          {step.model_requests?.length ? (
+            <div className="mt-1.5 pl-6"><ModelRequestDetails requests={step.model_requests} /></div>
+          ) : null}
           {!open && keyTags.length > 0 && (
             <div className="mt-1.5 flex flex-wrap gap-1 pl-6">
               {keyTags.map((tag) => (
@@ -522,6 +579,9 @@ function ToolCallStepCard({
       </div>
 
       {step.summary && <p className="mt-2 text-[12px] text-muted">{step.summary}</p>}
+      {step.model_requests?.length ? (
+        <div className="mt-2"><ModelRequestDetails requests={step.model_requests} /></div>
+      ) : null}
 
       {isWikiTool && matchedTitles.length > 0 && (
         <div className="mt-2 flex flex-wrap gap-1.5">
@@ -992,7 +1052,7 @@ export function ThinkingChainPanel({
               推演耗时{' '}
               {formatDurationMs(
                 isStreamingHere && liveStream?.kind === 'plan'
-                  ? (thinkingDurationMs || 0) + liveStream.elapsedMs
+                  ? (thinkingDurationMs || 0) + (liveStream.totalElapsedMs ?? liveStream.elapsedMs)
                   : thinkingDurationMs,
               )}
             </span>
@@ -1072,6 +1132,9 @@ export function ThinkingChainPanel({
                         <span className="font-mono text-[11px] text-faint">{step.timestamp}</span>
                       )}
                     </div>
+                    {step.model_requests?.length ? (
+                      <div className="mt-1.5"><ModelRequestDetails requests={step.model_requests} /></div>
+                    ) : null}
                     <p className="mt-1.5 text-[13px] leading-relaxed text-text/95 whitespace-pre-wrap">
                       {step.content && (
                         <HighlightedThoughtText
@@ -1185,6 +1248,11 @@ export function ThinkingChainPanel({
                     <ChevronRight className="h-4 w-4 text-muted" />
                   )}
                 </button>
+                {liveStream.modelRequest && (
+                  <div className="px-3.5 pb-2.5 pl-9">
+                    <ModelRequestDetails requests={[liveStream.modelRequest]} />
+                  </div>
+                )}
                 {liveExpanded && (
                   <div
                     ref={liveScrollRef}

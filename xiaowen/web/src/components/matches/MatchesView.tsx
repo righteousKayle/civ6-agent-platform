@@ -28,7 +28,7 @@ const LIVE_IMPORT_CONFIG: MatchConfig = {
   hard_constraints: ['开拓者不得无护航进入迷雾', '不主动挑起早战'],
   load_all_strategies: true,
   disabled_strategy_ids: [],
-  thinking_intensity: 'standard',
+  thinking_intensity: 'adaptive',
   thinking_scope: ['tactical', 'economy', 'diplomacy', 'grand_strategy'],
   action_mode: 'manual',
 }
@@ -629,7 +629,7 @@ export function MatchesView({
                       目标：{m.victory_goal || '科技胜利'}
                     </span>
                     <span className="rounded-full border border-line bg-raised px-2.5 py-0.5 text-muted">
-                      思考：{INTENSITY_LABEL[m.thinking_intensity || 'standard']}
+                      思考：{INTENSITY_LABEL[m.thinking_intensity || 'adaptive']}
                     </span>
                     <span className="rounded-full border border-line bg-raised px-2.5 py-0.5 font-mono text-lime">
                       {ACTION_MODE_LABEL[m.action_mode || 'manual']}

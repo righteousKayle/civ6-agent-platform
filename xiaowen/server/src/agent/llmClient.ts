@@ -2,6 +2,7 @@ import http from 'node:http'
 import https from 'node:https'
 import { CONFIG } from '../config.js'
 import { isLlmResponseTruncated, recordLlmTruncationEvent } from './llmAudit.js'
+import type { AdaptiveTier } from './planningEffort.js'
 
 export function resolveOpenAiEndpoint(baseUrl: string, suffix: 'chat/completions' | 'models'): string {
   const trimmed = baseUrl.replace(/\/+$/, '')
@@ -22,6 +23,32 @@ export interface StreamDeltaEvent {
 }
 
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh'
+
+export interface ModelRequestProfile {
+  callSite?: string
+  maxTokens: number
+  reasoningEffort?: ReasoningEffort
+  reasoningBudgetTokens?: number
+  thinkingIntensity?: string
+  adaptiveTier?: AdaptiveTier
+}
+
+/** Parameters actually sent to the model, including optional provider extensions. */
+export function describeModelRequest(
+  params: ModelRequestProfile,
+  sendExtendedParams = CONFIG.modelSendExtendedParams,
+): ModelRequestProfile {
+  return {
+    callSite: params.callSite,
+    maxTokens: params.maxTokens,
+    reasoningEffort: params.reasoningEffort,
+    ...(sendExtendedParams && (params.reasoningBudgetTokens ?? 0) > 0
+      ? { reasoningBudgetTokens: params.reasoningBudgetTokens }
+      : {}),
+    thinkingIntensity: params.thinkingIntensity,
+    adaptiveTier: params.adaptiveTier,
+  }
+}
 
 export interface LlmTokenUsage {
   prompt_tokens: number
@@ -269,17 +296,13 @@ export async function withLocalModelSlot<T>(
   }
 }
 
-export function streamLocalChatCompletion(params: {
+export function streamLocalChatCompletion(params: ModelRequestProfile & {
   messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
-  maxTokens: number
   temperature?: number
   topP?: number
   topK?: number
   presencePenalty?: number
-  reasoningEffort?: ReasoningEffort
-  reasoningBudgetTokens?: number
   priority?: LocalModelPriority
-  callSite?: string
   matchId?: string
   turnNumber?: number
   onDelta?: (ev: StreamDeltaEvent) => void
@@ -308,15 +331,12 @@ export function streamLocalChatCompletion(params: {
     if (CONFIG.modelSendExtendedParams) {
       payload.top_k = params.topK ?? 20
     }
-    if (params.reasoningEffort) {
-      payload.reasoning_effort = params.reasoningEffort
+    const requestProfile = describeModelRequest(params)
+    if (requestProfile.reasoningEffort) {
+      payload.reasoning_effort = requestProfile.reasoningEffort
     }
-    if (
-      CONFIG.modelSendExtendedParams &&
-      typeof params.reasoningBudgetTokens === 'number' &&
-      params.reasoningBudgetTokens > 0
-    ) {
-      payload.reasoning_budget_tokens = params.reasoningBudgetTokens
+    if (requestProfile.reasoningBudgetTokens !== undefined) {
+      payload.reasoning_budget_tokens = requestProfile.reasoningBudgetTokens
     }
 
     const body = Buffer.from(JSON.stringify(payload), 'utf-8')

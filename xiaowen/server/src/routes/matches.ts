@@ -25,6 +25,7 @@ import { defender } from '../learning/policy.js'
 import { executeVerifiedAction } from '../execution/executor.js'
 import { mergeTurnContextUsage, type TurnContextUsage } from '../agent/llmClient.js'
 import { invokeLocalModelForQuestion } from '../agent/turnAdvisor.js'
+import { DEFAULT_THINKING_INTENSITY } from '../agent/planningEffort.js'
 import {
   computeSpawnFingerprint,
   resequenceExperimentGroup,
@@ -36,6 +37,7 @@ import {
   approveAgentNextStep,
   broadcastMatchEvent,
   clearLiveStream,
+  createLiveCompletionReporter,
   getAgentStatus,
   pauseAgentLoop,
   startAgentLoop,
@@ -43,7 +45,7 @@ import {
   updateLiveStream,
 } from '../agentGraph.js'
 
-const VALID_INTENSITIES = new Set(['fast', 'standard', 'deep'])
+const VALID_INTENSITIES = new Set(['fast', 'standard', 'deep', 'adaptive'])
 const VALID_ACTION_MODES = new Set(['auto', 'manual', 'advise_only'])
 
 function formatNowTime(): string {
@@ -76,7 +78,7 @@ export async function handleMatchesRoutes(
     const actionMode = VALID_ACTION_MODES.has(String(body.action_mode)) ? String(body.action_mode) : 'manual'
     const thinkingIntensity = VALID_INTENSITIES.has(String(body.thinking_intensity))
       ? String(body.thinking_intensity)
-      : 'standard'
+      : DEFAULT_THINKING_INTENSITY
     const obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
     if (!obs.ok) {
       sendError(res, 503, `实机观测未就绪（${obs.code}）：${obs.detail}`)
@@ -296,7 +298,7 @@ export async function handleMatchesRoutes(
       : 'manual'
     const thinkingIntensity = VALID_INTENSITIES.has(String(body.thinking_intensity))
       ? String(body.thinking_intensity)
-      : 'standard'
+      : DEFAULT_THINKING_INTENSITY
 
     const client = await pool.connect()
     try {
@@ -657,7 +659,7 @@ export async function handleMatchesRoutes(
          ORDER BY observed_at DESC LIMIT 1`,
         [matchId, turnNumber]
       )
-      let lastEmit = 0
+      const modelReporter = createLiveCompletionReporter(matchId, turnNumber, 'qa')
       let qa
       try {
         const observation =
@@ -702,20 +704,7 @@ export async function handleMatchesRoutes(
           leaderPlan: qaLeaderPlan,
           mapInfo: effectiveInspect?.map_info,
           recentMessages: recentMessages.slice(0, -1),
-          onDelta: (ev) => {
-            const now = Date.now()
-            if (now - lastEmit >= 80) {
-              lastEmit = now
-              updateLiveStream(matchId, {
-                active: true,
-                kind: 'qa',
-                turnNumber,
-                reasoning: ev.reasoningTotal,
-                content: ev.contentTotal,
-                elapsedMs: ev.elapsedMs,
-              })
-            }
-          },
+          completionFn: modelReporter.completionFn,
         })
       } finally {
         clearLiveStream(matchId, turnNumber)
@@ -739,6 +728,7 @@ export async function handleMatchesRoutes(
           title: `Thought for ${(qa.elapsed_ms / 1000).toFixed(1)}s · 回答分析`,
           duration_ms: qa.elapsed_ms,
           content: qa.reasoning,
+          model_requests: modelReporter.requests,
         })
       }
 
@@ -777,6 +767,7 @@ export async function handleMatchesRoutes(
         title: `小文回复 · ${(qa.elapsed_ms / 1000).toFixed(1)}s`,
         timestamp: formatNowTime(),
         content: qa.answer,
+        ...(!qa.reasoning ? { model_requests: modelReporter.requests } : {}),
         payload: {
           matched_strategies: matchedStrategies,
           matched_lessons: matchedLessons,
@@ -1035,7 +1026,11 @@ export async function handleMatchesRoutes(
         sendError(res,409,'受控实机实验的规划配置已经冻结')
         return true
       }
-      const exists = await queryOne(`SELECT id FROM matches WHERE id = $1`, [matchId])
+      const exists = await queryOne<{ id: string; thinking_intensity: string | null }>(
+        `SELECT m.id, c.thinking_intensity FROM matches m
+         LEFT JOIN match_configs c ON c.match_id = m.id WHERE m.id = $1`,
+        [matchId]
+      )
       if (!exists) {
         sendError(res, 404, '未找到对局')
         return true
@@ -1052,7 +1047,7 @@ export async function handleMatchesRoutes(
       const hardConstraints = parseCsvOrArray(body.hard_constraints)
       const thinkingIntensity = VALID_INTENSITIES.has(String(body.thinking_intensity))
         ? String(body.thinking_intensity)
-        : 'standard'
+        : (exists.thinking_intensity || DEFAULT_THINKING_INTENSITY)
       const thinkingScope = Array.isArray(body.thinking_scope)
         ? body.thinking_scope.map(String).filter(Boolean)
         : ['tactical', 'economy', 'diplomacy', 'grand_strategy']

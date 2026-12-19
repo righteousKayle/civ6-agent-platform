@@ -9,7 +9,8 @@ import {
 } from "../learning/monitoring.js"
 import type { buildTurnStrategicContext } from './strategicPlanner.js'
 import { cityHealth, compareHousingOptions, estimateEmpireAmenityDelta } from "../domain/cityHealth.js"
-import { chooseTurnStrategies, type StrategySelection } from './strategySelection.js'
+import { deepPlanningProfile, turnPlanningEffort, type AdaptiveTier } from './planningEffort.js'
+import { chooseTurnStrategies, inlineTurnStrategies, type StrategySelection } from './strategySelection.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
 import { buildMacroDecisionHints } from '../learning/macroPacing.js'
@@ -72,6 +73,8 @@ export interface SameTurnContext {
   phaseIndex: number
   maxPhases: number
   executedSteps: SameTurnExecutedStep[]
+  previousBatchVerified?: boolean
+  unconfirmedSteps?: Array<SameTurnExecutedStep & { status: string }>
   previousContinuationNote?: string
   turnUserInstruction?: string
 }
@@ -96,6 +99,8 @@ export interface LocalModelTurnAdvice {
   }
   context_usage?: TurnContextUsage
   strategy_selection?: StrategySelection
+  strategy_selection_duration_ms?: number
+  adaptive_tier?: AdaptiveTier
 }
 
 function isBuilderUnit(unit: { type: string; raw_type?: string }): boolean {
@@ -258,7 +263,11 @@ export interface TurnPlanningInput {
     }>
   }
   matchId?: string
+  forceFullReview?: boolean
   riskFeedback?: string[]
+  advisoryReview?: Pick<LocalModelTurnAdvice,
+    'turn_summary' | 'unit_final_actions' | 'commitments' | 'plan_updates' |
+    'defer_end_turn' | 'continuation_note' | 'monitored_domains' | 'request_strategy_refresh'>
   strategicPlan?: ReturnType<typeof buildTurnStrategicContext> | null
   userInstruction?: string
   sameTurnContext?: SameTurnContext
@@ -455,6 +464,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         phase_index: params.sameTurnContext.phaseIndex,
         max_phases: params.sameTurnContext.maxPhases,
         executed_steps: params.sameTurnContext.executedSteps,
+        ...(params.sameTurnContext.unconfirmedSteps?.length
+          ? { unconfirmed_steps: params.sameTurnContext.unconfirmedSteps }
+          : {}),
         ...(params.sameTurnContext.previousContinuationNote
           ? { previous_continuation_note: params.sameTurnContext.previousContinuationNote }
           : {}),
@@ -559,6 +571,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       })(),
     },
     risk_feedback: params.riskFeedback,
+    advisory_review: params.advisoryReview,
     current_research: inspect.research,
     current_civic: inspect.civic,
     builder_tasks: inspect.builder_tasks || [],
@@ -599,15 +612,39 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     ...(params.userInstruction ? { user_instruction: params.userInstruction } : {}),
   }
 
-  const intensityProfile =
-    params.config.thinking_intensity === 'deep'
-      ? { maxTokens: 65536, reasoningEffort: 'xhigh' as const, reasoningBudgetTokens: 49152 }
-      : params.config.thinking_intensity === 'fast'
-      ? { maxTokens: 32768, reasoningEffort: 'high' as const, reasoningBudgetTokens: 16384 }
-      : { maxTokens: 65536, reasoningEffort: 'high' as const, reasoningBudgetTokens: 32768 }
+  const hasAffordablePurchase = Object.values(inspect.purchase_options ?? {}).some((items) =>
+    items.some((item) => item.cost <= (inspect.economy?.[item.currency] ?? 0))
+  )
+  const hasDiplomacyChoice = inspect.diplomacy_details?.some((d) =>
+    d.player_id !== 62 && d.player_id !== 63 && d.available_actions.some((action) =>
+      !params.attemptedDiplomacy?.some((a) => a.target_player === d.player_id && a.interaction === action) &&
+      (action === 'DECLARE_FRIEND' || action === 'MAKE_PEACE' ||
+        (action === 'DIPLOMATIC_DELEGATION' && (inspect.economy?.gold ?? 0) >= 25) ||
+        (action === 'RESIDENT_EMBASSY' && (inspect.economy?.gold ?? 0) >= 50))
+    )
+  )
+  const hasLuxuryTradeChoice = Object.values(inspect.extra_luxuries ?? {}).some((count) => count >= 2) &&
+    inspect.met_civs?.some((c) => !c.at_war)
+  const { tier, profile } = turnPlanningEffort(params, {
+    pending: Boolean(
+      actionableUnits.length || inspect.ready_unit != null || idleProductionCityIds.length ||
+      needsGovernment || needsPolicies || needsResearch || needsCivic || needsProduction || needsEnvoys ||
+      inspect.religion?.can_choose_pantheon || inspect.dedications?.remaining || userPayload.great_people.length ||
+      inspect.governors?.points_available || inspect.governors?.appointed?.some((g) => g.city_id < 0) ||
+      hasAffordablePurchase || hasDiplomacyChoice || hasLuxuryTradeChoice || inspect.unit_upgrades?.length
+    ),
+    important: Boolean(
+      actionableUnits.some(isSettlerUnit) || needsGovernment || inspect.dedications?.remaining ||
+      (needsProduction && inspect.placement_candidates?.some((c) =>
+        idleProductionCityIds.includes(c.city_id) && c.items.some((item) => item.valid_tiles.length)
+      ))
+    ),
+    complex: actionableUnits.length >= 6 || idleProductionCityIds.length >= 3,
+  })
 
   const runCompletion = params.completionFn || streamLocalChatCompletion
-  const routed = !params.strategySelection && params.strategies.length
+  const preselected = params.strategySelection ?? (tier ? inlineTurnStrategies(params.strategies) : undefined)
+  const routed = !preselected && params.strategies.length
     ? await chooseTurnStrategies(params.strategies, {
         match_meta: stablePrefix.match_meta,
         player_config: stablePrefix.player_config,
@@ -630,9 +667,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         religion: userPayload.religion,
         unit_upgrades: userPayload.unit_upgrades,
         goal: params.learning?.memory.goal,
-      }, runCompletion)
+      }, runCompletion, { compact: Boolean(tier && tier !== 'deep'), matchId: params.matchId })
     : undefined
-  const selection = params.strategySelection ?? routed?.selection
+  const selection = preselected ?? routed?.selection
   const byId = new Map(params.strategies.map((strategy) => [strategy.id, strategy]))
   const activeStrategies = (selection?.ids ?? []).flatMap((id) => {
     const strategy = byId.get(id)
@@ -640,19 +677,35 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   })
   // Keep stable/rarely-changing context before per-turn state to maximize KV-cache prefix hits,
   // and serialize compactly to avoid wasting prefill/context tokens on indentation whitespace.
-  const userContent = JSON.stringify({ ...stablePrefix, active_strategies: activeStrategies, ...userPayload })
+  const systemPrompt = tier
+    ? TURN_SYSTEM_PROMPT + '\n自适应思考：根据 planning_focus 控制分析范围。直接展开的小型策略候选集仍需逐条核对触发与放弃条件。合并互不依赖的合法步骤；确需刷新后续状态时才分段，明确后续目标。若有 unconfirmed_steps，应以最新实机状态判断先前动作是否已生效，避免重复提交。使用 leader_plan.reserve_last_charge 的最后劳力时，在该步 reason 中说明眼前改良的实际收益、可建奇观情况及保留劳力的取舍。'
+    : TURN_SYSTEM_PROMPT
+  const focus: Record<AdaptiveTier, string> = {
+    quiet: '快速确认既定生产、科研和承诺，以及购买、外交等当前机会；无新增行动时尽快收尾。',
+    routine: '重点解决本回合的待办、可执行机会及其风险，沿用仍有效的长期目标。',
+    continuation: '前一批动作已核验。依据最新观测以及已执行步骤和待续计划，集中处理新增或剩余动作；检查先前计划的条件是否仍成立，避免重复规划已完成事项。',
+    review: 'advisory_review 为已通过初步战术风险检查的计划。仅复核 risk_feedback 涉及的收益取舍，保留其余合法动作、承诺和续步意图，返回完整本批计划。',
+    important: '重点比较当前重要选择及其对长期目标的影响，按实际候选合并可以立即执行的动作。',
+    deep: '完整重新评估当前局势、战略约束、风险和行动可行性。',
+  }
+  const buildUserContent = (effectiveTier?: AdaptiveTier) => JSON.stringify({
+    ...stablePrefix,
+    active_strategies: activeStrategies,
+    ...userPayload,
+    ...(effectiveTier ? { planning_focus: focus[effectiveTier] } : {}),
+  })
+  const userContent = buildUserContent(tier)
   const streamed = await runCompletion({
     messages: [
-      { role: 'system', content: TURN_SYSTEM_PROMPT },
+      { role: 'system', content: systemPrompt },
       { role: 'user', content: userContent },
     ],
-    maxTokens: intensityProfile.maxTokens,
+    ...profile,
+    adaptiveTier: tier,
     temperature: 0.95,
     topP: 0.95,
     topK: 20,
     presencePenalty: 0.6,
-    reasoningEffort: intensityProfile.reasoningEffort,
-    reasoningBudgetTokens: intensityProfile.reasoningBudgetTokens,
     callSite: 'turn_advisor',
     matchId: params.matchId,
     turnNumber: inspect.turn,
@@ -661,25 +714,28 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
 
   let advice = normalizeTurnAdviceFromModelStream(params, streamed)
   let contextUsage = usageToTurnContext(streamed.usage)
+  let effectiveTier = tier
 
-  // If the first attempt failed JSON parsing (e.g. reasoning loop or token truncation),
-  // automatically retry once with low effort, tighter thinking budget, and stronger anti-repetition penalty.
-  if (advice.parse_failed) {
+  // Retry invalid JSON once. Restore full reasoning if an adaptive compact
+  // attempt failed; otherwise use the existing concise JSON recovery.
+  if (advice.parse_failed && !params.advisoryReview) {
+    // A compact attempt that could not produce a plan falls back to full reasoning.
+    const escalate = Boolean(tier && profile.reasoningBudgetTokens < deepPlanningProfile.reasoningBudgetTokens)
+    if (escalate) effectiveTier = 'deep'
     const retryStreamed = await runCompletion({
       messages: [
-        { role: 'system', content: TURN_SYSTEM_PROMPT },
+        { role: 'system', content: systemPrompt },
         {
           role: 'user',
-          content: `${userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
+          content: `${escalate ? buildUserContent('deep') : userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
         },
       ],
-      maxTokens: 32768,
+      ...(escalate ? deepPlanningProfile : { maxTokens: 32768, reasoningEffort: 'low' as const, reasoningBudgetTokens: 8192 }),
+      adaptiveTier: effectiveTier,
       temperature: 0.8,
       topP: 0.95,
       topK: 20,
       presencePenalty: 1.2,
-      reasoningEffort: 'low',
-      reasoningBudgetTokens: 8192,
       callSite: 'turn_advisor_retry',
       matchId: params.matchId,
       turnNumber: inspect.turn,
@@ -694,8 +750,10 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   if (routed) {
     advice.elapsed_ms += routed.elapsedMs
     contextUsage = mergeTurnContextUsage(routed.usage, contextUsage)
+    advice.strategy_selection_duration_ms = routed.elapsedMs
   }
   if (selection) advice.strategy_selection = selection
+  if (effectiveTier) advice.adaptive_tier = effectiveTier
   if (contextUsage) {
     advice.context_usage = contextUsage
   }
@@ -714,6 +772,7 @@ export function normalizeTurnAdviceFromModelStream(
   streamed: { content: string; reasoning: string; elapsed_ms: number }
 ): LocalModelTurnAdvice {
   const { inspect } = params
+  const reviewingRisk = Boolean(params.riskFeedback?.length && !params.advisoryReview)
 
   const actionableUnits = filterActionableUnits(params.units, inspect)
   const needsResearch =
@@ -1528,7 +1587,7 @@ export function normalizeTurnAdviceFromModelStream(
       if (
         actionCode === 'skip_unit' &&
         !params.userInstruction &&
-        !params.riskFeedback?.length &&
+        !reviewingRisk &&
         safeSettlerSites.length > 0
       ) {
         continue
@@ -1558,7 +1617,7 @@ export function normalizeTurnAdviceFromModelStream(
             Boolean(findSafeRetreatEscort(safetyWorld, unit, maxDist, plannedDeparting, uid))
           if (hasRetreat) continue
         } else if (
-          !params.riskFeedback?.length &&
+          !reviewingRisk &&
           !reserved(uid) && (canSafelyBuildHere || safeNearbyTargets.length > 0)
         ) {
           continue
@@ -1613,7 +1672,7 @@ export function normalizeTurnAdviceFromModelStream(
         )
         if (
           !params.userInstruction &&
-          !params.riskFeedback?.length &&
+          !reviewingRisk &&
           canSafelyBuildHere &&
           !isOwnCityTile(safetyWorld, { x: tx, y: ty }) &&
           !isActiveWonderSite
@@ -2176,7 +2235,7 @@ export function normalizeTurnAdviceFromModelStream(
     return []
   })
 
-  const hasDeferredSameTurnAction = executableSteps.some((s) => {
+  const deferredSameTurnActions = executableSteps.filter((s) => {
     if (
       s.action_code === 'found_city' ||
       s.action_code === 'change_government' ||
@@ -2237,7 +2296,7 @@ export function normalizeTurnAdviceFromModelStream(
     reason: '完成新时代的着力点选择',
   }))
   const shouldDeferEndTurn =
-    modelRequestedDefer || (hasDeferredSameTurnAction && phaseIndex < maxPhases)
+    modelRequestedDefer || (deferredSameTurnActions.length > 0 && phaseIndex < maxPhases)
   const finalOrdered: TurnActionStep[] = [...dedicationSteps, ...nonEndSteps]
   if (!shouldDeferEndTurn && dedicationSteps.length >= (dedications?.remaining ?? 0)) {
     finalOrdered.push(
@@ -2274,6 +2333,15 @@ export function normalizeTurnAdviceFromModelStream(
     (typeof parsed?.turn_summary === 'string' && parsed.turn_summary.trim()) ||
     `T${inspect.turn} 待执行 ${finalOrdered.length} 步：${finalOrdered.map((s) => s.action_label).join(' → ')}`
 
+  // The normalizer can also require a fresh observation after certain actions.
+  // Preserve a continuation goal even when the model originally proposed end_turn.
+  const continuationNote = shouldDeferEndTurn
+    ? rawContinuationNote || (params.config.thinking_intensity === 'adaptive'
+      ? `执行后复核${(deferredSameTurnActions.length ? deferredSameTurnActions : nonEndSteps)
+          .map((s) => s.action_label).join('、')}产生的后续待办、合法候选和新风险，衔接剩余步骤。`.slice(0, 240)
+      : undefined)
+    : undefined
+
   return {
     thought_process: combinedThought,
     turn_summary: turnSummary,
@@ -2283,7 +2351,7 @@ export function normalizeTurnAdviceFromModelStream(
     request_strategy_refresh:parsed.request_strategy_refresh === true,
     unit_final_actions: finalOrdered,
     defer_end_turn: shouldDeferEndTurn,
-    continuation_note: shouldDeferEndTurn && rawContinuationNote ? rawContinuationNote : undefined,
+    continuation_note: continuationNote,
     elapsed_ms,
     raw_reasoning: rawReasoning || undefined,
     parse_failed: false,

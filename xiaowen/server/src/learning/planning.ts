@@ -35,18 +35,42 @@ export async function reviewedPlan(
   const feedback = formatRiskFeedback(highFlags, advice.unit_final_actions)
   if (!input.learning.memory.recentlyThreatened && !input.blockedActions?.length) {
     const plan = leaderPlan(input.inspect, input.learning.sites, input.learning.memory.atRisk)
-    feedback.push(...reviewLeaderPlan(plan, advice.unit_final_actions))
+    feedback.push(...reviewLeaderPlan(plan, advice.unit_final_actions, input.config.thinking_intensity === 'adaptive'))
   }
   if (feedback.length && !input.userInstruction && !paused()) {
-    const elapsed = advice.elapsed_ms
-    const prevUsage = advice.context_usage
-    advice = await invokeLocalModelForTurn({
+    const initialAdvice = advice
+    const advisory = input.config.thinking_intensity === 'adaptive' &&
+      !initialAdvice.parse_failed && Boolean(initialAdvice.adaptive_tier) &&
+      initialAdvice.adaptive_tier !== 'deep' && highFlags.length === 0
+    const reviewed = await invokeLocalModelForTurn({
       ...enrichedInput,
-      strategySelection: advice.strategy_selection,
+      strategySelection: initialAdvice.strategy_selection,
       riskFeedback: feedback,
+      ...(advisory ? { advisoryReview: {
+        turn_summary: initialAdvice.turn_summary,
+        unit_final_actions: initialAdvice.unit_final_actions,
+        commitments: initialAdvice.commitments,
+        plan_updates: initialAdvice.plan_updates,
+        defer_end_turn: initialAdvice.defer_end_turn,
+        continuation_note: initialAdvice.continuation_note,
+        monitored_domains: initialAdvice.monitored_domains,
+        request_strategy_refresh: initialAdvice.request_strategy_refresh,
+      } } : {}),
     })
-    advice.elapsed_ms += elapsed
-    const mergedUsage = mergeTurnContextUsage(prevUsage, advice.context_usage)
+    // An advisory retry cannot invalidate the earlier plan unless it actually
+    // produces a valid and tactically safe replacement.
+    if (advisory && (reviewed.parse_failed || risks(world, reviewed.unit_final_actions, input.learning.memory).some((r) => r.high))) {
+      advice = initialAdvice
+      feedback.push('局部收益复核未产生可用的安全替代方案，保留初版已通过风险检查的计划。')
+    } else {
+      advice = reviewed
+    }
+    advice.elapsed_ms = initialAdvice.elapsed_ms + reviewed.elapsed_ms
+    if (initialAdvice.strategy_selection_duration_ms != null) {
+      advice.strategy_selection_duration_ms = initialAdvice.strategy_selection_duration_ms +
+        (reviewed.strategy_selection_duration_ms ?? 0)
+    }
+    const mergedUsage = mergeTurnContextUsage(initialAdvice.context_usage, reviewed.context_usage)
     if (mergedUsage) {
       advice.context_usage = mergedUsage
     }
