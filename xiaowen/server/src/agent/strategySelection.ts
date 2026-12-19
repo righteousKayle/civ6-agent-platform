@@ -33,10 +33,10 @@ export async function chooseTurnStrategies(
         {
           role: 'user',
           content: JSON.stringify({
-            ...situation,
             strategy_catalog: strategies.map(({ id, title, trigger_condition }) => ({
               id, title, description: trigger_condition || title,
             })),
+            ...situation,
           }),
         },
       ],

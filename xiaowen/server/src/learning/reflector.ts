@@ -234,7 +234,7 @@ export async function reflectOnEvaluation(args: {
   const res = await complete({
     messages: [
       { role: 'system', content: REFLECTOR_SYSTEM_PROMPT },
-      { role: 'user', content: JSON.stringify(payload, null, 2) },
+      { role: 'user', content: JSON.stringify(payload) },
     ],
     maxTokens: 32768,
     temperature: 0.35,
@@ -535,7 +535,7 @@ export async function distillUserFeedback(args: {
   const res = await complete({
     messages: [
       { role: 'system', content: USER_FEEDBACK_SYSTEM_PROMPT },
-      { role: 'user', content: JSON.stringify(payload, null, 2) },
+      { role: 'user', content: JSON.stringify(payload) },
     ],
     maxTokens: 32768,
     temperature: 0.25,
@@ -1034,7 +1034,7 @@ export async function runStageMacroAudit(args: {
   const res = await complete({
     messages: [
       { role: 'system', content: MACRO_AUDIT_SYSTEM_PROMPT },
-      { role: 'user', content: JSON.stringify(payload, null, 2) },
+      { role: 'user', content: JSON.stringify(payload) },
     ],
     maxTokens: 32768,
     temperature: 0.3,
@@ -1185,7 +1185,7 @@ export async function evolveCandidateStrategies(args: {
   const res = await complete({
     messages: [
       { role: 'system', content: GEPA_SYSTEM_PROMPT },
-      { role: 'user', content: JSON.stringify(payload, null, 2) },
+      { role: 'user', content: JSON.stringify(payload) },
     ],
     maxTokens: 32768,
     temperature: 0.55,

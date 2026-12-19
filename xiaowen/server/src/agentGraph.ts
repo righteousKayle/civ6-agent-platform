@@ -18,8 +18,8 @@ import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres'
 import { pool, queryAll, queryOne } from './db.js'
 import { CONFIG } from './config.js'
 import { buildMapPayloadFromLive, buildTurnPayloadFromLive } from './bridge/snapshotMapper.js'
-import { fetchLiveMapSnapshot } from './bridge/mcpClient.js'
-import { captureTrustedWorldState, persistObservation } from './domain/world.js'
+import { fetchLiveMapSnapshot, type LiveGameStateResult, type LiveInspectResult, type LiveMapSnapshot } from './bridge/mcpClient.js'
+import { captureTrustedWorldState, persistObservation, type WorldState } from './domain/world.js'
 import { reviewedPlan } from './learning/planning.js'
 import { MAX_SAME_TURN_PHASES } from './agent/turnAdvisor.js'
 import {
@@ -144,6 +144,18 @@ const resumingGate = new Set<string>()
 const activePromises = new Map<string, Promise<void>>()
 const streamBuffers = new Map<string, LiveStreamSnapshot>()
 const sseSubscribers = new Map<string, Set<http.ServerResponse>>()
+const RECENT_OBSERVE_TTL_MS = 5000
+const recentObserveCache = new Map<
+  string,
+  {
+    observationId: string
+    world: WorldState
+    rawState: LiveGameStateResult
+    rawInspect: LiveInspectResult
+    rawMap: LiveMapSnapshot | null
+    capturedAtMs: number
+  }
+>()
 
 function writeSse(res: http.ServerResponse, event: string, data: unknown): void {
   try {
@@ -489,6 +501,14 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
   }
 
   const rawMap = await fetchLiveMapSnapshot()
+  recentObserveCache.set(matchId, {
+    observationId: world.observationId,
+    world,
+    rawState: gameState,
+    rawInspect: inspect,
+    rawMap,
+    capturedAtMs: Date.now(),
+  })
   const payload = buildTurnPayloadFromLive(gameState, inspect)
   const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
 
@@ -671,29 +691,53 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     return { actionMode:cfg.action_mode, lastError:msg, pendingStepsCount:0 }
   }
 
-  const obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
-  if (!obs.ok) {
-    const msg = `规划前观测不可信（${obs.code}）：${obs.detail}`
-    updateRuntime(matchId, {
-      running: false,
-      phase: 'paused',
-      phaseDetail: msg,
-      lastError: msg,
-      paused: true,
-      waitingForHuman: true,
-    })
-    return {
-      actionMode: cfg.action_mode,
-      lastError: msg,
-      pendingStepsCount: 0,
-    }
-  }
+  // Consume the fresh observation just captured by observeNode when entering directly (not on manual rethink).
+  const cachedObs = recentObserveCache.get(matchId)
+  recentObserveCache.delete(matchId)
+  const canReuseObserve = Boolean(
+    cachedObs &&
+      !userInstruction &&
+      state.observationId &&
+      cachedObs.observationId === state.observationId &&
+      Date.now() - cachedObs.capturedAtMs <= RECENT_OBSERVE_TTL_MS,
+  )
 
-  const session = await trackedLoadSession(matchId)
-  const { world, rawState: gameState, rawInspect: inspect } = obs
-  if (session && world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
-  await persistObservation(world, matchId)
-  const rawMap = await fetchLiveMapSnapshot()
+  let world: WorldState
+  let gameState: LiveGameStateResult
+  let inspect: LiveInspectResult
+  let rawMap: LiveMapSnapshot | null
+  if (canReuseObserve && cachedObs) {
+    world = cachedObs.world
+    gameState = cachedObs.rawState
+    inspect = cachedObs.rawInspect
+    rawMap = cachedObs.rawMap
+  } else {
+    const obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
+    if (!obs.ok) {
+      const msg = `规划前观测不可信（${obs.code}）：${obs.detail}`
+      updateRuntime(matchId, {
+        running: false,
+        phase: 'paused',
+        phaseDetail: msg,
+        lastError: msg,
+        paused: true,
+        waitingForHuman: true,
+      })
+      return {
+        actionMode: cfg.action_mode,
+        lastError: msg,
+        pendingStepsCount: 0,
+      }
+    }
+
+    const session = await trackedLoadSession(matchId)
+    world = obs.world
+    gameState = obs.rawState
+    inspect = obs.rawInspect
+    if (session && world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
+    await persistObservation(world, matchId)
+    rawMap = await fetchLiveMapSnapshot()
+  }
   const payload = buildTurnPayloadFromLive(gameState, inspect)
   const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
 
@@ -728,7 +772,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     waitingForHuman: false,
   })
 
-  const learning = await learn(matchId, world, cfg.victory_goal, cfg.load_all_strategies)
+  const branchHistory = await frames(matchId, world)
+  const learning = await learn(matchId, world, cfg.victory_goal, cfg.load_all_strategies, branchHistory)
   const allStrategies = protocol?.strategies_json ?? (cfg.load_all_strategies
     ? await queryAll<Strategy>(
         `SELECT id,title,category,trigger_condition,steps,abandon_condition,confidence,priority
@@ -764,7 +809,6 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     const guardCount = Object.values(world.units || {}).filter(defender).length
     const isCrisis =
       learning.memory.atRisk.length > 0 || (learning.memory.recentlyThreatened && guardCount <= 1)
-    const branchHistory = await frames(matchId, world)
     const previouslyCrisis = extractPreviouslyCrisis(branchHistory, world)
     const lastPlanReqRow = await queryOne<{ req: boolean }>(
       `SELECT COALESCE((learning_json->>'requestStrategyRefresh')::boolean, false) AS req
@@ -1661,6 +1705,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
   let matchFinished = false
   let anyUnverified = false
   let madeProgress = false
+  let carryBeforeWorld: WorldState | undefined
 
   for (let stepOrder = 0; stepOrder < pendingIndices.length; stepOrder++) {
     if (pauseFlags.has(matchId)) {
@@ -1703,7 +1748,17 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       actionMode: cfg.action_mode,
       host: matchMeta?.host_name || CONFIG.defaultGameHost,
       plannedBaseline: step.planned_baseline != null ? String(step.planned_baseline) : undefined,
+      initialBeforeWorld: carryBeforeWorld,
     })
+
+    carryBeforeWorld =
+      outcome.status === 'confirmed' &&
+      outcome.afterWorld &&
+      outcome.afterWorld.quality === 'trusted' &&
+      outcome.afterWorld.session === expectedSession &&
+      outcome.afterWorld.turn === expectedTurn
+        ? outcome.afterWorld
+        : undefined
 
     step.step_id = outcome.stepId
     step.request_id = outcome.requestId

@@ -183,7 +183,7 @@ test('Q&A injects player leader identity, supported builder rush actions, and ac
   assert.deepEqual(qa.knowledge_titles, ['中国 · 秦始皇（天命者）', '建造者'])
   assert.match(capturedPrompt, /my_identity/)
   assert.match(capturedPrompt, /rush_wonder/)
-  assert.match(capturedUser, /"leader_code": "LEADER_QIN"/)
+  assert.match(capturedUser, /"leader_code":\s*"LEADER_QIN"/)
   assert.match(capturedUser, /"rush_wonder"/)
   assert.match(capturedUser, /"BUILDING_GREAT_BATH"/)
 })

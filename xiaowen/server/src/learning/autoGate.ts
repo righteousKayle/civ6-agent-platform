@@ -71,24 +71,20 @@ export async function blindJudgePlans(args: {
       { role: 'system', content: BLIND_JUDGE_SYSTEM_PROMPT },
       {
         role: 'user',
-        content: JSON.stringify(
-          {
-            world_summary: args.worldSummary,
-            observed_issues: args.deductions.slice(0, 6),
-            option_A: {
-              summary: optionA.summary,
-              steps: optionA.steps,
-              high_risk_count: optionA.highRisks,
-            },
-            option_B: {
-              summary: optionB.summary,
-              steps: optionB.steps,
-              high_risk_count: optionB.highRisks,
-            },
+        content: JSON.stringify({
+          world_summary: args.worldSummary,
+          observed_issues: args.deductions.slice(0, 6),
+          option_A: {
+            summary: optionA.summary,
+            steps: optionA.steps,
+            high_risk_count: optionA.highRisks,
           },
-          null,
-          2,
-        ),
+          option_B: {
+            summary: optionB.summary,
+            steps: optionB.steps,
+            high_risk_count: optionB.highRisks,
+          },
+        }),
       },
     ],
     maxTokens: 32768,
@@ -202,6 +198,39 @@ export function decideGateVerdict(details: GateSampleDetail[]): {
   }
 }
 
+/**
+ * Pure fail-fast predicate strictly equivalent to `decideGateVerdict`:
+ * once at least one independent pain and one independent anchor have been evaluated,
+ * any fatal failure (parse failure, newly introduced high risk, or baseline winning)
+ * mathematically guarantees a final `'fail'` verdict regardless of remaining samples.
+ */
+export function shouldShortCircuitGateFail(details: GateSampleDetail[]): boolean {
+  const hasIndependentPain = details.some((d) => d.kind === 'pain' && d.independent)
+  const hasIndependentAnchor = details.some((d) => d.kind === 'anchor' && d.independent)
+  if (!hasIndependentPain || !hasIndependentAnchor) return false
+  return details.some(
+    (d) =>
+      d.parseFailed ||
+      d.proposedHighRisks > d.baselineHighRisks ||
+      d.judgeWinner === 'baseline',
+  )
+}
+
+/**
+ * Order gate samples so one independent pain and one independent anchor are evaluated first,
+ * allowing `shouldShortCircuitGateFail` to stop as early as possible without changing verdicts.
+ */
+export function orderGateSamplesForFailFast<T extends { kind: 'pain' | 'anchor'; independent: boolean }>(
+  samples: T[],
+): T[] {
+  const firstPainIdx = samples.findIndex((s) => s.kind === 'pain' && s.independent)
+  const firstAnchorIdx = samples.findIndex((s) => s.kind === 'anchor' && s.independent)
+  if (firstPainIdx < 0 || firstAnchorIdx < 0) return samples
+  const lead = [samples[firstPainIdx], samples[firstAnchorIdx]]
+  const rest = samples.filter((_, i) => i !== firstPainIdx && i !== firstAnchorIdx)
+  return [...lead, ...rest]
+}
+
 async function replayPlanWithCandidateLesson(
   matchId: string,
   planId: string,
@@ -253,15 +282,25 @@ async function replayPlanWithCandidateLesson(
     .slice(0, Math.max(0, CONFIG.turnLessonLimit - 1))
     .map(l => ({ rule:l.id,title:l.title,category:l.category,advice:l.advice,exit:l.antiPattern,samples:l.stats.settled }))
   const candidate = { rule:lesson.id,title:lesson.title,category:lesson.category,advice:lesson.advice,exit:lesson.antiPattern,samples:lesson.stats.settled }
-  const matching = matchLessonCondition(lesson.condition,w,m,config.victory_goal).matched
-  const plan = (lessons: typeof baseLessons) => reviewedPlan(w, {
-    inspect, units:payload.units,cities:payload.cities,
-    config:{ ...config, action_mode:'advise_only',thinking_intensity:'fast' }, strategies,
-    learning:{ memory:m,lessons }, userInstruction:f.instruction || undefined,
-    completionFn:completionFn ?? ((args) => streamLocalChatCompletion({ ...args,priority:'background' })),
-  })
+  const matching = matchLessonCondition(lesson.condition, w, m, config.victory_goal).matched
+  if (!matching) {
+    return null
+  }
+  const plan = (lessons: typeof baseLessons, strategySelection?: TurnPlanningInput['strategySelection']) =>
+    reviewedPlan(w, {
+      inspect,
+      units: payload.units,
+      cities: payload.cities,
+      config: { ...config, action_mode: 'advise_only', thinking_intensity: 'fast' },
+      strategies,
+      strategySelection,
+      learning: { memory: m, lessons },
+      userInstruction: f.instruction || undefined,
+      completionFn: completionFn ?? ((args) => streamLocalChatCompletion({ ...args, priority: 'background' })),
+    })
   const { advice: baseline } = await plan(baseLessons)
-  const { advice: proposed } = await plan(matching ? [...baseLessons,candidate] : baseLessons)
+  // Reuse strategy_selection from baseline: baseline and proposed share the exact same world & strategy catalog.
+  const { advice: proposed } = await plan([...baseLessons, candidate], baseline.strategy_selection)
   const summarize = (advice: typeof baseline) => ({
     summary:advice.turn_summary,
     steps:advice.unit_final_actions.map(({action_code,parameters,reason}) => ({action_code,parameters,reason})),
@@ -409,20 +448,26 @@ export async function runAutoGateForLesson(
       add(c,'anchor')
     }
     const heldOut = samples.some(s=>s.kind==='pain'&&s.independent) && samples.some(s=>s.kind==='anchor'&&s.independent)
+    const orderedSamples = orderGateSamplesForFailFast(samples)
     const details: GateSampleDetail[] = []
-    if(heldOut) for (const s of samples) {
+    if(heldOut) for (const s of orderedSamples) {
       const rep = await replayPlanWithCandidateLesson(s.matchId,s.planId,lesson,options.planCompletionFn)
       if (!rep || !rep.matching) continue
       let judge:BlindJudgeResult={winner:'tie',reason:'解析失败',swapped:false}
       if(!rep.parseFailed) {
-        const args = {
-          worldSummary:{ turn:rep.frame.world.turn,metrics:metrics(rep.frame.world),goal:rep.memory.goal,
-            visible_hostiles:rep.frame.world.visibleHostiles },
-          deductions:[], baseline:rep.baseline,proposed:rep.proposed,completionFn:options.judgeCompletionFn,
+        if (rep.proposed.highRisks > rep.baseline.highRisks) {
+          // Introducing a new high risk deterministically fails `decideGateVerdict`; skip redundant blind judge calls.
+          judge = { winner: 'baseline', reason: '新方案引入高于基线的高危风险', swapped: false }
+        } else {
+          const args = {
+            worldSummary:{ turn:rep.frame.world.turn,metrics:metrics(rep.frame.world),goal:rep.memory.goal,
+              visible_hostiles:rep.frame.world.visibleHostiles },
+            deductions:[], baseline:rep.baseline,proposed:rep.proposed,completionFn:options.judgeCompletionFn,
+          }
+          const first=await blindJudgePlans({...args,swapOrder:false})
+          const second=await blindJudgePlans({...args,swapOrder:true})
+          judge=first.winner===second.winner ? first : {winner:'tie',reason:'互换顺序后裁判结论不一致',swapped:false}
         }
-        const first=await blindJudgePlans({...args,swapOrder:false})
-        const second=await blindJudgePlans({...args,swapOrder:true})
-        judge=first.winner===second.winner ? first : {winner:'tie',reason:'互换顺序后裁判结论不一致',swapped:false}
       }
       const passed=!rep.parseFailed&&rep.proposed.highRisks<=rep.baseline.highRisks&&
         (s.kind==='pain' ? rep.proposed.highRisks<rep.baseline.highRisks||judge.winner==='proposed' : judge.winner!=='baseline')
@@ -430,6 +475,7 @@ export async function runAutoGateForLesson(
         kind:s.kind,baselineSummary:rep.baseline.summary,proposedSummary:rep.proposed.summary,
         baselineHighRisks:rep.baseline.highRisks,proposedHighRisks:rep.proposed.highRisks,
         parseFailed:rep.parseFailed,judgeWinner:judge.winner,judgeInconclusive:judge.reason==='互换顺序后裁判结论不一致',judgeReason:judge.reason,passed})
+      if (shouldShortCircuitGateFail(details)) break
     }
     const decision = decideGateVerdict(details)
     const gateRuns = lesson.stats.gateRuns + 1
@@ -643,6 +689,7 @@ export async function runPendingStageMacroAuditIfDue(
   matchId: string,
   options: {
     currentWorld?: WorldState | null
+    preloadedFrames?: Frame[]
     victoryGoal?: string
     finished?: boolean
     force?: boolean
@@ -652,7 +699,20 @@ export async function runPendingStageMacroAuditIfDue(
   if (!CONFIG.autoLearnEnabled || await frozenProtocol(matchId)) return null
   if (activeMacroAudits.has(matchId)) return null
 
-  const rows = await frames(matchId)
+  const audited = await getAuditedMacroCheckpoints(matchId)
+  if (!options.force && options.currentWorld) {
+    // Fast pre-check before querying full match frame history: if this turn has no unaudited checkpoint, skip DB load.
+    const preDue = findDueMacroCheckpoint({
+      currentTurn: options.currentWorld.turn,
+      speedFactor: gameSpeedFactor(options.currentWorld.matchMeta),
+      frameCount: Number.MAX_SAFE_INTEGER,
+      finished: Boolean(options.finished ?? options.currentWorld.finished),
+      auditedCheckpoints: audited,
+    })
+    if (!preDue) return null
+  }
+
+  const rows = options.preloadedFrames ?? (await frames(matchId))
   const latestWorld = options.currentWorld ?? rows.at(-1)?.world
   if (!latestWorld) return null
 
@@ -677,7 +737,6 @@ export async function runPendingStageMacroAuditIfDue(
     : rows
 
   const sf = gameSpeedFactor(latestWorld.matchMeta)
-  const audited = await getAuditedMacroCheckpoints(matchId)
   const due = options.force
     ? {
         checkpointTurn: latestWorld.turn,

@@ -2138,3 +2138,62 @@ test('v2 deterministic housing simulator, amenity tier delta, GEPA parser, and r
   assert.equal(canRollbackPair(childLesson, builtin, new Set(['builtin:c'])), false)
   assert.equal(canRollbackPair(childLesson, { ...baseLesson, id: 'auto:unrelated' }, new Set(['auto:a'])), false)
 })
+
+test('autoGate fail-fast short-circuit and sample ordering are strictly verdict-equivalent', async () => {
+  const { orderGateSamplesForFailFast, shouldShortCircuitGateFail } = await import('../learning/autoGate.js')
+
+  const samples = [
+    { id: 'p1', kind: 'pain' as const, independent: true },
+    { id: 'p2', kind: 'pain' as const, independent: true },
+    { id: 'p3', kind: 'pain' as const, independent: true },
+    { id: 'a1', kind: 'anchor' as const, independent: true },
+    { id: 'a2', kind: 'anchor' as const, independent: true },
+  ]
+  const ordered = orderGateSamplesForFailFast(samples)
+  assert.deepEqual(
+    ordered.map((s) => s.id),
+    ['p1', 'a1', 'p2', 'p3', 'a2'],
+  )
+
+  const baseDetail = {
+    planId: 'p1',
+    matchId: 'm1',
+    independent: true,
+    turn: 10,
+    kind: 'pain' as const,
+    baselineSummary: 'b',
+    proposedSummary: 'p',
+    baselineHighRisks: 0,
+    proposedHighRisks: 0,
+    parseFailed: false,
+    judgeWinner: 'proposed' as const,
+    judgeReason: 'ok',
+    passed: true,
+  }
+
+  // Must NOT short-circuit before both an independent pain and an independent anchor are evaluated.
+  assert.equal(
+    shouldShortCircuitGateFail([{ ...baseDetail, judgeWinner: 'baseline', passed: false }]),
+    false,
+  )
+
+  // Once both independent pain and anchor exist, any fatal condition guarantees fail verdict.
+  const passingAnchor = { ...baseDetail, planId: 'a1', kind: 'anchor' as const, judgeWinner: 'tie' as const }
+  assert.equal(shouldShortCircuitGateFail([baseDetail, passingAnchor]), false)
+  assert.equal(
+    shouldShortCircuitGateFail([{ ...baseDetail, judgeWinner: 'baseline', passed: false }, passingAnchor]),
+    true,
+  )
+  assert.equal(
+    shouldShortCircuitGateFail([baseDetail, { ...passingAnchor, judgeWinner: 'baseline', passed: false }]),
+    true,
+  )
+  assert.equal(
+    shouldShortCircuitGateFail([baseDetail, { ...passingAnchor, proposedHighRisks: 1, passed: false }]),
+    true,
+  )
+  assert.equal(
+    shouldShortCircuitGateFail([baseDetail, { ...passingAnchor, parseFailed: true, passed: false }]),
+    true,
+  )
+})

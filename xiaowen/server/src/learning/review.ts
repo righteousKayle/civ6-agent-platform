@@ -155,8 +155,14 @@ export function review(rows: Frame[]) {
   })
 }
 
-export async function learn(match: string, w: WorldState, victory: string, enabled: boolean) {
-  const rows = await frames(match, w)
+export async function learn(
+  match: string,
+  w: WorldState,
+  victory: string,
+  enabled: boolean,
+  preloadedRows?: Frame[],
+) {
+  const rows = preloadedRows ?? (await frames(match, w))
   // The new observation settles previous turns' multi-dimensional scores and dynamic lesson outcomes.
   const now: Frame = {
     id: '',

@@ -723,3 +723,46 @@ test('set_production detects true mid-wait player override when production chang
   assert.equal(outcome.shouldHaltRemaining, true)
   assert.match(outcome.verificationSummary, /UNIT_BUILDER/)
 })
+
+test('executeVerifiedAction reuses trusted initialBeforeWorld on matching session/turn to skip redundant pre-snapshot', async () => {
+  const persistence = makeMemoryPersistence()
+  const initialBuilt = buildWorldStateFromBridge(makeState(), makeInspect({ research: null }))
+  assert.ok(initialBuilt.ok)
+
+  let snapshotCalls = 0
+  const bridge: BridgeAdapter = {
+    fetchSnapshot: async () => {
+      snapshotCalls += 1
+      return {
+        state: makeState(),
+        inspect: makeInspect({
+          research: 'TECH_MINING',
+          blocker: 'NO_ENDTURN_BLOCKING',
+          can_end: true,
+        }),
+      }
+    },
+    executeAction: async (args) => ({
+      status: args.check_only ? 'ready' : 'submitted',
+      detail: null,
+      request_id: args.request_id,
+    }),
+  }
+
+  const outcome = await executeVerifiedAction(
+    {
+      matchId: 'match-eval-reuse-before',
+      stepId: 'reuse-before-s1',
+      actionCode: 'research',
+      parameters: { item: 'TECH_MINING' },
+      expectedSession: '10:5000',
+      expectedTurn: 11,
+      actionMode: 'auto',
+      initialBeforeWorld: initialBuilt.world,
+    },
+    { bridge, persistence, pollDelayMs: 0, verifyAttempts: 2 },
+  )
+
+  assert.equal(outcome.status, 'confirmed')
+  assert.equal(snapshotCalls, 1) // Only post-submit readback snapshot; pre-submit snapshot was reused.
+})

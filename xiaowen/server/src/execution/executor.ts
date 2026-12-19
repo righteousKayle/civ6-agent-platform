@@ -52,6 +52,8 @@ export interface ExecuteActionRequest {
   host?: string
   /** Value observed at planning time (research / civic / city productionType) to distinguish intentional switches from mid-wait player overrides. */
   plannedBaseline?: string | null
+  /** Optional trusted WorldState freshly verified from the immediately preceding step on the same session/turn to avoid redundant pre-step snapshots. */
+  initialBeforeWorld?: WorldState
 }
 
 export interface ExecuteActionOutcome {
@@ -1027,53 +1029,66 @@ export async function executeVerifiedAction(
     }
 
     // 2. Capture trusted before-observation and validate plan binding
-    const beforeObs: ObservationBuildResult = await captureTrustedWorldState({
-      fetcher: bridge.fetchSnapshot,
-      maxAttempts: 2,
-      retryDelayMs: Math.min(pollDelayMs, 250),
-      snapshotRecoveryWaitMs: options.snapshotRecoveryWaitMs,
-    })
+    const reusableBefore =
+      req.initialBeforeWorld &&
+      req.initialBeforeWorld.quality === 'trusted' &&
+      req.initialBeforeWorld.session === req.expectedSession &&
+      req.initialBeforeWorld.turn === req.expectedTurn
+        ? req.initialBeforeWorld
+        : undefined
 
-    if (!beforeObs.ok) {
-      const summary = `执行前观测不可信，已暂停提交：${beforeObs.detail}`
-      await persistence.upsertExecution({
-        stepId,
-        planId: req.planId ?? null,
-        matchId: req.matchId,
-        turnNumber: req.expectedTurn,
-        stepIndex: req.stepIndex ?? 0,
-        requestId,
-        actionCode: req.actionCode,
-        parameters: cleanParams,
-        expectedSession: req.expectedSession,
-        expectedTurn: req.expectedTurn,
-        status: 'unresolved',
-        submitStatus: 'not_submitted',
-        submitDetail: beforeObs.detail,
-        verificationStatus: 'unresolved',
-        verificationSummary: summary,
-        evidence: { observation_code: beforeObs.code, detail: beforeObs.detail },
-        playerOverrideDetected: false,
-        beforeObservationId: null,
-        afterObservationId: null,
+    let beforeWorld: WorldState
+    if (reusableBefore) {
+      beforeWorld = reusableBefore
+    } else {
+      const beforeObs: ObservationBuildResult = await captureTrustedWorldState({
+        fetcher: bridge.fetchSnapshot,
+        maxAttempts: 2,
+        retryDelayMs: Math.min(pollDelayMs, 250),
+        snapshotRecoveryWaitMs: options.snapshotRecoveryWaitMs,
       })
-      return {
-        stepId,
-        requestId,
-        actionCode: req.actionCode,
-        status: 'unresolved',
-        submitStatus: 'not_submitted',
-        submitDetail: beforeObs.detail,
-        verificationStatus: 'unresolved',
-        verificationSummary: summary,
-        evidence: { observation_code: beforeObs.code, detail: beforeObs.detail },
-        playerOverrideDetected: false,
-        shouldHaltRemaining: true,
-      }
-    }
 
-    const beforeWorld = beforeObs.world
-    await persistence.saveObservation(beforeWorld, req.matchId)
+      if (!beforeObs.ok) {
+        const summary = `执行前观测不可信，已暂停提交：${beforeObs.detail}`
+        await persistence.upsertExecution({
+          stepId,
+          planId: req.planId ?? null,
+          matchId: req.matchId,
+          turnNumber: req.expectedTurn,
+          stepIndex: req.stepIndex ?? 0,
+          requestId,
+          actionCode: req.actionCode,
+          parameters: cleanParams,
+          expectedSession: req.expectedSession,
+          expectedTurn: req.expectedTurn,
+          status: 'unresolved',
+          submitStatus: 'not_submitted',
+          submitDetail: beforeObs.detail,
+          verificationStatus: 'unresolved',
+          verificationSummary: summary,
+          evidence: { observation_code: beforeObs.code, detail: beforeObs.detail },
+          playerOverrideDetected: false,
+          beforeObservationId: null,
+          afterObservationId: null,
+        })
+        return {
+          stepId,
+          requestId,
+          actionCode: req.actionCode,
+          status: 'unresolved',
+          submitStatus: 'not_submitted',
+          submitDetail: beforeObs.detail,
+          verificationStatus: 'unresolved',
+          verificationSummary: summary,
+          evidence: { observation_code: beforeObs.code, detail: beforeObs.detail },
+          playerOverrideDetected: false,
+          shouldHaltRemaining: true,
+        }
+      }
+
+      beforeWorld = beforeObs.world
+      await persistence.saveObservation(beforeWorld, req.matchId)
+    }
 
     // Strict session & turn binding check: never rebind an old plan onto a different session or turn
     const hazard =

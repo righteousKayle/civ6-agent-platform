@@ -1034,7 +1034,7 @@ export async function generateStrategicPlan(args: {
   }
 
   const runCompletion = args.completionFn || streamLocalChatCompletion
-  const userJson = JSON.stringify(payload, null, 2)
+  const userJson = JSON.stringify(payload)
   const parseArgs = {
     turn: world.turn,
     victoryGoal: args.config.victory_goal,

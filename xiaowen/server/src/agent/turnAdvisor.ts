@@ -405,10 +405,19 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     Boolean(params.learning?.memory.pantheonChosen),
   )
 
+  const stablePrefix = {
+    match_meta: inspect.match_meta || null,
+    game_modes: inspect.game_modes || inspect.match_meta?.game_modes || [],
+    ...(inspect.map_info ? { map_info: inspect.map_info } : {}),
+    my_identity: knowledgePack?.my_identity || null,
+    player_config: params.config,
+    natural_wonders: inspect.natural_wonders || [],
+    civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
+    ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
+  }
+
   const userPayload = {
     turn: inspect.turn,
-    match_meta: inspect.match_meta || null,
-    ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
     ...(params.learning?.commitments?.active?.length
       ? { active_commitments: params.learning.commitments.active }
       : {}),
@@ -416,8 +425,6 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       ? { recently_overdue_commitments: params.learning.commitments.recently_overdue }
       : {}),
     leader_plan: leaderPlan(inspect, params.learning?.sites, [...exposedBuilderIds]),
-    my_identity: knowledgePack?.my_identity || null,
-    game_modes: inspect.game_modes || inspect.match_meta?.game_modes || [],
     blocker: inspect.blocker,
     can_end: inspect.can_end,
     dialogue: inspect.dialogue || null,
@@ -456,8 +463,6 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
           : {}),
       },
     } : {}),
-    ...(inspect.map_info ? { map_info: inspect.map_info } : {}),
-    natural_wonders: inspect.natural_wonders || [],
     ready_unit: inspect.ready_unit,
     ready_unit_actions: inspect.ready_unit_actions || [],
     actionable_units: actionableUnits.map((u) => {
@@ -591,8 +596,6 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     religion: inspect.religion || null,
     trade: inspect.trade || null,
     visible_hostiles: inspect.visible_hostiles || [],
-    civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
-    player_config: params.config,
     ...(params.userInstruction ? { user_instruction: params.userInstruction } : {}),
   }
 
@@ -606,9 +609,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const runCompletion = params.completionFn || streamLocalChatCompletion
   const routed = !params.strategySelection && params.strategies.length
     ? await chooseTurnStrategies(params.strategies, {
+        match_meta: stablePrefix.match_meta,
+        player_config: stablePrefix.player_config,
         turn: userPayload.turn,
-        match_meta: userPayload.match_meta,
-        player_config: userPayload.player_config,
         user_instruction: userPayload.user_instruction,
         blocker: userPayload.blocker,
         cities: userPayload.cities,
@@ -635,7 +638,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     const strategy = byId.get(id)
     return strategy ? [strategy] : []
   })
-  const userContent = JSON.stringify({ ...userPayload, active_strategies: activeStrategies }, null, 2)
+  // Keep stable/rarely-changing context before per-turn state to maximize KV-cache prefix hits,
+  // and serialize compactly to avoid wasting prefill/context tokens on indentation whitespace.
+  const userContent = JSON.stringify({ ...stablePrefix, active_strategies: activeStrategies, ...userPayload })
   const streamed = await runCompletion({
     messages: [
       { role: 'system', content: TURN_SYSTEM_PROMPT },
@@ -2344,29 +2349,25 @@ export async function invokeLocalModelForQuestion(params: {
     identityHit = null
   }
 
-  const contextBlock = JSON.stringify(
-    {
-      turn: params.turnNumber,
-      match_info: params.matchInfo || undefined,
-      my_identity: identityHit?.identity || undefined,
-      supported_builder_actions: ['build_improvement', 'repair_improvement', 'remove_feature', 'rush_wonder', 'rush_district'],
-      leader_plan: params.leaderPlan || undefined,
-      active_wonder_sites: params.activeWonderSites?.length ? params.activeWonderSites : undefined,
-      builder_tasks: params.builderTasks?.length ? params.builderTasks : undefined,
-      unit_actions: params.unitActions && Object.keys(params.unitActions).length > 0 ? params.unitActions : undefined,
-      map_info: params.mapInfo || undefined,
-      resources: params.resources,
-      units: params.units,
-      unit_progression: params.unitProgression,
-      cities: params.cities,
-      factions: params.factions,
-      plans: params.plans,
-      current_planned_steps: params.pendingSteps,
-      civ6_knowledge: retrievedDocs.length > 0 ? retrievedDocs : undefined,
-    },
-    null,
-    2
-  )
+  const contextBlock = JSON.stringify({
+    turn: params.turnNumber,
+    match_info: params.matchInfo || undefined,
+    my_identity: identityHit?.identity || undefined,
+    supported_builder_actions: ['build_improvement', 'repair_improvement', 'remove_feature', 'rush_wonder', 'rush_district'],
+    leader_plan: params.leaderPlan || undefined,
+    active_wonder_sites: params.activeWonderSites?.length ? params.activeWonderSites : undefined,
+    builder_tasks: params.builderTasks?.length ? params.builderTasks : undefined,
+    unit_actions: params.unitActions && Object.keys(params.unitActions).length > 0 ? params.unitActions : undefined,
+    map_info: params.mapInfo || undefined,
+    resources: params.resources,
+    units: params.units,
+    unit_progression: params.unitProgression,
+    cities: params.cities,
+    factions: params.factions,
+    plans: params.plans,
+    current_planned_steps: params.pendingSteps,
+    civ6_knowledge: retrievedDocs.length > 0 ? retrievedDocs : undefined,
+  })
 
   const historyMsgs: Array<{ role: 'user' | 'assistant'; content: string }> =
     params.recentMessages.slice(-6).map((m) => ({
