@@ -83,6 +83,10 @@ function getTotalTokens(turn: MatchTurn): number {
   return getUsage(turn)?.total_tokens ?? 0
 }
 
+function getApiCalls(turn: MatchTurn): number {
+  return getUsage(turn)?.calls ?? 0
+}
+
 function getTokenSpeed(turn: MatchTurn): { value: number; isOutput: boolean } {
   const usage = getUsage(turn)
   const sec = (turn.thinking_duration_ms ?? 0) / 1000
@@ -177,8 +181,8 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
     () => ascTurns.some((t) => (t.turn_total_duration_ms ?? 0) > 0),
     [ascTurns]
   )
-  const hasPlanRevisions = useMemo(
-    () => ascTurns.some((t) => (t.plan_revision_count ?? 0) > 0),
+  const hasApiCalls = useMemo(
+    () => ascTurns.some((t) => getApiCalls(t) > 0),
     [ascTurns]
   )
 
@@ -219,7 +223,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           values: {
             turn_total_s: Number(((t.turn_total_duration_ms ?? 0) / 1000).toFixed(2)),
             thinking_s: Number(((t.thinking_duration_ms ?? 0) / 1000).toFixed(2)),
-            plan_revisions: t.plan_revision_count ?? 0,
+            api_calls: getApiCalls(t),
             token_speed: speed.value,
             peak_tokens_k: Number((peakTokens / 1000).toFixed(2)),
             strategy_loaded: t.strategy_loaded_count ?? 0,
@@ -327,11 +331,11 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
         kind: 'line',
         unit: 's',
       },
-      ...(hasPlanRevisions
+      ...(hasApiCalls
         ? [
             {
-              key: 'plan_revisions',
-              label: '思考次数',
+              key: 'api_calls',
+              label: '调用次数',
               color: '#22D3EE',
               axis: 'right' as const,
               kind: 'line' as const,
@@ -409,7 +413,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           ]
         : []),
     ],
-    [hasTurnTotalDuration, hasPlanRevisions, hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
+    [hasTurnTotalDuration, hasApiCalls, hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
   )
 
   // Game summary KPIs
@@ -463,19 +467,18 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
   }
   const maxTurnTotalMs = maxTurnTotalTurn?.turn_total_duration_ms ?? 0
 
-  const planRevisionSamples = effectiveAgentTurns
-    .map((t) => t.plan_revision_count ?? 0)
-    .filter((n) => n > 0)
-  const avgPlanRevisions = planRevisionSamples.length
-    ? planRevisionSamples.reduce((a, b) => a + b, 0) / planRevisionSamples.length
+  const apiCallSamples = effectiveAgentTurns.map((t) => getApiCalls(t)).filter((n) => n > 0)
+  const avgApiCalls = apiCallSamples.length
+    ? apiCallSamples.reduce((a, b) => a + b, 0) / apiCallSamples.length
     : 0
-  let maxPlanRevisionTurn = effectiveAgentTurns[0]
+  let maxApiCallTurn = effectiveAgentTurns[0]
   for (const t of effectiveAgentTurns) {
-    if ((t.plan_revision_count ?? 0) > (maxPlanRevisionTurn?.plan_revision_count ?? 0)) {
-      maxPlanRevisionTurn = t
+    if (getApiCalls(t) > getApiCalls(maxApiCallTurn)) {
+      maxApiCallTurn = t
     }
   }
-  const maxPlanRevisions = maxPlanRevisionTurn?.plan_revision_count ?? 0
+  const maxApiCalls = maxApiCallTurn ? getApiCalls(maxApiCallTurn) : 0
+  const totalApiCalls = apiCallSamples.reduce((a, b) => a + b, 0)
 
   const speedSamples = effectiveAgentTurns.map((t) => getTokenSpeed(t).value).filter((v) => v > 0)
   const avgSpeed = speedSamples.length
@@ -522,7 +525,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           <p className="mt-0.5 text-[12px] text-muted">
             {activeTab === 'game'
               ? '悬停指标卡或图例高亮曲线，点击显隐、双击单看，拖动底部滑块缩放回合范围'
-              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、思考次数、Token 速度、上下文峰值与策略/经验加载数'}
+              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、API 调用次数、Token 速度、上下文峰值与策略/经验加载数'}
           </p>
         </div>
 
@@ -682,7 +685,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           onRangeChange={(s, e) => setRange([s, e])}
           showRangeBrush
           leftAxisLabel="左轴 · 耗时 s / 速度 tok/s / 上下文 k"
-          rightAxisLabel="右轴 · 思考次数 / 策略 / 经验条数"
+          rightAxisLabel="右轴 · 调用次数 / 策略 / 经验条数"
           height={272}
           focusedKeys={focusedKeys}
           onFocusKeysChange={setFocusedKeys}
@@ -715,17 +718,17 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
                 onMouseLeave={() => setFocusedKeys([])}
               />
               <StatCell
-                label="思考次数"
-                value={avgPlanRevisions > 0 ? `${formatAvgCount(avgPlanRevisions)} 次` : '—'}
+                label="调用次数"
+                value={avgApiCalls > 0 ? `${formatAvgCount(avgApiCalls)} 次` : '—'}
                 sub={
-                  maxPlanRevisions > 0
-                    ? `均值 · 峰值 ${maxPlanRevisions} 次${maxPlanRevisionTurn ? ` (T${maxPlanRevisionTurn.turn_number})` : ''}`
-                    : '暂无规划记录'
+                  maxApiCalls > 0
+                    ? `均值 · 峰值 ${maxApiCalls} 次${maxApiCallTurn ? ` (T${maxApiCallTurn.turn_number})` : ''} · 共 ${totalApiCalls} 次`
+                    : '暂无调用记录'
                 }
                 accent="#22D3EE"
-                active={isAnyFocused(['plan_revisions'])}
-                onMouseEnter={hasPlanRevisions ? () => setFocusedKeys(['plan_revisions']) : undefined}
-                onMouseLeave={hasPlanRevisions ? () => setFocusedKeys([]) : undefined}
+                active={isAnyFocused(['api_calls'])}
+                onMouseEnter={hasApiCalls ? () => setFocusedKeys(['api_calls']) : undefined}
+                onMouseLeave={hasApiCalls ? () => setFocusedKeys([]) : undefined}
               />
               <StatCell
                 label={hasOutputSpeed ? 'Token 生成速度' : 'Token 吞吐速度'}
