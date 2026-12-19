@@ -66,7 +66,7 @@ export function TurnDetailView({
   const nextTurn = idx >= 0 && idx < turnNumbers.length - 1 ? turnNumbers[idx + 1] : null
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5 md:h-full md:min-h-0 md:overflow-y-auto md:pr-1">
       {/* Turn Detail Header */}
       <div className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-line bg-panel p-5">
         <div className="flex items-start gap-3">

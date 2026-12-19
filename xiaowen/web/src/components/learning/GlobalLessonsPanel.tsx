@@ -1,6 +1,7 @@
 import { request } from '../../api'
 import { useEffect, useMemo, useState } from 'react'
 import {
+  ArrowUpDown,
   ChevronRight,
   GitBranch,
   Globe,
@@ -13,6 +14,7 @@ import {
   ShieldCheck,
   ShieldOff,
   Trash2,
+  X,
 } from 'lucide-react'
 import { LibraryTransfer } from '../LibraryTransfer'
 import { Pagination } from '../Pagination'
@@ -35,6 +37,35 @@ import {
 
 type StageFilter = 'all' | LessonStage
 type OriginFilter = 'all' | DynamicLesson['origin']
+type LessonSort =
+  | 'stage'
+  | 'updated_desc'
+  | 'created_desc'
+  | 'created_asc'
+  | 'confidence_desc'
+  | 'hits_desc'
+  | 'settled_desc'
+  | 'wins_desc'
+  | 'avgDelta_desc'
+  | 'title_asc'
+
+type AuditView = 'reflections' | 'gates'
+type AuditVerdictFilter = 'all' | 'pass' | 'fail' | 'inconclusive'
+type AuditSort = 'newest' | 'oldest' | 'pain_desc'
+
+function timeMs(iso?: string): number {
+  if (!iso) return 0
+  const t = Date.parse(iso)
+  return Number.isFinite(t) ? t : 0
+}
+
+function formatShortTime(iso?: string): string {
+  if (!iso) return ''
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`
+}
 
 export function GlobalLessonsPanel({
   data,
@@ -67,8 +98,15 @@ export function GlobalLessonsPanel({
 }) {
   const [subTab, setSubTab] = useState<'library' | 'audit'>('library')
   const [stageFilter, setStageFilter] = useState<StageFilter>('all')
+  const [categoryFilter, setCategoryFilter] = useState<string>('all')
   const [originFilter, setOriginFilter] = useState<OriginFilter>('all')
+  const [sortBy, setSortBy] = useState<LessonSort>('stage')
   const [query, setQuery] = useState('')
+  const [auditView, setAuditView] = useState<AuditView>('reflections')
+  const [auditQuery, setAuditQuery] = useState('')
+  const [auditTriggerFilter, setAuditTriggerFilter] = useState<string>('all')
+  const [auditVerdictFilter, setAuditVerdictFilter] = useState<AuditVerdictFilter>('all')
+  const [auditSort, setAuditSort] = useState<AuditSort>('newest')
   const [lessonPage, setLessonPage] = useState(1)
   const [lessonPageSize, setLessonPageSize] = useState(10)
   const [reflectionPage, setReflectionPage] = useState(1)
@@ -115,18 +153,20 @@ export function GlobalLessonsPanel({
 
   useEffect(() => {
     setLessonPage(1)
-  }, [stageFilter, originFilter, query, lessonPageSize, rulesetFilter])
+  }, [stageFilter, categoryFilter, originFilter, sortBy, query, lessonPageSize, rulesetFilter])
 
   useEffect(() => {
     setReflectionPage(1)
     setGatePage(1)
-  }, [rulesetFilter])
+  }, [rulesetFilter, auditQuery, auditTriggerFilter, auditVerdictFilter, auditSort])
 
   useEffect(() => {
     if (!highlightedLessonId) return
     setSubTab('library')
     setStageFilter('all')
+    setCategoryFilter('all')
     setOriginFilter('all')
+    setSortBy('stage')
     setQuery('')
     const ordered = [...lessons].sort((a, b) => stageOrder[getStage(a)] - stageOrder[getStage(b)])
     const targetIdx = ordered.findIndex((l) => l.id === highlightedLessonId)
@@ -176,10 +216,21 @@ export function GlobalLessonsPanel({
     }
   }, [lessons, gateRuns])
 
+  const categoryOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const l of lessons) {
+      if (l.category) seen.add(l.category)
+    }
+    return Array.from(seen).sort((a, b) =>
+      (categoryLabel[a] || a).localeCompare(categoryLabel[b] || b, 'zh-CN'),
+    )
+  }, [lessons])
+
   const filteredLessons = useMemo(() => {
     const q = query.trim().toLowerCase()
     return lessons.filter((l) => {
       if (stageFilter !== 'all' && getStage(l) !== stageFilter) return false
+      if (categoryFilter !== 'all' && l.category !== categoryFilter) return false
       if (originFilter !== 'all' && l.origin !== originFilter) return false
       if (q) {
         const haystack = [
@@ -187,19 +238,110 @@ export function GlobalLessonsPanel({
           l.advice,
           l.antiPattern,
           l.id,
+          categoryLabel[l.category] || l.category,
           ...(l.sources ?? []).flatMap((s) => [s.matchTitle, s.experimentGroup]),
         ]
+          .filter(Boolean)
           .join(' ')
           .toLowerCase()
         if (!haystack.includes(q)) return false
       }
       return true
     })
-  }, [lessons, stageFilter, originFilter, query])
+  }, [lessons, stageFilter, categoryFilter, originFilter, query])
 
   const orderedFilteredLessons = useMemo(() => {
-    return [...filteredLessons].sort((a, b) => stageOrder[getStage(a)] - stageOrder[getStage(b)])
-  }, [filteredLessons])
+    return [...filteredLessons].sort((a, b) => {
+      if (sortBy === 'updated_desc') {
+        const diff = timeMs(b.updatedAt || b.createdAt) - timeMs(a.updatedAt || a.createdAt)
+        if (diff !== 0) return diff
+      } else if (sortBy === 'created_desc') {
+        const diff = timeMs(b.createdAt) - timeMs(a.createdAt)
+        if (diff !== 0) return diff
+      } else if (sortBy === 'created_asc') {
+        const diff = timeMs(a.createdAt) - timeMs(b.createdAt)
+        if (diff !== 0) return diff
+      } else if (sortBy === 'confidence_desc') {
+        const diff = b.confidence - a.confidence
+        if (diff !== 0) return diff
+      } else if (sortBy === 'hits_desc') {
+        const diff = b.stats.hits - a.stats.hits
+        if (diff !== 0) return diff
+      } else if (sortBy === 'settled_desc') {
+        const diff = b.stats.settled - a.stats.settled
+        if (diff !== 0) return diff
+      } else if (sortBy === 'wins_desc') {
+        const diff = b.stats.wins - a.stats.wins
+        if (diff !== 0) return diff
+      } else if (sortBy === 'avgDelta_desc') {
+        const diff = b.stats.avgDelta - a.stats.avgDelta
+        if (diff !== 0) return diff
+      } else if (sortBy === 'title_asc') {
+        return a.title.localeCompare(b.title, 'zh-CN')
+      }
+      const stDiff = stageOrder[getStage(a)] - stageOrder[getStage(b)]
+      if (stDiff !== 0) return stDiff
+      return b.confidence - a.confidence || b.stats.hits - a.stats.hits
+    })
+  }, [filteredLessons, sortBy])
+
+  const hasActiveFilter =
+    stageFilter !== 'all' || categoryFilter !== 'all' || originFilter !== 'all' || query.trim() !== ''
+
+  const triggerOptions = useMemo(() => {
+    const seen = new Set<string>()
+    for (const rf of reflections) {
+      if (rf.trigger_kind) seen.add(rf.trigger_kind)
+    }
+    return Array.from(seen)
+  }, [reflections])
+
+  const filteredReflections = useMemo(() => {
+    const q = auditQuery.trim().toLowerCase()
+    const base = reflections.filter((rf) => {
+      if (auditTriggerFilter !== 'all' && rf.trigger_kind !== auditTriggerFilter) return false
+      if (q) {
+        const linkedTitles = rf.lesson_ids.map((id) => lessonTitleById.get(id) || id)
+        const haystack = [rf.summary, rf.match_title, rf.match_id, rf.experiment_group, rf.turn_range, ...linkedTitles]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(q)) return false
+      }
+      return true
+    })
+    return [...base].sort((a, b) =>
+      auditSort === 'oldest' ? timeMs(a.created_at) - timeMs(b.created_at) : timeMs(b.created_at) - timeMs(a.created_at),
+    )
+  }, [reflections, auditTriggerFilter, auditQuery, auditSort, lessonTitleById])
+
+  const filteredGateRuns = useMemo(() => {
+    const q = auditQuery.trim().toLowerCase()
+    const base = gateRuns.filter((g) => {
+      if (auditVerdictFilter !== 'all' && g.verdict !== auditVerdictFilter) return false
+      if (q) {
+        const haystack = [g.lesson_title, g.lesson_id, g.summary, g.ruleset]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        if (!haystack.includes(q)) return false
+      }
+      return true
+    })
+    return [...base].sort((a, b) => {
+      if (auditSort === 'pain_desc') {
+        const diff = b.pain_improved - a.pain_improved
+        if (diff !== 0) return diff
+      }
+      return auditSort === 'oldest'
+        ? timeMs(a.created_at) - timeMs(b.created_at)
+        : timeMs(b.created_at) - timeMs(a.created_at)
+    })
+  }, [gateRuns, auditVerdictFilter, auditQuery, auditSort])
+
+  const hasAuditFilter =
+    auditQuery.trim() !== '' ||
+    (auditView === 'reflections' ? auditTriggerFilter !== 'all' : auditVerdictFilter !== 'all')
 
   const totalLessonPages = Math.max(1, Math.ceil(orderedFilteredLessons.length / lessonPageSize))
   const safeLessonPage = Math.min(lessonPage, totalLessonPages)
@@ -208,19 +350,19 @@ export function GlobalLessonsPanel({
     return orderedFilteredLessons.slice(start, start + lessonPageSize)
   }, [orderedFilteredLessons, safeLessonPage, lessonPageSize])
 
-  const totalReflectionPages = Math.max(1, Math.ceil(reflections.length / reflectionPageSize))
+  const totalReflectionPages = Math.max(1, Math.ceil(filteredReflections.length / reflectionPageSize))
   const safeReflectionPage = Math.min(reflectionPage, totalReflectionPages)
   const pagedReflections = useMemo(() => {
     const start = (safeReflectionPage - 1) * reflectionPageSize
-    return reflections.slice(start, start + reflectionPageSize)
-  }, [reflections, safeReflectionPage, reflectionPageSize])
+    return filteredReflections.slice(start, start + reflectionPageSize)
+  }, [filteredReflections, safeReflectionPage, reflectionPageSize])
 
-  const totalGatePages = Math.max(1, Math.ceil(gateRuns.length / gatePageSize))
+  const totalGatePages = Math.max(1, Math.ceil(filteredGateRuns.length / gatePageSize))
   const safeGatePage = Math.min(gatePage, totalGatePages)
   const pagedGateRuns = useMemo(() => {
     const start = (safeGatePage - 1) * gatePageSize
-    return gateRuns.slice(start, start + gatePageSize)
-  }, [gateRuns, safeGatePage, gatePageSize])
+    return filteredGateRuns.slice(start, start + gatePageSize)
+  }, [filteredGateRuns, safeGatePage, gatePageSize])
 
   function renderLessonCard(l: DynamicLesson) {
     const badge = statusBadge[l.status]
@@ -250,6 +392,11 @@ export function GlobalLessonsPanel({
             置信度 {(l.confidence * 100).toFixed(0)}% · 命中 {l.stats.hits} · 历史结算 {l.stats.settled}（胜{' '}
             {l.stats.wins} / 退 {l.stats.regressions} · 均分差 {l.stats.avgDelta >= 0 ? '+' : ''}
             {l.stats.avgDelta}）
+            {(l.updatedAt || l.createdAt) && (
+              <span className="ml-2 text-faint" title={`创建：${formatShortTime(l.createdAt) || '—'} / 更新：${formatShortTime(l.updatedAt) || '—'}`}>
+                {formatShortTime(l.updatedAt || l.createdAt)}
+              </span>
+            )}
           </span>
         </div>
 
@@ -577,117 +724,158 @@ export function GlobalLessonsPanel({
   }
 
   return (
-    <div className="space-y-4">
-      {/* Scope Header */}
-      <div className={panelCls + ' flex flex-wrap items-center justify-between gap-3'}>
-        <div className="min-w-0 space-y-1">
-          <div className="flex items-center gap-2">
-            <Globe className="h-4 w-4 shrink-0 text-lime" />
-            <h2 className="text-sm font-semibold text-text">全局经验库（所有对局共用）</h2>
+    <div className="flex flex-col gap-3 md:h-full md:min-h-0 md:overflow-hidden">
+      {/* Compact Scope Header + Inline KPI Summary + Actions */}
+      <div className="shrink-0 rounded-xl border border-line bg-panel px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-3">
+            <div className="flex items-center gap-2">
+              <Globe className="h-4 w-4 shrink-0 text-lime" />
+              <h2 className="text-sm font-semibold text-text">全局经验库</h2>
+            </div>
+
+            {data && (
+              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] num">
+                <span
+                  title="已验证稳定 / 人工锁定，跨局匹配生效"
+                  className="inline-flex items-center gap-1 rounded-md border border-lime/25 bg-lime/10 px-2 py-0.5 text-lime"
+                >
+                  生效 <strong>{counts.activeGlobal}</strong>
+                </span>
+                <span
+                  title="灰度实机验证中 / 等待离线盲评门禁"
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-ink px-2 py-0.5 text-muted"
+                >
+                  验证 <strong className="text-sky-300">{counts.trial}</strong>/<strong className="text-amber">{counts.pendingGate}</strong>
+                </span>
+                <span
+                  title="不参与任何对局的决策匹配"
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-ink px-2 py-0.5 text-muted"
+                >
+                  停用 <strong className="text-text">{counts.inactive}</strong>
+                </span>
+                <span
+                  title="全局盲评门禁战报累计（通过 / 总次）"
+                  className="inline-flex items-center gap-1 rounded-md border border-line bg-ink px-2 py-0.5 text-muted"
+                >
+                  门禁 <strong className="text-lime">{counts.gatePass}</strong>/{counts.gateTotal}
+                </span>
+              </div>
+            )}
           </div>
-          <p className="text-xs text-muted">
-            这里的所有经验均为全局跨局资产，不绑定单个对局或单个实验组。系统按验证成熟度划分为「正式全局生效」「实验验证中（灰度试用 / 待门禁）」「已停用 / 淘汰」。
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <select
-            aria-label="按规则集筛选"
-            className="rounded-lg border border-line-strong bg-ink px-2.5 py-2 text-xs text-text"
-            value={rulesetFilter}
-            disabled={!!busy}
-            onChange={(e) => onChangeRuleset(e.target.value)}
-          >
-            <option value="ALL">全部规则集</option>
-            {(data?.rulesets ?? ['RULESET_EXPANSION_2']).map((rs) => (
-              <option key={rs} value={rs}>
-                {rulesetLabel(rs)}（含全规则集）
-              </option>
-            ))}
-          </select>
-          <LibraryTransfer kind="lessons" onImported={onRefresh} notify={notify} />
-          <button type="button" className={buttonCls} disabled={!!busy} onClick={() => void onRefresh()}>
-            <RefreshCw className="mr-1.5 inline h-3 w-3" />
-            刷新
-          </button>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <select
+              aria-label="按规则集筛选"
+              className="rounded-lg border border-line-strong bg-ink px-2.5 py-1.5 text-xs text-text"
+              value={rulesetFilter}
+              disabled={!!busy}
+              onChange={(e) => onChangeRuleset(e.target.value)}
+            >
+              <option value="ALL">全部规则集</option>
+              {(data?.rulesets ?? ['RULESET_EXPANSION_2']).map((rs) => (
+                <option key={rs} value={rs}>
+                  {rulesetLabel(rs)}（含全规则集）
+                </option>
+              ))}
+            </select>
+            <LibraryTransfer kind="lessons" onImported={onRefresh} notify={notify} />
+            <button
+              type="button"
+              className={buttonCls + ' py-1.5'}
+              disabled={!!busy}
+              onClick={() => void onRefresh()}
+            >
+              <RefreshCw className="mr-1.5 inline h-3 w-3" />
+              刷新
+            </button>
+          </div>
         </div>
       </div>
 
-      {error && <p className="text-sm text-amber">{error}</p>}
-      {loading && !data && <p className="text-sm text-muted">读取全局经验库中…</p>}
+      {error && <p className="shrink-0 text-sm text-amber">{error}</p>}
+      {loading && !data && <p className="shrink-0 text-sm text-muted">读取全局经验库中…</p>}
 
       {data && (
         <>
-          {/* Global-Only KPI Cards */}
-          <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-            <div className={panelCls}>
-              <div className="text-xs text-muted">正式全局生效</div>
-              <div className="mt-1.5 font-display text-3xl font-semibold text-lime num">
-                {counts.activeGlobal}
+          {/* Fixed Sub-tabs + Library Toolbar */}
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-line">
+            <nav className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                aria-pressed={subTab === 'library'}
+                onClick={() => setSubTab('library')}
+                className={
+                  'border-b-2 px-3 py-2 text-xs sm:text-sm ' +
+                  (subTab === 'library'
+                    ? 'border-lime font-medium text-lime'
+                    : 'border-transparent text-muted hover:text-text')
+                }
+              >
+                经验目录（{counts.total}）
+              </button>
+              <button
+                type="button"
+                aria-pressed={subTab === 'audit'}
+                onClick={() => setSubTab('audit')}
+                className={
+                  'border-b-2 px-3 py-2 text-xs sm:text-sm ' +
+                  (subTab === 'audit'
+                    ? 'border-lime font-medium text-lime'
+                    : 'border-transparent text-muted hover:text-text')
+                }
+              >
+                进化日志（复盘 {reflections.length} · 门禁 {gateRuns.length}）
+              </button>
+            </nav>
+
+            {subTab === 'library' ? (
+              <div className="pb-1.5 text-[11px] text-faint">
+                匹配 <strong className="font-mono text-text num">{orderedFilteredLessons.length}</strong> / {counts.total} 条
+                {hasActiveFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStageFilter('all')
+                      setCategoryFilter('all')
+                      setOriginFilter('all')
+                      setQuery('')
+                    }}
+                    className="ml-2 text-lime hover:underline"
+                  >
+                    重置筛选
+                  </button>
+                )}
               </div>
-              <div className="mt-1 text-[11px] text-faint">已验证稳定 / 人工锁定，跨局匹配生效</div>
-            </div>
-            <div className={panelCls}>
-              <div className="text-xs text-muted">实验验证中（灰度 / 待门禁）</div>
-              <div className="mt-1.5 font-display text-3xl font-semibold num">
-                <span className="text-sky-300">{counts.trial}</span>
-                <span className="mx-1 text-lg text-muted">/</span>
-                <span className="text-amber">{counts.pendingGate}</span>
+            ) : (
+              <div className="pb-1.5 text-[11px] text-faint">
+                当前显示{' '}
+                <strong className="font-mono text-text num">
+                  {auditView === 'reflections' ? filteredReflections.length : filteredGateRuns.length}
+                </strong>{' '}
+                / {auditView === 'reflections' ? reflections.length : gateRuns.length} 条
+                {hasAuditFilter && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAuditQuery('')
+                      setAuditTriggerFilter('all')
+                      setAuditVerdictFilter('all')
+                    }}
+                    className="ml-2 text-lime hover:underline"
+                  >
+                    重置筛选
+                  </button>
+                )}
               </div>
-              <div className="mt-1 text-[11px] text-faint">灰度实机验证中 / 等待离线盲评门禁</div>
-            </div>
-            <div className={panelCls}>
-              <div className="text-xs text-muted">已停用 / 已淘汰</div>
-              <div className="mt-1.5 font-display text-3xl font-semibold text-muted num">
-                {counts.inactive}
-              </div>
-              <div className="mt-1 text-[11px] text-faint">不参与任何对局的决策匹配</div>
-            </div>
-            <div className={panelCls}>
-              <div className="text-xs text-muted">离线门禁通过 / 总次</div>
-              <div className="mt-1.5 font-display text-3xl font-semibold num">
-                <span className="text-lime">{counts.gatePass}</span>
-                <span className="mx-1 text-lg text-muted">/</span>
-                <span className="text-text">{counts.gateTotal}</span>
-              </div>
-              <div className="mt-1 text-[11px] text-faint">全局盲评门禁战报累计</div>
-            </div>
+            )}
           </div>
 
-          {/* Global Sub-tabs */}
-          <nav className="flex flex-wrap items-center gap-1 border-b border-line">
-            <button
-              type="button"
-              aria-pressed={subTab === 'library'}
-              onClick={() => setSubTab('library')}
-              className={
-                'border-b-2 px-3 py-2.5 text-sm ' +
-                (subTab === 'library'
-                  ? 'border-lime font-medium text-lime'
-                  : 'border-transparent text-muted hover:text-text')
-              }
-            >
-              经验目录（{counts.total}）
-            </button>
-            <button
-              type="button"
-              aria-pressed={subTab === 'audit'}
-              onClick={() => setSubTab('audit')}
-              className={
-                'border-b-2 px-3 py-2.5 text-sm ' +
-                (subTab === 'audit'
-                  ? 'border-lime font-medium text-lime'
-                  : 'border-transparent text-muted hover:text-text')
-              }
-            >
-              全对局进化日志（复盘 {reflections.length} · 门禁 {gateRuns.length}）
-            </button>
-          </nav>
-
-          {/* Sub-tab 1: Lesson Library */}
+          {/* Sub-tab 1: Lesson Library (Fixed Toolbar + Scrollable List + Pinned Pagination) */}
           {subTab === 'library' && (
-            <div className="space-y-4">
+            <div className="flex flex-col gap-3 md:flex-1 md:min-h-0 md:overflow-hidden">
               {highlightedLessonId && (
-                <div className="flex items-center justify-between rounded-lg border border-lime/40 bg-lime/10 px-3 py-2 text-xs text-lime">
+                <div className="shrink-0 flex items-center justify-between rounded-lg border border-lime/40 bg-lime/10 px-3 py-2 text-xs text-lime">
                   <span>已定位到经验：{lessonTitleById.get(highlightedLessonId) || highlightedLessonId}</span>
                   <button type="button" onClick={onClearHighlight} className="underline">
                     清除高亮
@@ -695,15 +883,15 @@ export function GlobalLessonsPanel({
                 </div>
               )}
 
-              {/* Filters */}
-              <div className="flex flex-wrap items-center justify-between gap-3">
-                <div className="flex flex-wrap items-center gap-1.5">
+              {/* Organized Filters / Search / Sort Toolbar */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1">
                   {(
                     [
                       ['all', `全部 (${counts.total})`],
-                      ['active_global', `正式全局生效 (${counts.activeGlobal})`],
-                      ['verifying', `实验验证中 (${counts.verifying})`],
-                      ['inactive', `已停用 / 淘汰 (${counts.inactive})`],
+                      ['active_global', `生效 (${counts.activeGlobal})`],
+                      ['verifying', `验证中 (${counts.verifying})`],
+                      ['inactive', `已停用 (${counts.inactive})`],
                     ] as Array<[StageFilter, string]>
                   ).map(([key, label]) => (
                     <button
@@ -724,6 +912,20 @@ export function GlobalLessonsPanel({
 
                 <div className="flex flex-wrap items-center gap-2">
                   <select
+                    aria-label="按分类筛选"
+                    value={categoryFilter}
+                    onChange={(e) => setCategoryFilter(e.target.value)}
+                    className="rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+                  >
+                    <option value="all">全部分类</option>
+                    {categoryOptions.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {categoryLabel[cat] || cat}
+                      </option>
+                    ))}
+                  </select>
+
+                  <select
                     aria-label="按来源筛选"
                     value={originFilter}
                     onChange={(e) => setOriginFilter(e.target.value as OriginFilter)}
@@ -734,39 +936,60 @@ export function GlobalLessonsPanel({
                     <option value="auto_reflect">自动复盘提炼</option>
                     <option value="user_feedback">玩家偏好与纠偏</option>
                   </select>
-                  <button
-                    type="button"
-                    aria-pressed={originFilter === 'user_feedback'}
-                    onClick={() => setOriginFilter(originFilter === 'user_feedback' ? 'all' : 'user_feedback')}
-                    className={
-                      'rounded-lg border px-2.5 py-1.5 text-xs transition-colors ' +
-                      (originFilter === 'user_feedback'
-                        ? 'border-purple-400/60 bg-purple-400/15 font-medium text-purple-200'
-                        : 'border-line bg-panel text-muted hover:text-text')
-                    }
-                  >
-                    仅看玩家偏好 ({lessons.filter((l) => l.origin === 'user_feedback').length})
-                  </button>
-                  <div className="relative w-56">
+
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2 py-1 text-xs text-muted">
+                    <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-lime" />
+                    <select
+                      aria-label="排序方式"
+                      value={sortBy}
+                      onChange={(e) => setSortBy(e.target.value as LessonSort)}
+                      className="bg-transparent text-xs text-text focus:outline-none"
+                    >
+                      <option value="stage" className="bg-panel text-text">按状态优先</option>
+                      <option value="updated_desc" className="bg-panel text-text">最近更新</option>
+                      <option value="created_desc" className="bg-panel text-text">最新创建</option>
+                      <option value="created_asc" className="bg-panel text-text">最早创建</option>
+                      <option value="confidence_desc" className="bg-panel text-text">置信度最高</option>
+                      <option value="hits_desc" className="bg-panel text-text">命中最多</option>
+                      <option value="settled_desc" className="bg-panel text-text">结算最多</option>
+                      <option value="wins_desc" className="bg-panel text-text">胜场最多</option>
+                      <option value="avgDelta_desc" className="bg-panel text-text">均分差最高</option>
+                      <option value="title_asc" className="bg-panel text-text">标题排序</option>
+                    </select>
+                  </label>
+
+                  <div className="relative w-56 sm:w-64">
                     <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
                     <input
                       value={query}
                       onChange={(e) => setQuery(e.target.value)}
-                      placeholder="搜索标题、内容或来源对局…"
-                      className="w-full rounded-lg border border-line bg-panel py-1.5 pl-8 pr-2.5 text-xs text-text placeholder:text-faint"
+                      placeholder="搜索标题、建议或来源对局…"
+                      className="w-full rounded-lg border border-line bg-panel py-1.5 pl-8 pr-7 text-xs text-text placeholder:text-faint"
                     />
+                    {query && (
+                      <button
+                        type="button"
+                        aria-label="清除搜索"
+                        onClick={() => setQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-faint hover:text-text"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
                   </div>
                 </div>
               </div>
 
               {orderedFilteredLessons.length === 0 ? (
-                <div className={panelCls + ' py-8 text-center text-xs text-muted'}>
+                <div className={panelCls + ' py-10 text-center text-xs text-muted'}>
                   当前筛选条件下没有匹配的经验。
                 </div>
               ) : (
-                <div className="space-y-3">
-                  {pagedLessons.map(renderLessonCard)}
-                  <div className={panelCls + ' py-3'}>
+                <div className="flex flex-col gap-2.5 md:flex-1 md:min-h-0 md:overflow-hidden">
+                  <div className="space-y-2.5 md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
+                    {pagedLessons.map(renderLessonCard)}
+                  </div>
+                  <div className={'shrink-0 rounded-xl border border-line bg-panel px-4 py-2.5'}>
                     <Pagination
                       page={safeLessonPage}
                       pageSize={lessonPageSize}
@@ -782,25 +1005,143 @@ export function GlobalLessonsPanel({
             </div>
           )}
 
-          {/* Sub-tab 2: Global Evolution Audit Log (All Matches + All Gate Runs, Independently Paginated) */}
+          {/* Sub-tab 2: Global Evolution Audit Log (Clean Switcher + Filter/Sort/Search + Scrollable List) */}
           {subTab === 'audit' && (
-            <div className="space-y-3">
-              <p className="text-xs text-muted">
-                以下两栏均为全对局范围：左侧展示各对局触发的自动复盘与玩家纠偏归纳记录，右侧展示候选经验的离线门禁盲评战报。两栏支持各自独立翻页。
-              </p>
-              <div className="grid gap-4 lg:grid-cols-2 items-start">
-                <div className="space-y-3">
-                  <h3 className="text-sm font-medium">全对局复盘与意见归纳流水（{reflections.length}）</h3>
-                  {!reflections.length ? (
-                    <div className={panelCls + ' text-xs text-muted'}>
-                      尚无归纳记录。低分/事故回合及你在回合里提出的意见会在空闲时自动归纳并记录于此。
-                    </div>
+            <div className="flex flex-col gap-3 md:flex-1 md:min-h-0 md:overflow-hidden">
+              {/* Fixed Audit Toolbar */}
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
+                <div
+                  role="group"
+                  aria-label="进化日志类型切换"
+                  className="inline-flex items-center rounded-lg border border-line bg-panel p-0.5 text-xs"
+                >
+                  <button
+                    type="button"
+                    aria-pressed={auditView === 'reflections'}
+                    onClick={() => {
+                      setAuditView('reflections')
+                      if (auditSort === 'pain_desc') setAuditSort('newest')
+                    }}
+                    className={
+                      'rounded-md px-3 py-1.5 font-medium transition-colors ' +
+                      (auditView === 'reflections'
+                        ? 'bg-raised text-lime'
+                        : 'text-muted hover:text-text')
+                    }
+                  >
+                    复盘流水 ({reflections.length})
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={auditView === 'gates'}
+                    onClick={() => setAuditView('gates')}
+                    className={
+                      'rounded-md px-3 py-1.5 font-medium transition-colors ' +
+                      (auditView === 'gates'
+                        ? 'bg-raised text-lime'
+                        : 'text-muted hover:text-text')
+                    }
+                  >
+                    门禁战报 ({gateRuns.length})
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {auditView === 'reflections' ? (
+                    <select
+                      aria-label="按触发类型筛选"
+                      value={auditTriggerFilter}
+                      onChange={(e) => setAuditTriggerFilter(e.target.value)}
+                      className="rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+                    >
+                      <option value="all">全部类型</option>
+                      {triggerOptions.map((tk) => (
+                        <option key={tk} value={tk}>
+                          {triggerLabel[tk] || tk}
+                        </option>
+                      ))}
+                    </select>
                   ) : (
-                    <>
+                    <select
+                      aria-label="按门禁结论筛选"
+                      value={auditVerdictFilter}
+                      onChange={(e) => setAuditVerdictFilter(e.target.value as AuditVerdictFilter)}
+                      className="rounded-lg border border-line bg-panel px-2.5 py-1.5 text-xs text-text"
+                    >
+                      <option value="all">全部结论</option>
+                      <option value="pass">通过→灰度</option>
+                      <option value="fail">未过→淘汰</option>
+                      <option value="inconclusive">样本不足</option>
+                    </select>
+                  )}
+
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-panel px-2 py-1 text-xs text-muted">
+                    <ArrowUpDown className="h-3.5 w-3.5 shrink-0 text-lime" />
+                    <select
+                      aria-label="日志排序方式"
+                      value={auditSort}
+                      onChange={(e) => setAuditSort(e.target.value as AuditSort)}
+                      className="bg-transparent text-xs text-text focus:outline-none"
+                    >
+                      <option value="newest" className="bg-panel text-text">最新优先</option>
+                      <option value="oldest" className="bg-panel text-text">最早优先</option>
+                      {auditView === 'gates' && (
+                        <option value="pain_desc" className="bg-panel text-text">痛点改善最多</option>
+                      )}
+                    </select>
+                  </label>
+
+                  <div className="relative w-56 sm:w-64">
+                    <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-faint" />
+                    <input
+                      value={auditQuery}
+                      onChange={(e) => setAuditQuery(e.target.value)}
+                      placeholder={
+                        auditView === 'reflections'
+                          ? '搜索摘要、对局或产出经验…'
+                          : '搜索经验标题、结论或摘要…'
+                      }
+                      className="w-full rounded-lg border border-line bg-panel py-1.5 pl-8 pr-7 text-xs text-text placeholder:text-faint"
+                    />
+                    {auditQuery && (
+                      <button
+                        type="button"
+                        aria-label="清除日志搜索"
+                        onClick={() => setAuditQuery('')}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 text-faint hover:text-text"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Scrollable List + Pinned Pagination */}
+              {auditView === 'reflections' ? (
+                filteredReflections.length === 0 ? (
+                  <div className={panelCls + ' py-10 text-center text-xs text-muted'}>
+                    {reflections.length
+                      ? '当前筛选条件下没有匹配的复盘记录。'
+                      : '尚无归纳记录。低分/事故回合及你在回合里提出的意见会在空闲时自动归纳并记录于此。'}
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2.5 md:flex-1 md:min-h-0 md:overflow-hidden">
+                    <div className="space-y-2.5 md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
                       {pagedReflections.map((rf) => (
-                        <div key={rf.id} className={panelCls + ' space-y-2'}>
+                        <div key={rf.id} className={panelCls + ' space-y-2 py-3'}>
                           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
                             <div className="flex flex-wrap items-center gap-1.5">
+                              <span
+                                className={
+                                  'rounded border px-1.5 py-0.5 text-[11px] ' +
+                                  (rf.trigger_kind === 'user_feedback'
+                                    ? 'border-purple-400/40 bg-purple-400/10 text-purple-300'
+                                    : 'border-line bg-ink text-muted')
+                                }
+                              >
+                                {triggerLabel[rf.trigger_kind] || rf.trigger_kind}
+                              </span>
                               <span className="font-mono text-lime">{rf.turn_range}</span>
                               {rf.match_id && (
                                 <button
@@ -821,13 +1162,13 @@ export function GlobalLessonsPanel({
                                 </button>
                               )}
                             </div>
-                            <span className={rf.trigger_kind === 'user_feedback' ? 'text-purple-300' : ''}>
-                              {triggerLabel[rf.trigger_kind] || rf.trigger_kind}
+                            <span className="font-mono text-[11px] text-faint num">
+                              {formatShortTime(rf.created_at)}
                             </span>
                           </div>
-                          <p className="text-sm">{rf.summary}</p>
+                          <p className="text-[13px] leading-relaxed text-text/90">{rf.summary}</p>
                           <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
-                            <span>产出 / 更新全局经验：</span>
+                            <span className="text-faint">产出经验：</span>
                             {rf.lesson_ids.length ? (
                               rf.lesson_ids.map((lid) => (
                                 <button
@@ -836,6 +1177,7 @@ export function GlobalLessonsPanel({
                                   onClick={() => {
                                     setSubTab('library')
                                     setStageFilter('all')
+                                    setCategoryFilter('all')
                                     setOriginFilter('all')
                                     setQuery(lessonTitleById.get(lid) || lid)
                                   }}
@@ -845,103 +1187,103 @@ export function GlobalLessonsPanel({
                                 </button>
                               ))
                             ) : (
-                              <span>未新增（已有覆盖或一次性操作）</span>
+                              <span className="text-faint">未新增（已有覆盖或一次性操作）</span>
                             )}
                           </div>
                         </div>
                       ))}
-                      <div className={panelCls + ' py-2.5'}>
-                        <Pagination
-                          compact
-                          page={safeReflectionPage}
-                          pageSize={reflectionPageSize}
-                          totalItems={reflections.length}
-                          onPageChange={setReflectionPage}
-                          onPageSizeChange={setReflectionPageSize}
-                          pageSizeOptions={[10, 20, 50]}
-                          itemLabel="条复盘"
-                        />
-                      </div>
-                    </>
-                  )}
-                </div>
-
-                <div className="space-y-3">
-                  <h3 className="text-sm font-medium">离线门禁与盲评战报（{gateRuns.length}）</h3>
-                  {!gateRuns.length ? (
-                    <div className={panelCls + ' text-xs text-muted'}>
-                      尚无门禁记录。自动提炼的候选经验会在空闲时抽取痛点样本与高分锚点样本进行离线回放与盲评。
                     </div>
-                  ) : (
-                    <>
-                      {pagedGateRuns.map((g) => (
-                        <details key={g.id} className={panelCls + ' group'}>
-                          <summary className="flex cursor-pointer list-none items-center gap-2 text-sm">
-                            <ChevronRight className="h-4 w-4 shrink-0 text-muted group-open:rotate-90" />
-                            <span
-                              className={
-                                'shrink-0 rounded px-1.5 py-0.5 text-xs ' +
-                                (g.verdict === 'pass'
-                                  ? 'bg-lime/15 text-lime'
-                                  : g.verdict === 'fail'
-                                    ? 'bg-amber/15 text-amber'
-                                    : 'bg-ink text-muted')
-                              }
-                            >
-                              {g.verdict === 'pass' ? '通过→灰度' : g.verdict === 'fail' ? '未过→淘汰' : '样本不足'}
-                            </span>
-                            <b className="min-w-0 flex-1 truncate">{g.lesson_title}</b>
-                            <span className="shrink-0 text-xs text-muted num">
-                              痛点 {g.pain_improved}/{g.pain_tested} · 锚点退步 {g.anchor_regressed}/{g.anchor_tested}
-                            </span>
-                          </summary>
-                          <div className="mt-3 space-y-2 border-t border-line pt-3 text-xs">
-                            <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
-                              <span>{g.summary}</span>
-                              {g.ruleset && (
-                                <span className="rounded bg-ink px-1.5 py-0.5 text-[11px]">
-                                  {rulesetLabel(g.ruleset)}
-                                </span>
-                              )}
-                            </div>
-                            {(g.details_json || []).map((d, idx) => (
-                              <div key={idx} className="space-y-1 rounded bg-ink p-2.5">
-                                <div className="flex items-center justify-between">
-                                  <span className="font-mono text-text">
-                                    T{d.turn} · {d.kind === 'pain' ? '痛点样本' : '高分锚点'}
-                                  </span>
-                                  <span className={d.passed ? 'text-lime' : 'text-amber'}>
-                                    盲评：
-                                    {d.judgeWinner === 'proposed'
-                                      ? '新方案胜'
-                                      : d.judgeWinner === 'baseline'
-                                        ? '旧方案胜'
-                                        : '平局'}{' '}
-                                    · 高风险 {d.baselineHighRisks}→{d.proposedHighRisks}
-                                  </span>
-                                </div>
-                                <p className="text-muted">盲评理由：{d.judgeReason}</p>
-                              </div>
-                            ))}
-                          </div>
-                        </details>
-                      ))}
-                      <div className={panelCls + ' py-2.5'}>
-                        <Pagination
-                          compact
-                          page={safeGatePage}
-                          pageSize={gatePageSize}
-                          totalItems={gateRuns.length}
-                          onPageChange={setGatePage}
-                          onPageSizeChange={setGatePageSize}
-                          pageSizeOptions={[10, 20, 50]}
-                          itemLabel="条战报"
-                        />
-                      </div>
-                    </>
-                  )}
+                    <div className="shrink-0 rounded-xl border border-line bg-panel px-4 py-2.5">
+                      <Pagination
+                        page={safeReflectionPage}
+                        pageSize={reflectionPageSize}
+                        totalItems={filteredReflections.length}
+                        onPageChange={setReflectionPage}
+                        onPageSizeChange={setReflectionPageSize}
+                        pageSizeOptions={[10, 20, 50]}
+                        itemLabel="条复盘"
+                      />
+                    </div>
+                  </div>
+                )
+              ) : filteredGateRuns.length === 0 ? (
+                <div className={panelCls + ' py-10 text-center text-xs text-muted'}>
+                  {gateRuns.length
+                    ? '当前筛选条件下没有匹配的门禁战报。'
+                    : '尚无门禁记录。自动提炼的候选经验会在空闲时抽取痛点样本与高分锚点样本进行离线回放与盲评。'}
                 </div>
-              </div>
+              ) : (
+                <div className="flex flex-col gap-2.5 md:flex-1 md:min-h-0 md:overflow-hidden">
+                  <div className="space-y-2 md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
+                    {pagedGateRuns.map((g) => (
+                      <details key={g.id} className={panelCls + ' group py-3'}>
+                        <summary className="flex cursor-pointer list-none items-center gap-2 text-sm">
+                          <ChevronRight className="h-4 w-4 shrink-0 text-muted group-open:rotate-90" />
+                          <span
+                            className={
+                              'shrink-0 rounded px-1.5 py-0.5 text-xs ' +
+                              (g.verdict === 'pass'
+                                ? 'bg-lime/15 text-lime'
+                                : g.verdict === 'fail'
+                                  ? 'bg-amber/15 text-amber'
+                                  : 'bg-ink text-muted')
+                            }
+                          >
+                            {g.verdict === 'pass' ? '通过→灰度' : g.verdict === 'fail' ? '未过→淘汰' : '样本不足'}
+                          </span>
+                          <b className="min-w-0 flex-1 truncate text-[13px]">{g.lesson_title}</b>
+                          <span className="shrink-0 font-mono text-[11px] text-muted num">
+                            痛点 {g.pain_improved}/{g.pain_tested} · 锚点退 {g.anchor_regressed}/{g.anchor_tested}
+                          </span>
+                          <span className="hidden shrink-0 font-mono text-[11px] text-faint sm:inline num">
+                            {formatShortTime(g.created_at)}
+                          </span>
+                        </summary>
+                        <div className="mt-3 space-y-2 border-t border-line pt-3 text-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-muted">
+                            <span>{g.summary}</span>
+                            {g.ruleset && (
+                              <span className="rounded bg-ink px-1.5 py-0.5 text-[11px]">
+                                {rulesetLabel(g.ruleset)}
+                              </span>
+                            )}
+                          </div>
+                          {(g.details_json || []).map((d, idx) => (
+                            <div key={idx} className="space-y-1 rounded bg-ink p-2.5">
+                              <div className="flex items-center justify-between">
+                                <span className="font-mono text-text">
+                                  T{d.turn} · {d.kind === 'pain' ? '痛点样本' : '高分锚点'}
+                                </span>
+                                <span className={d.passed ? 'text-lime' : 'text-amber'}>
+                                  盲评：
+                                  {d.judgeWinner === 'proposed'
+                                    ? '新方案胜'
+                                    : d.judgeWinner === 'baseline'
+                                      ? '旧方案胜'
+                                      : '平局'}{' '}
+                                  · 高风险 {d.baselineHighRisks}→{d.proposedHighRisks}
+                                </span>
+                              </div>
+                              <p className="text-muted">盲评理由：{d.judgeReason}</p>
+                            </div>
+                          ))}
+                        </div>
+                      </details>
+                    ))}
+                  </div>
+                  <div className="shrink-0 rounded-xl border border-line bg-panel px-4 py-2.5">
+                    <Pagination
+                      page={safeGatePage}
+                      pageSize={gatePageSize}
+                      totalItems={filteredGateRuns.length}
+                      onPageChange={setGatePage}
+                      onPageSizeChange={setGatePageSize}
+                      pageSizeOptions={[10, 20, 50]}
+                      itemLabel="条战报"
+                    />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </>

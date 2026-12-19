@@ -115,6 +115,8 @@ export type DynamicLesson = {
   }
   sourcePlanIds: string[]
   sources?: LessonSourceRef[]
+  createdAt?: string
+  updatedAt?: string
 }
 
 export type GateRun = {

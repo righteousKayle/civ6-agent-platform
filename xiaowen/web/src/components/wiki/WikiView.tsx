@@ -215,9 +215,9 @@ export function WikiView({ onSyncWiki }: WikiViewProps) {
   }
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-4 md:h-full md:min-h-0 md:overflow-hidden">
       {/* Header Card */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-line bg-panel p-5">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-line bg-panel p-5">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-raised text-lime">
             <BookOpen className="h-5 w-5" strokeWidth={1.75} />
@@ -242,7 +242,7 @@ export function WikiView({ onSyncWiki }: WikiViewProps) {
       </div>
 
       {/* Category Tabs + Search */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap gap-1.5">
           {WIKI_CATEGORIES.map((cat) => {
             const active = category === cat.id
@@ -283,7 +283,7 @@ export function WikiView({ onSyncWiki }: WikiViewProps) {
       </div>
 
       {/* Result Count Hint */}
-      <div className="flex items-center justify-between text-[12px] text-faint">
+      <div className="shrink-0 flex items-center justify-between text-[12px] text-faint">
         <span>
           当前匹配 <strong className="font-mono text-text">{total}</strong> 篇词条
           {loading ? '（加载中…）' : ''}
@@ -303,12 +303,13 @@ export function WikiView({ onSyncWiki }: WikiViewProps) {
       </div>
 
       {loadError && (
-        <div className="rounded-[12px] border border-amber/40 bg-amber/10 px-4 py-3 text-[13px] text-amber">
+        <div className="shrink-0 rounded-[12px] border border-amber/40 bg-amber/10 px-4 py-3 text-[13px] text-amber">
           {loadError}
         </div>
       )}
 
-      {/* Encyclopedia Cards Grid */}
+      {/* Encyclopedia Cards Grid (Scrollable List Area) */}
+      <div className="md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
       {!loading && items.length === 0 ? (
         <div className="rounded-[16px] border border-line bg-panel px-6 py-12 text-center text-[13px] text-muted">
           当前筛选条件下没有匹配的百科词条。
@@ -361,10 +362,11 @@ export function WikiView({ onSyncWiki }: WikiViewProps) {
           })}
         </div>
       )}
+      </div>
 
       {/* Standard Pagination Bar */}
       {total > 0 && (
-        <div className="rounded-[14px] border border-line bg-panel px-5 py-3">
+        <div className="shrink-0 rounded-[14px] border border-line bg-panel px-5 py-3">
           <Pagination
             page={page}
             pageSize={pageSize}

@@ -92,9 +92,9 @@ export function StrategiesView({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-4 md:h-full md:min-h-0 md:overflow-hidden">
       {/* Header Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-line bg-panel p-5">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-line bg-panel p-5">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-[10px] bg-raised text-lime">
             <Layers className="h-5 w-5" strokeWidth={1.75} />
@@ -121,7 +121,7 @@ export function StrategiesView({
       </div>
 
       {/* Filter Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap gap-1.5">
           {STRATEGY_CATEGORIES.map((cat) => {
             const active = category === cat.id
@@ -154,13 +154,14 @@ export function StrategiesView({
       </div>
 
       {/* Strategy List */}
-      <div className="overflow-hidden rounded-[16px] border border-line bg-panel">
+      <div className="flex flex-col overflow-hidden rounded-[16px] border border-line bg-panel md:flex-1 md:min-h-0">
         {filtered.length === 0 ? (
           <div className="px-5 py-10 text-center text-[13px] text-muted">
             当前筛选条件下没有匹配的策略条目。
           </div>
         ) : (
           <>
+            <div className="md:flex-1 md:min-h-0 md:overflow-y-auto">
             {pagedStrategies.map((s, idx) => (
               <div
                 key={s.id}
@@ -209,7 +210,8 @@ export function StrategiesView({
                 </div>
               </div>
             ))}
-            <div className="border-t border-line bg-ink/40 px-5 py-3">
+            </div>
+            <div className="shrink-0 border-t border-line bg-ink/40 px-5 py-3">
               <Pagination
                 page={safePage}
                 pageSize={pageSize}

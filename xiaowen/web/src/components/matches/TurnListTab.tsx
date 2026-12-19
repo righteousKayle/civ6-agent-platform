@@ -56,7 +56,7 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
   }
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4 md:h-full md:min-h-0 md:overflow-y-auto md:pr-1">
       {turns.length >= 2 && (
         <div className="space-y-2">
           <div className="flex items-center justify-end">
@@ -82,8 +82,8 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
         </div>
       )}
 
-      <div className="overflow-hidden rounded-[16px] border border-line bg-panel">
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-5 py-3.5">
+      <div className="rounded-[16px] border border-line bg-panel">
+        <div className="sticky top-0 z-10 flex flex-wrap items-center justify-between gap-3 rounded-t-[16px] border-b border-line bg-panel/95 px-5 py-3.5 backdrop-blur-sm">
           <div>
             <h3 className="font-display text-[15px] font-semibold text-text">回合运行记录</h3>
             <p className="text-[12px] text-muted">每行代表一个回合，点击任意行进入资源属性与思考链路详情</p>
@@ -227,7 +227,7 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
               })}
             </div>
 
-            <div className="border-t border-line bg-ink/40 px-5 py-3">
+            <div className="rounded-b-[16px] border-t border-line bg-ink/40 px-5 py-3">
               <Pagination
                 page={safePage}
                 pageSize={pageSize}

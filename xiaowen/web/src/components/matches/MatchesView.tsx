@@ -278,7 +278,7 @@ export function MatchesView({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="flex flex-col gap-5 md:h-full md:min-h-0 md:overflow-hidden">
       {groupMatch && (
         <dialog
           ref={(dialog) => {
@@ -357,6 +357,8 @@ export function MatchesView({
         </dialog>
       )}
 
+      {/* Fixed Top Section: KPI Row + Section Header & Actions */}
+      <div className="shrink-0 space-y-5">
       {/* KPI Row */}
       <div className="grid grid-cols-2 gap-3 md:gap-5 lg:grid-cols-4">
         <KpiTile
@@ -474,6 +476,10 @@ export function MatchesView({
         </div>
       </div>
 
+      </div>
+
+      {/* Scrollable Matches List Area */}
+      <div className="space-y-6 md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
       {/* Ongoing Opening Groups Grid */}
       {ongoingGroups.length === 0 ? (
         <div className="rounded-[16px] border border-dashed border-line-strong bg-panel/60 px-6 py-10 text-center">
@@ -883,6 +889,7 @@ export function MatchesView({
             </div>
           </div>
         )}
+      </div>
       </div>
 
       {liveConfigOpen && (

@@ -144,13 +144,13 @@ export function AppShell({
           </div>
         </header>
 
-        {/* Main Workspace Scroll Container */}
-        <main className="flex-1 min-h-0 md:overflow-y-auto">
-          <div className="mx-auto w-full max-w-[1360px] px-4 py-5 md:px-8 md:py-6">
+        {/* Main Workspace Container (Header fixed, inner views own their list scrolling) */}
+        <main className="flex flex-1 min-h-0 flex-col md:overflow-hidden">
+          <div className="mx-auto flex w-full max-w-[1360px] flex-1 min-h-0 flex-col px-4 py-5 md:px-8 md:py-5">
             {children}
 
-            {/* Footer Strip */}
-            <footer className="mt-8 flex flex-col gap-2 border-t border-line pt-4 text-[12px] text-faint sm:flex-row sm:items-center sm:justify-between">
+            {/* Footer Strip (compact on mobile, hidden on desktop to maximize list scroll area) */}
+            <footer className="mt-6 flex flex-col gap-2 border-t border-line pt-4 text-[12px] text-faint sm:flex-row sm:items-center sm:justify-between md:hidden">
               <div>
                 {BRAND.name} · {BRAND.subtitle}
               </div>

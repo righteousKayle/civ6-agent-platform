@@ -97,9 +97,11 @@ export function MatchDetailView({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="flex flex-col gap-3 md:h-full md:min-h-0 md:overflow-hidden">
+      {/* Fixed Header Area */}
+      <div className="shrink-0 space-y-3">
       {/* Match Header Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-line bg-panel p-5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-[16px] border border-line bg-panel px-4 py-3.5">
         <div className="flex items-start gap-3">
           <button
             type="button"
@@ -210,10 +212,16 @@ export function MatchDetailView({
         )}
       </div>
 
+      </div>
+
       {tab === 'config' ? (
-        <MatchConfigTab config={config} strategies={strategies} modelPreset={modelPreset} onSave={onSaveConfig} />
+        <div className="md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
+          <MatchConfigTab config={config} strategies={strategies} modelPreset={modelPreset} onSave={onSaveConfig} />
+        </div>
       ) : (
-        <TurnListTab turns={turns} compactRows={compactRows} onSelectTurn={onSelectTurn} />
+        <div className="md:flex-1 md:min-h-0 md:flex md:flex-col md:overflow-hidden">
+          <TurnListTab turns={turns} compactRows={compactRows} onSelectTurn={onSelectTurn} />
+        </div>
       )}
     </div>
   )

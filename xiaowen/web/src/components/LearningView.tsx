@@ -232,12 +232,12 @@ export function LearningView({
     expData?.worker
 
   return (
-    <section className="space-y-4 pb-8">
+    <section className="flex flex-col gap-4 md:h-full md:min-h-0 md:overflow-hidden">
       {/* Top-Level 3-Scope Architecture Switcher */}
       <div
         role="tablist"
         aria-label="复盘与学习层级切换"
-        className="grid grid-cols-1 gap-2.5 md:grid-cols-3"
+        className="shrink-0 grid grid-cols-1 gap-2.5 md:grid-cols-3"
       >
         {SCOPE_ITEMS.map((item) => {
           const Icon = item.icon
@@ -277,7 +277,7 @@ export function LearningView({
 
       {/* Subtle Unified Background Worker Bar */}
       {worker && (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-ink px-3 py-2 text-xs text-muted">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-ink px-3 py-2 text-xs text-muted">
           <div className="flex flex-wrap items-center gap-2">
             <span
               className={
@@ -302,53 +302,59 @@ export function LearningView({
 
       {/* Active Scope Panel */}
       {scope === 'global' && (
-        <GlobalLessonsPanel
-          data={globalData}
-          loading={globalLoading}
-          error={globalError}
-          busy={busy}
-          rulesetFilter={rulesetFilter}
-          highlightedLessonId={highlightedLessonId}
-          onClearHighlight={() => setHighlightedLessonId('')}
-          onChangeRuleset={(rs) => setRulesetFilter(rs)}
-          onRefresh={() => loadGlobal()}
-          onLessonAction={handleGlobalLessonAction}
-          onOpenMatch={jumpToMatch}
-          onOpenExperiment={jumpToExperiment}
-          notify={notify}
-        />
+        <div className="md:flex-1 md:min-h-0 md:flex md:flex-col md:overflow-hidden">
+          <GlobalLessonsPanel
+            data={globalData}
+            loading={globalLoading}
+            error={globalError}
+            busy={busy}
+            rulesetFilter={rulesetFilter}
+            highlightedLessonId={highlightedLessonId}
+            onClearHighlight={() => setHighlightedLessonId('')}
+            onChangeRuleset={(rs) => setRulesetFilter(rs)}
+            onRefresh={() => loadGlobal()}
+            onLessonAction={handleGlobalLessonAction}
+            onOpenMatch={jumpToMatch}
+            onOpenExperiment={jumpToExperiment}
+            notify={notify}
+          />
+        </div>
       )}
 
-      {scope === 'experiments' && (
-        <ExperimentsPanel
-          data={expData}
-          loading={expLoading}
-          error={expError}
-          selectedGroup={selectedGroup}
-          onSelectGroup={(g) => setSelectedGroup(g)}
-          onRefresh={() => loadExperiments()}
-          onOpenMatch={jumpToMatch}
-          onOpenLesson={jumpToLesson}
-        />
-      )}
+      {scope !== 'global' && (
+        <div className="pb-6 md:flex-1 md:min-h-0 md:overflow-y-auto md:pr-1">
+          {scope === 'experiments' && (
+            <ExperimentsPanel
+              data={expData}
+              loading={expLoading}
+              error={expError}
+              selectedGroup={selectedGroup}
+              onSelectGroup={(g) => setSelectedGroup(g)}
+              onRefresh={() => loadExperiments()}
+              onOpenMatch={jumpToMatch}
+              onOpenLesson={jumpToLesson}
+            />
+          )}
 
-      {scope === 'match' && (
-        <MatchReviewPanel
-          matches={matches}
-          selectedMatchId={effectiveMatchId}
-          data={matchData}
-          loading={matchLoading}
-          error={matchError}
-          busy={busy}
-          stopInput={stopInput}
-          onChangeStopInput={setStopInput}
-          onSelectMatch={(mid) => setSelectedMatchId(mid)}
-          onRefresh={() => loadMatch()}
-          onRunAutoCycle={handleRunAutoCycle}
-          onSaveLimit={handleSaveLimit}
-          onOpenExperiment={jumpToExperiment}
-          onOpenLesson={jumpToLesson}
-        />
+          {scope === 'match' && (
+            <MatchReviewPanel
+              matches={matches}
+              selectedMatchId={effectiveMatchId}
+              data={matchData}
+              loading={matchLoading}
+              error={matchError}
+              busy={busy}
+              stopInput={stopInput}
+              onChangeStopInput={setStopInput}
+              onSelectMatch={(mid) => setSelectedMatchId(mid)}
+              onRefresh={() => loadMatch()}
+              onRunAutoCycle={handleRunAutoCycle}
+              onSaveLimit={handleSaveLimit}
+              onOpenExperiment={jumpToExperiment}
+              onOpenLesson={jumpToLesson}
+            />
+          )}
+        </div>
       )}
     </section>
   )
