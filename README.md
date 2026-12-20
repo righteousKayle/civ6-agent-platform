@@ -37,14 +37,6 @@ An early Campus rule can require Writing and a valid tile, with an immediate thr
 
 ![Auto-reflections and stage audits pass dual-order blind reviews before trials; player feedback enters trials directly, and frozen A/B controls decide promotion or retirement](./assets/readme/learning.en.svg)
 
-#### Player feedback in the Agent chat
-
-On **turn 38**, Xiaowen kept the trader waiting. The player used **提问信息** (Ask) to question why it was not connecting to Jiaodong. Xiaowen answered in 10.9s from live state (coordinates, route commitment, trade capacity and yields), ran an adaptive deep-thinking pass (`xhigh`, `65,536` max tokens) to handle a diplomatic delegation, and `distill_user_feedback` extracted a reusable trial lesson (`商路空槽须派商人连城`).
-
-[![Turn 38 chat showing the initial plan, player question, grounded answer, adaptive deep thinking, lesson extraction and input controls](./assets/readme/gallery/intervention.en.webp)](./assets/readme/intervention.png)
-
-Use **提问信息** (Ask) to discuss a choice without rerunning the plan. Use **重新思考决策** (Replan) to change the current turn’s orders. The screenshot highlights the exchange. Click it to see the full panel, including retrieval, tool calls and game feedback.
-
 #### How lessons are evaluated
 
 1. **Retrieve and cite.** All enabled strategies are provided directly to the turn planner, while defaults allow up to 20 matched lessons per turn (`XIAOWEN_TURN_LESSON_LIMIT`). The platform tracks offered and cited lessons separately. An application counts when the model cites an offered ID and the associated plan passes validation.
@@ -58,9 +50,13 @@ To follow a lesson, open “复盘与学习 → 全局经验库” in the consol
 
 ## A live turn
 
-### Settling beside Mount Roraima and buying a wonder tile in two phases
+### Live match: Mount Roraima, three cities and two-phase verification
 
-Qin Shi Huang, **turn 26**. The map shows **188 explored tiles**, with **56 currently visible**, framing **Mount Roraima**, **Xi’an** and newly founded **Jiaodong** at `(40,19)`. Selecting the warrior at `(43,22)` shows its frontier-exploration move (spatial pathfinding found the village at `(34,13)` took 12 turns around obstacles, so it pushed into nearby fog instead) alongside Jiaodong’s tile purchase at `(42,20)`.
+The screenshots below all come from the same live Qin Shi Huang match played autonomously by Xiaowen. By **turn 51**, China had expanded to three cities — **Xi’an**, **Jiaodong** and **Longxi** — wrapping around **Mount Roraima** with Campus construction underway.
+
+[![Live Civilization VI match on turn 51 showing Xi’an, Jiaodong, Longxi and Mount Roraima](./assets/readme/gallery/ingame.en.webp)](./assets/readme/ingame.png)
+
+Earlier in the same match on **turn 26**, the console’s strategic map showed **188 explored tiles** (**56 visible**), framing **Mount Roraima**, **Xi’an** and newly founded **Jiaodong** at `(40,19)`. Selecting the warrior at `(43,22)` shows its frontier-exploration move (spatial pathfinding found the village at `(34,13)` took 12 turns around obstacles, so it pushed into nearby fog instead) alongside Jiaodong’s tile purchase at `(42,20)`.
 
 [![Mount Roraima, Xi’an and Jiaodong on turn 26 with the warrior at (43,22) and the tile purchase at (42,20)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
 
@@ -71,11 +67,11 @@ Across **two same-turn phases**, Xiaowen executed **six steps, all six confirmed
 For Jiaodong’s tile purchase and Scout, `inspect_game` refreshes legal production and buyable plots immediately after phase 1 founds the city. The agent calls `execute_game_action` with `check_only` before submitting `set_production` and `purchase_plot`, and readback confirms both `UNIT_SCOUT` started and plot `(42,20)` was purchased.
 
 <details>
-<summary><strong>Why did two actions remain unverified in an eight-step, four-phase turn?</strong></summary>
+<summary><strong>Why did two actions remain unverified in a ten-step, two-phase turn?</strong></summary>
 
-In another match on **T27**, Xiaowen ran **8 steps across 4 phases**. Six steps were confirmed, while phases 2 and 3 submitted redirected `move_unit` orders to `(34,14)` that produced no observed coordinate or movement-point change. Both requests stay marked **submitted and unverified**; in phase 4 Xiaowen recognized the repeated unverified move, kept the existing route with `skip_unit` and advanced `T27 → T28`.
+Later in the same match on **T43**, Xiaowen executed **10 steps across 2 phases**: eight were confirmed — starting Irrigation and Foreign Trade, queueing a Builder in Jiaodong, advancing the scout, declaring friendship with Greece, appointing Governor Liang and assigning her to Jiaodong in phase 2 — while two `manage_citizen` tile-lock requests (`(39,16)` and `(42,20)`) showed no observed lock-state change on readback. Both remain honestly marked **submitted and unverified** for review.
 
-[![Eight steps across four phases on turn 27 with two unverified movement requests and phase-4 recovery](./assets/readme/gallery/eight.en.webp)](./assets/readme/eight.png)
+[![Ten steps across two phases on turn 43 with eight confirmed actions and two unverified citizen-lock requests](./assets/readme/gallery/eight.en.webp)](./assets/readme/eight.png)
 
 </details>
 
@@ -107,13 +103,13 @@ The screenshot shows a sample import. Installed content and available caches det
 
 ## Comparing runs
 
-**What changed across ten runs of the same save?** Comparing the latest run (#10) against baseline run #1 at shared turn **T27** (with earlier runs reaching T51), run #10 scored **+3.8 points higher** on 10-dimension empire strength, with **+2.4 science/turn**, **+0.3 culture/turn**, **+1 population**, **+3 era score** and **-3 golden age gap** (zero severe incidents and zero blocked actions). Switching across 15 metrics lets you trace how strategy and spatial-planning updates shift empire trajectory.
+**What changed across ten runs of the same save?** Comparing the latest run (#10) against baseline run #1 at shared turn **T50**, run #10 scored **+1.1 higher** on 10-dimension empire strength and **+2.5 higher** on mean decision score across 47 matched turns, with **+1 city**, **+2 population**, **+2.5 production**, **+4 era score** and **-4 golden age gap** (zero severe incidents). Switching across 15 metrics lets you trace how strategy and spatial-planning updates shift empire trajectory.
 
-[![Ten runs from the same save compared through T27 showing +3.8 empire strength and +2.4 science/turn](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
+[![Ten runs from the same save compared through T50 showing +1.1 empire strength, +2.5 decision score, +1 city and +2.5 production](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
 
-Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed, loaded strategies/lessons, context peaks and clickable per-turn truncation and reasoning-budget diagnostics (`0` truncations and only `2` budget hits across 29 turns in the latest match).
+Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed (`117.7 tok/s` mean, `179.2 tok/s` peak), loaded strategies/lessons, context peaks (`33k`) and clickable per-turn truncation and reasoning-budget diagnostics (`0` truncations and only `4` budget hits across 50 turns).
 
-[![Per-match Agent performance trends over 29 turns showing wall-clock duration, token speed, 10 direct strategies and 0 truncations](./assets/readme/gallery/trends.en.webp)](./assets/readme/trends.png)
+[![Per-match Agent performance trends over 50 turns showing wall-clock duration, token speed, 10 direct strategies and 0 truncations](./assets/readme/gallery/trends.en.webp)](./assets/readme/trends.png)
 
 - **Inspect a turn.** Review six decision dimensions (execution, tactical safety, economy, city management, opportunity cost and strategic pacing) alongside the plan, action history and per-turn budget/truncation diagnostics.
 - **Check trends.** At standard speed, the agent reviews progress every 15 turns. Switch the chart to science, culture, city count or production.
@@ -247,4 +243,4 @@ Join the QQ group **文明6 AI平台交流** (Group ID: `1001204179`) to discuss
   <img src="./assets/readme/qq-group.jpg" alt="QQ Group: 文明6 AI平台交流 (ID: 1001204179)" width="260">
 </p>
 
-Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The nine screenshots show recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
+Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The nine screenshots show live Civilization VI gameplay and recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
