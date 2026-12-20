@@ -120,7 +120,6 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
   const [activeTab, setActiveTab] = useState<TrendTab>('game')
   const [focusedKeys, setFocusedKeys] = useState<string[]>([])
   const [showAuditEvents, setShowAuditEvents] = useState(false)
-  const [showPerTurnWhenZero, setShowPerTurnWhenZero] = useState(false)
 
   const ascTurns = useMemo(
     () => [...turns].sort((a, b) => a.turn_number - b.turn_number),
@@ -563,14 +562,14 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
 
   const sliceTruncations = slicedTurns.reduce((sum, t) => sum + getTurnTruncations(t), 0)
   const sliceBudgetHits = slicedTurns.reduce((sum, t) => sum + getTurnBudgetHits(t), 0)
-  const affectedTurnCount = slicedTurns.filter(
+  const affectedTurns = slicedTurns.filter(
     (t) => getTurnTruncations(t) > 0 || getTurnBudgetHits(t) > 0
-  ).length
+  )
+  const affectedTurnCount = affectedTurns.length
   const matchTotalTruncations =
     truncations?.total ?? ascTurns.reduce((sum, t) => sum + getTurnTruncations(t), 0)
   const matchTotalBudgetHits =
     truncations?.budgetHits ?? ascTurns.reduce((sum, t) => sum + getTurnBudgetHits(t), 0)
-  const hasAnyAuditIssue = matchTotalTruncations > 0 || matchTotalBudgetHits > 0
   const showMatchTotalSuffix =
     matchTotalTruncations !== sliceTruncations || matchTotalBudgetHits !== sliceBudgetHits
   const auditEvents = truncations?.recent ?? []
@@ -893,15 +892,6 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
                   </span>
                 </div>
                 <div className="flex items-center gap-2">
-                  {!hasAnyAuditIssue && (
-                    <button
-                      type="button"
-                      onClick={() => setShowPerTurnWhenZero((v) => !v)}
-                      className="text-[11px] text-muted hover:text-text"
-                    >
-                      {showPerTurnWhenZero ? '收起逐 T' : '展开逐 T'}
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={() => setShowAuditEvents((v) => !v)}
@@ -922,14 +912,14 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
                 </div>
               </div>
 
-              {(hasAnyAuditIssue || showPerTurnWhenZero) && (
+              {affectedTurns.length > 0 && (
                 <div className="mt-2.5 border-t border-line/70 pt-2">
                   <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-faint">
-                    <span>逐回合明细（每一 T · 截断 / 预算触达，点击跳转）</span>
-                    <span className="font-mono">红=截断 · 黄=预算触达 · 灰=0/0</span>
+                    <span>异常回合（截断 / 预算触达，点击跳转）</span>
+                    <span className="font-mono">红=截断 · 黄=预算触达</span>
                   </div>
                   <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto pr-1">
-                    {slicedTurns.map((t) => {
+                    {affectedTurns.map((t) => {
                       const tr = getTurnTruncations(t)
                       const bg = getTurnBudgetHits(t)
                       return (
@@ -941,13 +931,11 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
                           className={`inline-flex items-center gap-1 rounded-[7px] border px-2 py-0.5 font-mono text-[10.5px] num transition-colors ${
                             tr > 0
                               ? 'border-red-400/50 bg-red-400/15 text-red-300 hover:border-red-300'
-                              : bg > 0
-                                ? 'border-amber/45 bg-[rgba(255,181,71,0.12)] text-amber hover:border-amber'
-                                : 'border-line/80 bg-ink/70 text-faint hover:border-line-strong hover:text-text'
+                              : 'border-amber/45 bg-[rgba(255,181,71,0.12)] text-amber hover:border-amber'
                           }`}
                         >
                           <span>T{t.turn_number}</span>
-                          <span className={tr > 0 || bg > 0 ? 'opacity-90' : 'opacity-65'}>
+                          <span className="opacity-90">
                             {tr}/{bg}
                           </span>
                         </button>
