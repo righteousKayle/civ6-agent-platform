@@ -785,7 +785,7 @@ class ActionService:
         if len(extra) >= 39 and extra[38]:
             site_index = {(s["unit_id"], s["x"], s["y"]): s for s in result["settler_sites"]}
             for row in filter(None, extra[38].split(";")):
-                sp = row.split("~", 13)
+                sp = row.split("~", 15)
                 if len(sp) >= 14 and sp[0].isdigit():
                     key = (int(sp[0]), int(sp[1]), int(sp[2]))
                     if key in site_index:
@@ -802,6 +802,15 @@ class ActionService:
                             "bonuses": [x for x in sp[12].split(",") if x],
                             "natural_wonders": [x for x in sp[13].split(",") if x],
                         })
+                        if len(sp) >= 16 and sp[14].isdigit() and sp[15].isdigit():
+                            ring1 = int(sp[14])
+                            total_inner = site_index[key]["natural_wonder_tiles"]
+                            if ring1 <= total_inner:
+                                site_index[key].update({
+                                    "natural_wonder_ring1_tiles": ring1,
+                                    "natural_wonder_ring2_tiles": total_inner - ring1,
+                                    "natural_wonder_ring3_tiles": int(sp[15]),
+                                })
         result["revealed_map_resources"] = []
         if len(extra) >= 40 and extra[39]:
             for row in filter(None, extra[39].split(";")):

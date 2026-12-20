@@ -702,7 +702,7 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         extra[7] = "~~FEATURE_RORIMA:15:14,FEATURE_RORIMA:16:14"
         extra[12] = "262144,14,13,4,true;262144,11,15,3,false"
         extra[15] = "0"
-        extra[38] = "262144~14~13~0~1~12~9~2~1~3~RESOURCE_SILK,RESOURCE_COFFEE~RESOURCE_IRON~RESOURCE_WHEAT~FEATURE_RORIMA;262144~11~15~1~0~8~6~0~0~1~~~~"
+        extra[38] = "262144~14~13~0~1~12~9~2~1~3~RESOURCE_SILK,RESOURCE_COFFEE~RESOURCE_IRON~RESOURCE_WHEAT~FEATURE_RORIMA~1~3;262144~11~15~1~0~8~6~0~0~1~~~~"
         extra[39] = "15~13~LUXURY~RESOURCE_SILK~-1;18~12~STRATEGIC~RESOURCE_HORSES~-1"
         self.tuner.run.return_value = "observed|" + "|".join(core + extra)
         inspected = self.service.inspect(GAME)
@@ -719,6 +719,10 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         self.assertEqual(s0["ring1_food"], 12)
         self.assertEqual(s0["ring1_prod"], 9)
         self.assertEqual(s0["natural_wonder_tiles"], 2)
+        self.assertEqual(s0["natural_wonder_ring1_tiles"], 1)
+        self.assertEqual(s0["natural_wonder_ring2_tiles"], 1)
+        self.assertEqual(s0["natural_wonder_ring3_tiles"], 3)
+        self.assertNotIn("natural_wonder_ring1_tiles", inspected["settler_sites"][1])
         self.assertEqual(s0["adjacency_tiles"], 1)
         self.assertEqual(s0["chop_tiles"], 3)
         self.assertEqual(s0["luxuries"], ["RESOURCE_SILK", "RESOURCE_COFFEE"])
@@ -747,6 +751,52 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         self.addCleanup(lua.lua_close, state)
         source = Path('civ6_advisor/actions/inspect.lua').read_text(encoding='utf-8')
         self.assertEqual(lua.luaL_loadstring(state, source.encode('utf-8')), 0, "inspect.lua failed to compile")
+
+    def test_settler_sampling_covers_each_wonder_ring_despite_nearer_sites(self):
+        library = ctypes.util.find_library('lua5.3')
+        if not library:
+            self.skipTest('Lua 5.3 runtime unavailable')
+        lua = ctypes.CDLL(library)
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.luaL_loadstring.restype = ctypes.c_int
+        lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_void_p]
+        lua.lua_pcallk.restype = ctypes.c_int
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        self.addCleanup(lua.lua_close, state)
+        lua.luaL_openlibs(state)
+        helper = Path('civ6_advisor/actions/inspect.lua').read_text(encoding='utf-8').split('local function inspect()', 1)[0]
+        script = helper + '''
+local candidates = {}
+local function candidate(x, distance, ring1, inner, ring3)
+    return { x=x, y=0, distance=distance, nwRing1=ring1, nwCount=inner, nwRing3=ring3,
+        water=true, coastal=false, luxuries={"R"}, strategics={"S"}, plainsHill=true, adjCount=1 }
+end
+for i=1,30 do table.insert(candidates, candidate(i, 4, 0, 0, 1)) end
+table.insert(candidates, candidate(31, 7, 1, 2, 0)) -- native precheck rejects this site
+table.insert(candidates, candidate(32, 8, 1, 2, 0))
+table.insert(candidates, candidate(33, 6, 0, 1, 1))
+local checked, calls = {}, 0
+local sites = sampleSettlerSites(candidates, 100, function(s)
+    assert(not checked[s.x], "duplicate movement precheck")
+    checked[s.x] = true
+    calls = calls + 1
+    return s.x ~= 31
+end)
+assert(#sites == 20 and calls <= 40)
+local found = {}
+local lastDistance = 0
+for _, s in ipairs(sites) do
+    assert(s.distance >= lastDistance)
+    lastDistance = s.distance
+    found[s.x] = true
+end
+assert(found[1] and found[32] and found[33] and not found[31])
+'''
+        self.assertEqual(lua.luaL_loadstring(state, script.encode()), 0)
+        self.assertEqual(lua.lua_pcallk(state, 0, 0, 0, 0, None), 0)
 
     def test_unit_lua_blocks_impassable_and_unreachable_move_to(self):
         library = ctypes.util.find_library('lua5.3')

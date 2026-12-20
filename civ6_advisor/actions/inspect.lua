@@ -1,3 +1,59 @@
+-- Sample each objective city-site category independently. Every selected tile
+-- still passes the same native movement precheck and total inspection budget.
+local function sampleSettlerSites(preCandidates, width, canMove)
+    local function byDistance(a, b)
+        if a.distance ~= b.distance then return a.distance < b.distance end
+        if a.x ~= b.x then return a.x < b.x end
+        return a.y < b.y
+    end
+    table.sort(preCandidates, byDistance)
+    local buckets = { {}, {}, {}, {}, {}, {}, {}, {}, {}, {} }
+    for _, s in ipairs(preCandidates) do
+        table.insert(buckets[1], s)
+        if s.water then table.insert(buckets[2], s) end
+        if s.coastal and not s.water then table.insert(buckets[3], s) end
+        -- Keep adjacent, second-ring and third-ring wonders in distinct
+        -- categories so closer third-ring sites cannot exhaust this sample.
+        if s.nwRing1 > 0 then
+            table.insert(buckets[4], s)
+        elseif s.nwCount > 0 then
+            table.insert(buckets[5], s)
+        elseif s.nwRing3 > 0 then
+            table.insert(buckets[6], s)
+        end
+        if #s.luxuries > 0 then table.insert(buckets[7], s) end
+        if #s.strategics > 0 then table.insert(buckets[8], s) end
+        if s.plainsHill then table.insert(buckets[9], s) end
+        if s.adjCount > 0 then table.insert(buckets[10], s) end
+    end
+    local bucketIdx = {}
+    for b = 1, #buckets do bucketIdx[b] = 1 end
+    local sites, tried = {}, {}
+    local checked = 0
+    while #sites < 20 and checked < 40 do
+        local progressed = false
+        for b = 1, #buckets do
+            if #sites >= 20 or checked >= 40 then break end
+            local list = buckets[b]
+            while bucketIdx[b] <= #list do
+                local s = list[bucketIdx[b]]
+                bucketIdx[b] = bucketIdx[b] + 1
+                local key = s.y * width + s.x
+                if not tried[key] then
+                    tried[key] = true
+                    checked = checked + 1
+                    progressed = true
+                    if canMove(s) then table.insert(sites, s) end
+                    break
+                end
+            end
+        end
+        if not progressed then break end
+    end
+    table.sort(sites, byDistance)
+    return sites
+end
+
 local function inspect()
     local blocking = "UNKNOWN"
     if NotificationManager and NotificationManager.GetFirstEndTurnBlocking then
@@ -1605,7 +1661,7 @@ local function inspect()
             local isPlainsHill = (cTerrType == "TERRAIN_PLAINS_HILLS")
 
             local foodR1, prodR1 = 0, 0
-            local nwCount, nwRing3, adjCount, chopCount = 0, 0, 0, 0
+            local nwCount, nwRing1, nwRing3, adjCount, chopCount = 0, 0, 0, 0, 0
             local luxSet, stratSet, bonusSet, nwSet = {}, {}, {}, {}
             local seen = {}
 
@@ -1632,6 +1688,7 @@ local function inspect()
                                             nwSet[fType] = true
                                             if d <= 2 then
                                                 nwCount = nwCount + 1
+                                                if d == 1 then nwRing1 = nwRing1 + 1 end
                                             else
                                                 nwRing3 = nwRing3 + 1
                                             end
@@ -1678,7 +1735,7 @@ local function inspect()
                 x = cx, y = cy, distance = dist,
                 water = water, coastal = coastal, plainsHill = isPlainsHill,
                 foodR1 = foodR1, prodR1 = prodR1,
-                nwCount = nwCount, nwRing3 = nwRing3, adjCount = adjCount, chopCount = chopCount,
+                nwCount = nwCount, nwRing1 = nwRing1, nwRing3 = nwRing3, adjCount = adjCount, chopCount = chopCount,
                 luxuries = sortedKeys(luxSet, 6),
                 strategics = sortedKeys(stratSet, 6),
                 bonuses = sortedKeys(bonusSet, 6),
@@ -1747,56 +1804,11 @@ local function inspect()
                         end
                     end
                 end
-                local function byDistance(a, b)
-                    if a.distance ~= b.distance then return a.distance < b.distance end
-                    if a.x ~= b.x then return a.x < b.x end
-                    return a.y < b.y
-                end
-                table.sort(preCandidates, byDistance)
-                -- Round-robin across objective facets (no heuristic score) so the AI sees
-                -- diverse reachable candidates within radius 10.
-                local buckets = { {}, {}, {}, {}, {}, {}, {}, {} }
-                for i = 1, #preCandidates do
-                    local s = preCandidates[i]
-                    table.insert(buckets[1], s)
-                    if s.water then table.insert(buckets[2], s) end
-                    if s.coastal and not s.water then table.insert(buckets[3], s) end
-                    if s.nwCount > 0 or s.nwRing3 > 0 then table.insert(buckets[4], s) end
-                    if #s.luxuries > 0 then table.insert(buckets[5], s) end
-                    if #s.strategics > 0 then table.insert(buckets[6], s) end
-                    if s.plainsHill then table.insert(buckets[7], s) end
-                    if s.adjCount > 0 then table.insert(buckets[8], s) end
-                end
-                local bucketIdx = {}
-                for b = 1, #buckets do bucketIdx[b] = 1 end
-                local sites = {}
-                local tried = {}
-                local checked = 0
-                while #sites < 20 and checked < 40 do
-                    local progressed = false
-                    for b = 1, #buckets do
-                        if #sites >= 20 or checked >= 40 then break end
-                        local list = buckets[b]
-                        while bucketIdx[b] <= #list do
-                            local s = list[bucketIdx[b]]
-                            bucketIdx[b] = bucketIdx[b] + 1
-                            local key = s.y * width + s.x
-                            if not tried[key] then
-                                tried[key] = true
-                                checked = checked + 1
-                                progressed = true
-                                local mArgs = {[UnitOperationTypes.PARAM_X] = s.x, [UnitOperationTypes.PARAM_Y] = s.y}
-                                local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, mArgs)
-                                if okMove and canMove then
-                                    table.insert(sites, s)
-                                end
-                                break
-                            end
-                        end
-                    end
-                    if not progressed then break end
-                end
-                table.sort(sites, byDistance)
+                local sites = sampleSettlerSites(preCandidates, width, function(s)
+                    local mArgs = {[UnitOperationTypes.PARAM_X] = s.x, [UnitOperationTypes.PARAM_Y] = s.y}
+                    local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, mArgs)
+                    return okMove and canMove
+                end)
                 for i = 1, #sites do
                     local s = sites[i]
                     table.insert(settlerSites, table.concat({unit:GetID(), s.x, s.y, s.distance, tostring(s.water)}, ","))
@@ -1810,7 +1822,7 @@ local function inspect()
                         table.concat(s.luxuries, ","),
                         table.concat(s.strategics, ","),
                         table.concat(s.bonuses, ","),
-                        table.concat(s.nwTypes, ","),
+                        table.concat(s.nwTypes, ","), s.nwRing1, s.nwRing3,
                     }, "~"))
                 end
             end

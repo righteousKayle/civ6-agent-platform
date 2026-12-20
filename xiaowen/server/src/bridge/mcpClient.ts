@@ -136,6 +136,9 @@ export interface LiveInspectResult {
     ring1_food?: number
     ring1_prod?: number
     natural_wonder_tiles?: number
+    natural_wonder_ring1_tiles?: number
+    natural_wonder_ring2_tiles?: number
+    natural_wonder_ring3_tiles?: number
     adjacency_tiles?: number
     chop_tiles?: number
     luxuries?: string[]
