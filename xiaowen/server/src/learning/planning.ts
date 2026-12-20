@@ -1,4 +1,3 @@
-import { leaderPlan, reviewLeaderPlan } from '../agent/leaderPlan.js'
 import { mergeTurnContextUsage } from '../agent/llmClient.js'
 import { invokeLocalModelForTurn, type TurnActionStep, type TurnPlanningInput } from '../agent/turnAdvisor.js'
 import type { WorldState } from '../domain/world.js'
@@ -34,10 +33,6 @@ export async function reviewedPlan(
   if (advice.parse_failed) return { advice, feedback: [] }
   const highFlags = risks(world, advice.unit_final_actions, input.learning.memory).filter((r) => r.high)
   const feedback = formatRiskFeedback(highFlags, advice.unit_final_actions)
-  if (!input.learning.memory.recentlyThreatened && !input.blockedActions?.length) {
-    const plan = leaderPlan(input.inspect, input.learning.sites, input.learning.memory.atRisk)
-    feedback.push(...reviewLeaderPlan(plan, advice.unit_final_actions, input.config.thinking_intensity === 'adaptive'))
-  }
   if (feedback.length && !input.userInstruction && !paused()) {
     const initialAdvice = advice
     const advisory = input.config.thinking_intensity === 'adaptive' &&

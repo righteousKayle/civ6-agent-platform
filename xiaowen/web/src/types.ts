@@ -447,7 +447,7 @@ export interface StrategicMapSnapshot {
     x: number
     y: number
     distance: number
-    score: number
+    score?: number
     fresh_water: boolean
   }>
   builder_targets?: Array<{
@@ -457,7 +457,7 @@ export interface StrategicMapSnapshot {
     improvement: string
     improvement_name: string
     resource_name?: string | null
-    priority: number
+    priority?: number
   }>
   placement_tiles?: Array<{
     city_id: number

@@ -147,7 +147,7 @@ while header := sys.stdin.buffer.read(8):
         extra = [
             "50,5,3,2,0,0,0,0,0,0,0,酋邦,0",
             "", "", "", "",
-            "196608,56,14,3,IMPROVEMENT_MINE,57:14:IMPROVEMENT_PASTURE:RESOURCE_CATTLE:牛:TERRAIN_GRASS::1:2/55:15:IMPROVEMENT_FARM:::TERRAIN_PLAINS::1:0",
+            "196608,56,14,3,IMPROVEMENT_MINE,57:14:IMPROVEMENT_PASTURE:RESOURCE_CATTLE:牛:TERRAIN_GRASS::1/55:15:IMPROVEMENT_FARM:::TERRAIN_PLAINS::1",
         ]
         self.tuner.run.return_value = "observed|" + "|".join(core + extra)
         inspected = self.service.inspect(GAME)
@@ -160,7 +160,7 @@ while header := sys.stdin.buffer.read(8):
         self.assertEqual(bt["nearby_targets"][0]["improvement"], "IMPROVEMENT_PASTURE")
         self.assertEqual(bt["nearby_targets"][0]["resource_name"], "牛")
         self.assertEqual(bt["nearby_targets"][0]["distance"], 1)
-        self.assertEqual(bt["nearby_targets"][0]["priority"], 2)
+        self.assertNotIn("priority", bt["nearby_targets"][0])
 
     def test_city_telemetry_and_victory_progress_are_optional(self):
         core = ["true", "NONE", "false", "false", "TECH_MINING", "CIVIC_CODE_OF_LAWS",
@@ -700,7 +700,7 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         ]
         extra = [""] * 40
         extra[7] = "~~FEATURE_RORIMA:15:14,FEATURE_RORIMA:16:14"
-        extra[12] = "262144,14,13,4,68,true;262144,11,15,3,26,false"
+        extra[12] = "262144,14,13,4,true;262144,11,15,3,false"
         extra[15] = "0"
         extra[38] = "262144~14~13~0~1~12~9~2~1~3~RESOURCE_SILK,RESOURCE_COFFEE~RESOURCE_IRON~RESOURCE_WHEAT~FEATURE_RORIMA;262144~11~15~1~0~8~6~0~0~1~~~~"
         extra[39] = "15~13~LUXURY~RESOURCE_SILK~-1;18~12~STRATEGIC~RESOURCE_HORSES~-1"
@@ -711,7 +711,8 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         self.assertEqual(inspected["natural_wonders"][1], {"feature": "FEATURE_RORIMA", "x": 16, "y": 14})
 
         s0 = inspected["settler_sites"][0]
-        self.assertEqual(s0["score"], 68)
+        self.assertNotIn("score", s0)
+        self.assertEqual(s0["distance"], 4)
         self.assertTrue(s0["fresh_water"])
         self.assertFalse(s0["coastal"])
         self.assertTrue(s0["plains_hill"])

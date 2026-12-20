@@ -1,5 +1,5 @@
 import type { LiveInspectResult } from '../bridge/mcpClient.js'
-import { hexDistance, type Frame, type Step } from '../learning/policy.js'
+import { hexDistance, type Frame } from '../learning/policy.js'
 
 // Ancient and Classical wonders by prerequisite in the Gathering Storm game data.
 const unlocks: Record<string, string> = {
@@ -65,42 +65,5 @@ export function leaderPlan(i: LiveInspectResult, sites: Site[] = [], unsafe: num
   return {
     rush_now: ready, active, choices,
     unlocks_to_check: [...new Set([...current, ...possible])].map(k => [k, 'BUILDING_' + unlocks[k]]),
-    reserve_last_charge: !!(active.length || choices.length || current.length) && builders.length === 1 && builders[0].charges === 1
-      ? builders[0].unit_id : undefined,
-    consider_new_builder: !builders.length && !Object.values(i.cities).some(c => c.production_type === 'UNIT_BUILDER'),
-    guidance: '先保城和工人。安全时优先对 rush_now 用 rush_wonder；active 中的 site 是已开工奇观的真实坐标（distance 已按地图卷绕计算），工人不在该格时直接 move_unit 前往 site，到位后用 rush_wonder 加速，缺坐标勿猜。空闲城市优先比较 choices 与常规生产，值得抢建时先 set_production 再派工。每次15%，估算按单个工人从零开工，不含赶路，不能重复分配。结合地形评估解锁路线，未验证选址不算可建。尽量保留最后一次或补工，选址不符、收益低或防御紧迫时放弃并说明原因。',
   }
-}
-
-export function reviewLeaderPlan(
-  plan: ReturnType<typeof leaderPlan>,
-  steps: Step[],
-  allowExplainedTradeoff = false,
-) {
-  if (!plan) return []
-  const reminders: string[] = []
-  for (const id of plan.rush_now) {
-    if (!steps.some(s => s.action_code === 'rush_wonder' && s.parameters.unit_id === id))
-      reminders.push('建造者 ' + id + ' 当前可加速奇观，请复核剩余工期与收益。')
-  }
-  const lastCharge = plan.reserve_last_charge != null
-    ? steps.find(s => s.action_code === 'build_improvement' && s.parameters.unit_id === plan.reserve_last_charge)
-    : undefined
-  if (lastCharge) {
-    // A last-charge comparison can be accepted in the first plan if there are
-    // no currently actionable wonders and its reason explains the tradeoff.
-    const reason = lastCharge.reason ?? ''
-    const explained = allowExplainedTradeoff && !plan.active.length && !plan.choices.length && !plan.rush_now.length &&
-      /(?:无|暂无|没有|未解锁|未发现|缺少)[^，。；]{0,12}奇观|奇观[^，。；]{0,12}(?:无合法|不可建|未解锁|无落格)/.test(reason) &&
-      /粮|住房|人口|产能|生产|扩张|科技|补造|防御|安全/.test(reason)
-    if (!explained) reminders.push('改良将耗尽最后一次劳动力，请比较预留给奇观或补造工人的收益。')
-  }
-  for (const step of steps) {
-    if (step.action_code !== 'set_production' || step.parameters.item === 'UNIT_BUILDER') continue
-    const options = plan.choices.filter(c => c.city_id === step.parameters.city_id && c.pair && c.percent >= 30)
-    if (!options.length || plan.choices.some(c => c.item === step.parameters.item)) continue
-    if (/奇观|劳力|抢建/.test(step.reason ?? '')) continue
-    reminders.push('城市 ' + step.parameters.city_id + ' 有可加速至少30%的奇观，复核工人赶路与建造收益，保留其他生产时说明取舍。')
-  }
-  return reminders
 }

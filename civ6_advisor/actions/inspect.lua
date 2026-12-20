@@ -567,13 +567,11 @@ local function inspect()
                                         local terrType = terrRow and terrRow.TerrainType or ""
 
                                         local suggestedImp = nil
-                                        local priority = -1
                                         local resType = ""
                                         local resName = ""
 
                                         if impTypeIdx >= 0 and isPillaged and not isWater then
                                             suggestedImp = "REPAIR"
-                                            priority = 4
                                         elseif impTypeIdx == -1 then
                                             if resVisible and resRow then
                                                 resType = resRow.ResourceType or ""
@@ -585,26 +583,17 @@ local function inspect()
                                                 end
                                                 if mapped and featOk and (not isWater or (mapped == "IMPROVEMENT_FISHING_BOATS" and canEmbarkBuilder)) then
                                                     suggestedImp = mapped
-                                                    if resRow.ResourceClassType == "RESOURCECLASS_LUXURY"
-                                                            or resRow.ResourceClassType == "RESOURCECLASS_STRATEGIC" then
-                                                        priority = 3
-                                                    else
-                                                        priority = 2
-                                                    end
                                                 end
                                             end
                                             if not suggestedImp and not resVisible and not isWater then
                                                 if featType == "FEATURE_FOREST" and unlockedImp["IMPROVEMENT_LUMBER_MILL"] then
                                                     suggestedImp = "IMPROVEMENT_LUMBER_MILL"
-                                                    priority = 1
                                                 elseif featType == "" or featType:find("FLOODPLAINS") or featType == "FEATURE_VOLCANIC_SOIL" then
                                                     if terrType:find("_HILLS") and unlockedImp["IMPROVEMENT_MINE"] then
                                                         suggestedImp = "IMPROVEMENT_MINE"
-                                                        priority = 1
                                                     elseif (terrType == "TERRAIN_GRASS" or terrType == "TERRAIN_PLAINS" or featType:find("FLOODPLAINS"))
                                                             and unlockedImp["IMPROVEMENT_FARM"] then
                                                         suggestedImp = "IMPROVEMENT_FARM"
-                                                        priority = 0
                                                     end
                                                 end
                                             end
@@ -615,7 +604,6 @@ local function inspect()
                                                 x = px, y = py, imp = suggestedImp,
                                                 resType = resType, resName = resName,
                                                 terrain = terrType, feature = featType,
-                                                priority = priority,
                                             })
                                         end
                                     end
@@ -678,12 +666,11 @@ local function inspect()
                         x = c.x, y = c.y, imp = c.imp,
                         resType = c.resType, resName = c.resName,
                         terrain = c.terrain, feature = c.feature,
-                        dist = dist, priority = c.priority,
+                        dist = dist,
                     })
                 end
             end
             table.sort(ranked, function(a, b)
-                if a.priority ~= b.priority then return a.priority > b.priority end
                 if a.dist ~= b.dist then return a.dist < b.dist end
                 if a.x ~= b.x then return a.x < b.x end
                 return a.y < b.y
@@ -693,7 +680,7 @@ local function inspect()
             for i = 1, #ranked do
                 local t = ranked[i]
                 table.insert(targetStrs, table.concat({
-                    t.x, t.y, t.imp, t.resType, t.resName, t.terrain, t.feature, t.dist, t.priority
+                    t.x, t.y, t.imp, t.resType, t.resName, t.terrain, t.feature, t.dist
                 }, ":"))
             end
 
@@ -1589,11 +1576,6 @@ local function inspect()
             return x
         end
         local playerResources = player.GetResources and player:GetResources() or nil
-        local function resourceOwnedCount(rIdx)
-            if not playerResources or not playerResources.GetResourceAmount then return 0 end
-            local okA, amt = pcall(playerResources.GetResourceAmount, playerResources, rIdx)
-            return (okA and type(amt) == "number") and amt or 0
-        end
         local function resourceVisible(rIdx)
             if not playerResources or not playerResources.IsResourceVisible then return true end
             local okV, v = pcall(playerResources.IsResourceVisible, playerResources, rIdx)
@@ -1602,10 +1584,6 @@ local function inspect()
         local yieldIdx = {
             FOOD = GameInfo.Yields and GameInfo.Yields.YIELD_FOOD and GameInfo.Yields.YIELD_FOOD.Index or 0,
             PROD = GameInfo.Yields and GameInfo.Yields.YIELD_PRODUCTION and GameInfo.Yields.YIELD_PRODUCTION.Index or 1,
-            GOLD = GameInfo.Yields and GameInfo.Yields.YIELD_GOLD and GameInfo.Yields.YIELD_GOLD.Index or 2,
-            SCI = GameInfo.Yields and GameInfo.Yields.YIELD_SCIENCE and GameInfo.Yields.YIELD_SCIENCE.Index or 3,
-            CUL = GameInfo.Yields and GameInfo.Yields.YIELD_CULTURE and GameInfo.Yields.YIELD_CULTURE.Index or 4,
-            FAITH = GameInfo.Yields and GameInfo.Yields.YIELD_FAITH and GameInfo.Yields.YIELD_FAITH.Index or 5,
         }
         local function plotYield(p, yIdx)
             if not p or not p.GetYield then return 0 end
@@ -1623,25 +1601,17 @@ local function inspect()
             end
             return keys
         end
-        local function scoreCitySite(cx, cy, centerPlot, dist)
+        local function describeCitySite(cx, cy, centerPlot, dist)
             local water = centerPlot.IsFreshWater and centerPlot:IsFreshWater() or false
             local coastal = centerPlot.IsCoastalLand and centerPlot:IsCoastalLand() or false
-            local score = water and 20 or (coastal and 10 or 0)
 
             local cTerrIdx = centerPlot.GetTerrainType and centerPlot:GetTerrainType() or -1
             local cTerrRow = (cTerrIdx >= 0 and GameInfo.Terrains) and GameInfo.Terrains[cTerrIdx] or nil
             local cTerrType = cTerrRow and cTerrRow.TerrainType or ""
             local isPlainsHill = (cTerrType == "TERRAIN_PLAINS_HILLS")
-            if isPlainsHill then
-                score = score + 6
-            elseif cTerrType:find("_HILLS") then
-                score = score + 2
-            end
 
             local foodR1, prodR1 = 0, 0
-            local yieldScore = 0
             local nwCount, nwRing3, adjCount, chopCount = 0, 0, 0, 0
-            local luxScore, stratScore, bonusScore = 0, 0, 0
             local luxSet, stratSet, bonusSet, nwSet = {}, {}, {}, {}
             local seen = {}
 
@@ -1674,18 +1644,9 @@ local function inspect()
                                         end
 
                                         if d <= 2 and (tOwner == -1 or tOwner == me) then
-                                            local yf = plotYield(tp, yieldIdx.FOOD)
-                                            local yp = plotYield(tp, yieldIdx.PROD)
-                                            local yg = plotYield(tp, yieldIdx.GOLD)
-                                            local ys = plotYield(tp, yieldIdx.SCI)
-                                            local yc = plotYield(tp, yieldIdx.CUL)
-                                            local yfa = plotYield(tp, yieldIdx.FAITH)
                                             if d == 1 then
-                                                foodR1 = foodR1 + yf
-                                                prodR1 = prodR1 + yp
-                                                yieldScore = yieldScore + (yf + yp) * 1.5 + (yg + ys + yc + yfa) * 0.8
-                                            else
-                                                yieldScore = yieldScore + (yf + yp) * 0.6 + (yg + ys + yc + yfa) * 0.35
+                                                foodR1 = foodR1 + plotYield(tp, yieldIdx.FOOD)
+                                                prodR1 = prodR1 + plotYield(tp, yieldIdx.PROD)
                                             end
 
                                             local isMtn = tp.IsMountain and tp:IsMountain() or false
@@ -1703,14 +1664,10 @@ local function inspect()
                                                     local rClass = rRow.ResourceClassType or ""
                                                     if rClass == "RESOURCECLASS_LUXURY" then
                                                         luxSet[rRow.ResourceType] = true
-                                                        local owned = resourceOwnedCount(rIdx)
-                                                        luxScore = luxScore + (owned >= 1 and 5 or 8)
                                                     elseif rClass == "RESOURCECLASS_STRATEGIC" then
                                                         stratSet[rRow.ResourceType] = true
-                                                        stratScore = stratScore + 7
                                                     elseif rClass == "RESOURCECLASS_BONUS" then
                                                         bonusSet[rRow.ResourceType] = true
-                                                        bonusScore = bonusScore + 3
                                                     end
                                                 end
                                             end
@@ -1723,23 +1680,11 @@ local function inspect()
                 end
             end
 
-            score = score
-                + math.min(24, luxScore)
-                + math.min(21, stratScore)
-                + math.min(12, bonusScore)
-                + math.min(36, nwCount * 12)
-                + math.min(8, nwRing3 * 4)
-                + math.min(10, adjCount * 2)
-                + math.min(6, chopCount)
-                + yieldScore * 0.5
-                - dist * 1.5
-            score = math.floor(score + 0.5)
-
             return {
-                x = cx, y = cy, distance = dist, score = score,
+                x = cx, y = cy, distance = dist,
                 water = water, coastal = coastal, plainsHill = isPlainsHill,
                 foodR1 = foodR1, prodR1 = prodR1,
-                nwCount = nwCount, adjCount = adjCount, chopCount = chopCount,
+                nwCount = nwCount, nwRing3 = nwRing3, adjCount = adjCount, chopCount = chopCount,
                 luxuries = sortedKeys(luxSet, 6),
                 strategics = sortedKeys(stratSet, 6),
                 bonuses = sortedKeys(bonusSet, 6),
@@ -1800,7 +1745,7 @@ local function inspect()
                                             end
                                         end
                                         if valid then
-                                            table.insert(preCandidates, scoreCitySite(x, y, p, dist))
+                                            table.insert(preCandidates, describeCitySite(x, y, p, dist))
                                         end
                                     end
                                 end
@@ -1808,27 +1753,59 @@ local function inspect()
                         end
                     end
                 end
-                table.sort(preCandidates, function(a, b)
-                    if a.score ~= b.score then return a.score > b.score end
+                local function byDistance(a, b)
                     if a.distance ~= b.distance then return a.distance < b.distance end
                     if a.x ~= b.x then return a.x < b.x end
                     return a.y < b.y
-                end)
-                local sites = {}
-                local checked = 0
-                for i = 1, #preCandidates do
-                    if #sites >= 20 or checked >= 40 then break end
-                    checked = checked + 1
-                    local s = preCandidates[i]
-                    local mArgs = {[UnitOperationTypes.PARAM_X] = s.x, [UnitOperationTypes.PARAM_Y] = s.y}
-                    local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, mArgs)
-                    if okMove and canMove then
-                        table.insert(sites, s)
-                    end
                 end
+                table.sort(preCandidates, byDistance)
+                -- Round-robin across objective facets (no heuristic score) so the AI sees
+                -- diverse reachable candidates within radius 10.
+                local buckets = { {}, {}, {}, {}, {}, {}, {}, {} }
+                for i = 1, #preCandidates do
+                    local s = preCandidates[i]
+                    table.insert(buckets[1], s)
+                    if s.water then table.insert(buckets[2], s) end
+                    if s.coastal and not s.water then table.insert(buckets[3], s) end
+                    if s.nwCount > 0 or s.nwRing3 > 0 then table.insert(buckets[4], s) end
+                    if #s.luxuries > 0 then table.insert(buckets[5], s) end
+                    if #s.strategics > 0 then table.insert(buckets[6], s) end
+                    if s.plainsHill then table.insert(buckets[7], s) end
+                    if s.adjCount > 0 then table.insert(buckets[8], s) end
+                end
+                local bucketIdx = {}
+                for b = 1, #buckets do bucketIdx[b] = 1 end
+                local sites = {}
+                local tried = {}
+                local checked = 0
+                while #sites < 20 and checked < 40 do
+                    local progressed = false
+                    for b = 1, #buckets do
+                        if #sites >= 20 or checked >= 40 then break end
+                        local list = buckets[b]
+                        while bucketIdx[b] <= #list do
+                            local s = list[bucketIdx[b]]
+                            bucketIdx[b] = bucketIdx[b] + 1
+                            local key = s.y * width + s.x
+                            if not tried[key] then
+                                tried[key] = true
+                                checked = checked + 1
+                                progressed = true
+                                local mArgs = {[UnitOperationTypes.PARAM_X] = s.x, [UnitOperationTypes.PARAM_Y] = s.y}
+                                local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, mArgs)
+                                if okMove and canMove then
+                                    table.insert(sites, s)
+                                end
+                                break
+                            end
+                        end
+                    end
+                    if not progressed then break end
+                end
+                table.sort(sites, byDistance)
                 for i = 1, #sites do
                     local s = sites[i]
-                    table.insert(settlerSites, table.concat({unit:GetID(), s.x, s.y, s.distance, s.score, tostring(s.water)}, ","))
+                    table.insert(settlerSites, table.concat({unit:GetID(), s.x, s.y, s.distance, tostring(s.water)}, ","))
                     table.insert(settlerDetailsRows, table.concat({
                         unit:GetID(), s.x, s.y,
                         s.coastal and "1" or "0",

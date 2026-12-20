@@ -1091,18 +1091,23 @@ export async function generateStrategicPlan(args: {
     cities,
     macro_summary: {
       districts: macro.districts,
-      pantheon: macro.pantheon,
+      pantheon: {
+        status: macro.pantheon.status,
+        faith: macro.pantheon.faith,
+        faith_per_turn: macro.pantheon.faithPerTurn,
+        can_slot_god_king: macro.pantheon.canSlotGodKing,
+      },
       trade: macro.trade,
       government: macro.government,
-      gaps: macro.gaps.map((g) => g.summary),
-      district_opportunities: macro.districtOpportunities.slice(0, 4).map((d) => ({
-        city_id: d.city_id,
-        city_name: d.city_name,
-        item: d.item,
-        name: d.item_name,
-        priority: d.priority,
-        turns: d.turns,
-      })),
+      district_opportunities: [...macro.districtOpportunities]
+        .sort((a, b) => a.turns - b.turns || a.city_id - b.city_id || a.item.localeCompare(b.item))
+        .map((d) => ({
+          city_id: d.city_id,
+          city_name: d.city_name,
+          item: d.item,
+          name: d.item_name,
+          turns: d.turns,
+        })),
     },
     leader_plan: leaderPlan(inspect, args.sites, []) || null,
     met_civs: (world.metCivs || []).filter((c) => realDiplomaticPlayer(c, world.player)).map((c) => ({

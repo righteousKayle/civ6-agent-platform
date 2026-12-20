@@ -539,20 +539,19 @@ export function buildMacroDecisionHints(
           faith: macro.pantheon.faith,
           faith_per_turn: macro.pantheon.faithPerTurn,
           can_slot_god_king: macro.pantheon.canSlotGodKing,
-          hint: macro.pantheon.hint,
         }
       : null,
-    district_opportunities: macro.districtOpportunities.slice(0, 4).map((d) => ({
-      city_id: d.city_id,
-      city_name: d.city_name,
-      item: d.item,
-      name: d.item_name,
-      priority: d.priority,
-      turns: d.turns,
-      sample_tiles: d.sample_tiles,
-    })),
+    district_opportunities: [...macro.districtOpportunities]
+      .sort((a, b) => a.turns - b.turns || a.city_id - b.city_id || a.item.localeCompare(b.item))
+      .map((d) => ({
+        city_id: d.city_id,
+        city_name: d.city_name,
+        item: d.item,
+        name: d.item_name,
+        turns: d.turns,
+        sample_tiles: d.sample_tiles,
+      })),
     unused_trade_routes: macro.trade.needsTrader ? macro.trade.unused : 0,
-    pacing_gaps: macro.gaps.slice(0, 3).map((g) => g.summary),
     macro,
   }
 }

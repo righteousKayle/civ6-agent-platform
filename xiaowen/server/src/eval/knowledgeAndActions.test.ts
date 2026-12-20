@@ -296,7 +296,7 @@ test('a unit whose explore did nothing can wait instead of repeatedly exploring'
   assert.equal(unit?.action_code, 'skip_unit')
 })
 
-test('an available first promotion is planned ahead of exploration independently of unit upgrades', () => {
+test('explicit explore is respected even when a promotion is available; illegal upgrade_unit is dropped', () => {
   const inspect = makeRichInspect()
   inspect.dialogue = undefined
   inspect.unit_upgrades = []
@@ -313,15 +313,25 @@ test('an available first promotion is planned ahead of exploration independently
     cities: [], strategies: [],
     config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
   }
-  for (const action of ['explore', 'upgrade_unit']) {
-    const advice = normalizeTurnAdviceFromModelStream(params, {
-      content: JSON.stringify({ steps: [{ action_code: action, parameters: { unit_id: 327682 } }] }),
-      reasoning: '', elapsed_ms: 0,
-    })
-    const unit = advice.unit_final_actions.find((step) => step.unit_id === 327682)
-    assert.equal(unit?.action_code, 'promote_unit')
-    assert.deepEqual(unit.parameters, { unit_id: 327682, item: 'PROMOTION_RANGER' })
-  }
+  const exploreAdvice = normalizeTurnAdviceFromModelStream(params, {
+    content: JSON.stringify({ steps: [{ action_code: 'explore', parameters: { unit_id: 327682 } }] }),
+    reasoning: '', elapsed_ms: 0,
+  })
+  assert.equal(exploreAdvice.unit_final_actions.find((step) => step.unit_id === 327682)?.action_code, 'explore')
+
+  const promoteAdvice = normalizeTurnAdviceFromModelStream(params, {
+    content: JSON.stringify({ steps: [{ action_code: 'promote_unit', parameters: { unit_id: 327682, item: 'PROMOTION_RANGER' } }] }),
+    reasoning: '', elapsed_ms: 0,
+  })
+  const promoted = promoteAdvice.unit_final_actions.find((step) => step.unit_id === 327682)
+  assert.equal(promoted?.action_code, 'promote_unit')
+  assert.deepEqual(promoted?.parameters, { unit_id: 327682, item: 'PROMOTION_RANGER' })
+
+  const illegalUpgrade = normalizeTurnAdviceFromModelStream(params, {
+    content: JSON.stringify({ steps: [{ action_code: 'upgrade_unit', parameters: { unit_id: 327682 } }] }),
+    reasoning: '', elapsed_ms: 0,
+  })
+  assert.notEqual(illegalUpgrade.unit_final_actions.find((step) => step.unit_id === 327682)?.action_code, 'upgrade_unit')
 })
 
 test('a movement change cannot confirm an experience promotion', () => {
@@ -361,21 +371,31 @@ test('settlers cannot explore or found a city when the ready actions disallow it
   }
 })
 
-test('settler moves to an observed site and replans before ending the turn', () => {
+test('settler explicit skip_unit is respected and omitted settler moves to nearest safe site', () => {
   const inspect = makeRichInspect()
   inspect.dialogue = undefined
   inspect.ready_unit = 327682
   inspect.ready_unit_actions = ['skip_unit']
   inspect.units['327682'].type = 'UNIT_SETTLER'
-  inspect.settler_sites = [{ unit_id: 327682, x: 24, y: 32, distance: 4, score: 16, fresh_water: true }]
-  const advice = normalizeTurnAdviceFromModelStream({
+  inspect.settler_sites = [{ unit_id: 327682, x: 24, y: 32, distance: 4, fresh_water: true }]
+  const base = {
     inspect, units: [{ id: 327682, name: '开拓者', type: '开拓者', raw_type: 'UNIT_SETTLER', x: 20, y: 31, mp: 2, hp: 100 }],
     cities: [], strategies: [], config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
-  }, { content: JSON.stringify({ steps: [{ action_code: 'skip_unit', parameters: { unit_id: 327682 } }] }), reasoning: '', elapsed_ms: 0 })
-  const unit = advice.unit_final_actions.find((a) => a.unit_id === 327682)
+  }
+  const explicitSkip = normalizeTurnAdviceFromModelStream(
+    base,
+    { content: JSON.stringify({ steps: [{ action_code: 'skip_unit', parameters: { unit_id: 327682 } }] }), reasoning: '', elapsed_ms: 0 },
+  )
+  assert.equal(explicitSkip.unit_final_actions.find((a) => a.unit_id === 327682)?.action_code, 'skip_unit')
+
+  const omitted = normalizeTurnAdviceFromModelStream(
+    base,
+    { content: JSON.stringify({ steps: [] }), reasoning: '', elapsed_ms: 0 },
+  )
+  const unit = omitted.unit_final_actions.find((a) => a.unit_id === 327682)
   assert.equal(unit?.action_code, 'move_unit')
   assert.deepEqual(unit?.parameters, { unit_id: 327682, x: 24, y: 32 })
-  assert.ok(!advice.unit_final_actions.some((a) => a.action_code === 'end_turn'))
+  assert.ok(!omitted.unit_final_actions.some((a) => a.action_code === 'end_turn'))
 })
 
 test('civilian builder fortify_unit/alert_unit/heal_unit normalizes to skip_unit', () => {
@@ -391,7 +411,7 @@ test('civilian builder fortify_unit/alert_unit/heal_unit normalizes to skip_unit
       y: 30,
       charges: 3,
       can_build_here: [],
-      nearby_targets: [{ x: 21, y: 30, distance: 1, improvement: 'IMPROVEMENT_CAMP', resource: 'RESOURCE_DEER', resource_name: '鹿', terrain: null, feature: null, priority: 1 }],
+      nearby_targets: [{ x: 21, y: 30, distance: 1, improvement: 'IMPROVEMENT_CAMP', resource: 'RESOURCE_DEER', resource_name: '鹿', terrain: null, feature: null }],
     },
   ]
   const params = {
@@ -1106,7 +1126,7 @@ test('settler allows safe moves toward revealed natural wonders and resources be
   ]
   inspect.settler_sites = [
     {
-      unit_id: 262144, x: 12, y: 12, distance: 2, score: 42, fresh_water: true,
+      unit_id: 262144, x: 12, y: 12, distance: 2, fresh_water: true,
       coastal: false, plains_hill: true, ring1_food: 11, ring1_prod: 8,
       natural_wonder_tiles: 0, luxuries: ['RESOURCE_COFFEE'],
     },
@@ -1139,10 +1159,20 @@ test('settler allows safe moves toward revealed natural wonders and resources be
   })
   assert.equal(toRes.unit_final_actions.find((s) => s.unit_id === 262144)?.parameters.x, 18)
 
-  // Arbitrary ungrounded tile falls back to the enriched settler_site with descriptive traits
-  const fallback = normalizeTurnAdviceFromModelStream(baseParams, {
+  // Explicit move_unit to any valid tile is respected (AI decides destination)
+  const customMove = normalizeTurnAdviceFromModelStream(baseParams, {
     content: JSON.stringify({
       steps: [{ action_code: 'move_unit', parameters: { unit_id: 262144, x: 40, y: 30 } }],
+    }),
+    reasoning: '',
+    elapsed_ms: 0,
+  })
+  assert.equal(customMove.unit_final_actions.find((s) => s.unit_id === 262144)?.parameters.x, 40)
+
+  // Invalid coordinate falls back to the nearest safe settler_site with descriptive traits and no score
+  const fallback = normalizeTurnAdviceFromModelStream(baseParams, {
+    content: JSON.stringify({
+      steps: [{ action_code: 'move_unit', parameters: { unit_id: 262144, x: 'bad', y: 'bad' } }],
     }),
     reasoning: '',
     elapsed_ms: 0,
@@ -1150,5 +1180,6 @@ test('settler allows safe moves toward revealed natural wonders and resources be
   const fallbackSettler = fallback.unit_final_actions.find((s) => s.unit_id === 262144)
   assert.equal(fallbackSettler?.parameters.x, 12)
   assert.match(fallbackSettler?.reason || '', /平原丘陵/)
-  assert.match(fallbackSettler?.reason || '', /42/)
+  assert.match(fallbackSettler?.reason || '', /距当前 2 格/)
+  assert.doesNotMatch(fallbackSettler?.reason || '', /评分/)
 })

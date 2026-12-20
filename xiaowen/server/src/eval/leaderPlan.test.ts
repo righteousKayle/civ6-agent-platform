@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { confirmedSites, leaderPlan, reviewLeaderPlan } from '../agent/leaderPlan.js'
+import { confirmedSites, leaderPlan } from '../agent/leaderPlan.js'
 import { invokeLocalModelForQuestion, normalizeTurnAdviceFromModelStream, type TurnPlanningInput } from '../agent/turnAdvisor.js'
 import type { LiveInspectResult } from '../bridge/mcpClient.js'
 import { hexDistance } from '../learning/policy.js'
@@ -15,12 +15,13 @@ function inspect(): LiveInspectResult {
   } as LiveInspectResult
 }
 
-test('reserve the last charge, reconsider after consumption and isolate leaders', () => {
+test('leaderPlan emits factual data only and isolates leaders', () => {
   const i = inspect()
-  assert.equal(leaderPlan(i)?.reserve_last_charge, 2)
-  assert.equal(reviewLeaderPlan(leaderPlan(i), [{action_code:'build_improvement',parameters:{unit_id:2}}]).length, 1)
-  i.builder_tasks = []
-  assert.equal(leaderPlan(i)?.consider_new_builder, true)
+  const plan = leaderPlan(i)
+  assert.ok(plan)
+  assert.ok(!('reserve_last_charge' in plan))
+  assert.ok(!('consider_new_builder' in plan))
+  assert.ok(!('guidance' in plan))
   i.match_meta!.leader_type = 'LEADER_QIN_ALT'
   assert.equal(leaderPlan(i), undefined)
 })
@@ -33,9 +34,6 @@ test('price only eligible placements and follow confirmed construction until pro
   const choices = leaderPlan(i)!.choices
   assert.equal(choices.length, 1)
   assert.equal(choices[0].estimated_natural_turns, 14)
-  const production = { action_code: 'set_production', parameters: {city_id:1, item:'DISTRICT_CAMPUS'} }
-  assert.equal(reviewLeaderPlan(leaderPlan(i), [production]).length, 1)
-  assert.deepEqual(reviewLeaderPlan(leaderPlan(i), [{...production, reason:'奇观收益低'}]), [])
   const rows = [{ submitted: [{ action_code:'set_production', status:'confirmed', parameters:site }] }]
   const sites = confirmedSites(rows)
   assert.equal(leaderPlan(i,sites)?.active.length, 0)
@@ -52,17 +50,19 @@ test('wonder rushing requires both an explicit model action and game availabilit
   const action = (steps: object[] = []) => normalizeTurnAdviceFromModelStream(input, {
     content:JSON.stringify({steps:[...steps,{kind:'end_turn', action_code:'end_turn',parameters:{}}]}),reasoning:'',elapsed_ms:1,
   }).unit_final_actions.find(s => s.unit_id === 2)?.action_code
-  assert.equal(action(), 'skip_unit')
+  assert.equal(action(), 'build_improvement')
   const rush = { kind: 'unit', unit_id: 2, action_code: 'rush_wonder', parameters: { unit_id: 2 } }
-  assert.equal(action([rush]), 'skip_unit')
+  assert.equal(action([rush]), 'build_improvement')
   i.unit_actions = {2:['rush_wonder']}
-  assert.equal(action(), undefined)
+  assert.equal(action(), 'build_improvement')
   assert.equal(action([rush]), 'rush_wonder')
   input.blockedActions = [{action_code:'rush_wonder',unit_id:2}]
-  assert.equal(action([rush]), undefined)
+  assert.equal(action([rush]), 'build_improvement')
   i.ready_unit = 2
   i.unit_actions = {2:['skip_unit', 'sleep_unit']}
   input.blockedActions = [{action_code:'skip_unit',unit_id:2}]
+  assert.equal(action(), 'build_improvement')
+  i.builder_tasks![0].can_build_here = []
   assert.equal(action(), 'sleep_unit')
   input.blockedActions.push({action_code:'sleep_unit',unit_id:2})
   assert.equal(action(), undefined)

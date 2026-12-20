@@ -214,7 +214,7 @@ class ActionService:
                     targets = []
                     for t_raw in filter(None, bt[5].split("/")):
                         tp = t_raw.split(":")
-                        if len(tp) >= 9:
+                        if len(tp) >= 8:
                             targets.append({
                                 "x": int(tp[0]),
                                 "y": int(tp[1]),
@@ -224,7 +224,6 @@ class ActionService:
                                 "terrain": tp[5] or None,
                                 "feature": tp[6] or None,
                                 "distance": int(tp[7]),
-                                "priority": int(tp[8]),
                             })
                     result["builder_tasks"].append({
                         "unit_id": int(bt[0]),
@@ -471,9 +470,13 @@ class ActionService:
         if len(extra) >= 13 and extra[12]:
             for row in filter(None, extra[12].split(";")):
                 fields = row.split(",")
-                if len(fields) == 6:
+                if len(fields) == 5:
                     result["settler_sites"].append({"unit_id": int(fields[0]), "x": int(fields[1]),
-                        "y": int(fields[2]), "distance": int(fields[3]), "score": int(fields[4]),
+                        "y": int(fields[2]), "distance": int(fields[3]),
+                        "fresh_water": fields[4] == "true"})
+                elif len(fields) == 6:
+                    result["settler_sites"].append({"unit_id": int(fields[0]), "x": int(fields[1]),
+                        "y": int(fields[2]), "distance": int(fields[3]),
                         "fresh_water": fields[5] == "true"})
         if len(extra) >= 14 and extra[13]:
             mp = extra[13].split("~")

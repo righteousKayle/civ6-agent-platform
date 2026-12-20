@@ -129,7 +129,6 @@ export interface LiveInspectResult {
     x: number
     y: number
     distance: number
-    score: number
     fresh_water: boolean
     coastal?: boolean
     plains_hill?: boolean
@@ -195,7 +194,6 @@ export interface LiveInspectResult {
       terrain: string | null
       feature: string | null
       distance: number
-      priority: number
     }>
   }>
   builder_chops?: Array<{

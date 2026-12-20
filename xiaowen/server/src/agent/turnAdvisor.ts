@@ -161,7 +161,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
    - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）；religion.can_found_religion=true 时可输出 found_religion（item 来自 religion.available_religions）与 add_belief（item 来自 religion.available_beliefs）；有宗教单位传教目标时依据 religion.spread_targets 输出 spread_religion（{"unit_id":单位ID,"x":目标x,"y":目标y}）。
    - 有空闲间谍（spy_tasks 非空）时可输出 spy_mission（{"unit_id":单位ID,"item":"UNITOPERATION_SPY_...","x":当前x,"y":当前y}）或 spy_travel（{"unit_id":单位ID,"x":目标x,"y":目标y}）；世界议会投票开启（world_congress.voting_open=true）时依据 world_congress.resolutions 与 favor 输出 congress_vote 与 congress_submit。
-   - 和平发育期务必核对 decision_hints 中的 pantheon_window（缺信仰抢万神殿时及时插神王卡）、district_opportunities（尽早拍下学院/圣地/商业中心/港口/市政广场锁造价，比较净粮、住房余量、下一人口槽、宜居供需和核心区域完工时间；住房或粮食受限时使用 production_options、purchase_options 的实际成本与 city_health，比较先补粮仓/水磨、先锁区域再切换及购买，估算未来 5/15/30 回合的完工与下一人口槽；缺测不要臆测）、unused_trade_routes（有空商路槽优先补商人）与 pacing_gaps。
+   - 和平发育期可参考 decision_hints 中的客观信息：pantheon_window（当前信仰、每回合信仰与神王卡可用状态）、district_opportunities（各城可建区域、预估回合数与合法坐标；缺测不要臆测）、unused_trade_routes（空余商路槽数量），结合 production_options、purchase_options 的实际成本与 city_health 自行权衡。
 5. 主要文明外交与交易（依据 diplomacy_details 与 extra_luxuries）：
    - 可输出 open_diplomacy，parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}（interaction 必须来自该文明的 available_actions）；
    - 若某文明有 incoming_deal，可输出 respond_to_deal，parameters={"target_player":id,"accept":true|false}；
@@ -176,10 +176,10 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
    - 商人（UNIT_TRADER）发起商路不需要先 move_unit 走到目标城市：只要 trade.capacity > trade.used 且 trade.targets 中存在合法目标（legal !== false，含己方城市 domestic 内商与和平他国/城邦 foreign 外商），直接在当前起始城输出 trade_route，parameters={"unit_id":对应商人ID,"x":目标x,"y":目标y}（目标带 unit_id 时须与之一致），并结合预期产出 yields、目的城收益 dest_yields、实际路径 path_length、往返次数 trips 与预计总耗时 turns 权衡选择；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标格距离大于移动力就误判无法发起商路而跳过；仅当无合法商路目标或商路槽已满时才使用 skip_unit。
-8. 建造者（UNIT_BUILDER）禁止输出 explore，必须查看 builder_tasks 与 decision_hints 中的安全状态：
-   - 安全优先：若当前暴露在敌方 2 格威胁范围内（或本回合护卫将离开），优先 move_unit 撤回可达己方城市或静止护卫格；若已在城内/受护卫格且所有改良目标都处于威胁范围，应直接输出 skip_unit 原地待命，不要冒险出城。
-   - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；需要砍树/清地貌/收资源加速奇观、开拓者或关键项目时，可先配合 swap_tile / set_production（设 defer_end_turn=true）切地或切队列，下一阶段再对 can_remove_feature=true 的格输出 remove_feature，或对 can_harvest_resource=true 的格输出 harvest_resource（亦可从 nearby_chops 挑选目标 move_unit 前往）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets（或高价值 nearby_chops）输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
-9. 开拓者优先在可建城且点位合理时建城，否则综合比较 settler_sites 中的 fresh_water、coastal、plains_hill、ring1_food/ring1_prod、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles、adjacency_tiles、chop_tiles 与 distance（不要仅看距离）；若 natural_wonders（已保留全部已揭示奇观格）或 revealed_map_resources 中有高价值远期目标，也可主动向其附近移动（注意避开敌军威胁）。若附近候选地均处于敌军威胁范围且无护航，应保留 skip_unit 或撤回安全区域。
+8. 建造者（UNIT_BUILDER）操作依据 builder_tasks 与 decision_hints 中的客观安全与地块信息：
+   - 可参考安全状态（是否暴露在敌方 2 格威胁范围内、本回合护卫是否离开、可达己方城市列表）以及 leader_plan 中已开工奇观的真实坐标与工期数据，自行决定修复（repair_improvement）、改良（build_improvement）、砍树清地貌（remove_feature）、收获加成资源（harvest_resource）、加速奇观/区域（rush_wonder / rush_district）、移动（move_unit）或原地待命（skip_unit）。
+   - 需要配合 swap_tile / set_production 分步操作时，可设 defer_end_turn=true 并在 continuation_note 说明下阶段衔接动作。
+9. 开拓者可自行权衡原地建城（found_city）、移动到任意合法坐标（move_unit）或原地待命（skip_unit）。settler_sites 仅提供部分按距离轮询采样的客观候选信息（不设综合评分，按距离排列）：fresh_water、coastal、plains_hill、ring1_food/ring1_prod、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles、adjacency_tiles、chop_tiles 与 distance；也可结合 natural_wonders 或 revealed_map_resources 自行规划远期目标并评估敌军威胁。
 10. 回合结束与同回合分步：
    - 如果本批步骤执行完即可结束本回合，在 steps 最后追加一条 action_code="end_turn"、parameters={}，并设 "defer_end_turn": false；
    - 如果本回合需要分步（例如：先切生产队列再让建造者加速并切回原项目、先交易/卖资源筹钱再购买或升级、先开图探视野再决定其他单位走位、先换政体/政策再执行后续操作），只输出当前实机已合法的前置步骤（可合并互不依赖的其他动作），不要输出 end_turn，设 "defer_end_turn": true，并在 "continuation_note" 写清下阶段要衔接的具体动作与目标（如原生产项）；
@@ -538,8 +538,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
               }
             })
             .sort((a, b) => a.distance - b.distance)
-          return cityEntries[0]
-            ? { unit_id: bid, current: [bu.x, bu.y], nearest_safe_city: cityEntries[0] }
+          return cityEntries.length > 0
+            ? { unit_id: bid, current: [bu.x, bu.y], nearest_safe_city: cityEntries[0], cities: cityEntries }
             : null
         })
         .filter(Boolean),
@@ -550,22 +550,17 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
           const hereExposed = bu ? exposed(safetyWorld, bu) : false
           const safeTargets = (b.nearby_targets || []).filter((t) => !exposed(safetyWorld, t))
           const unsafeTargetsCount = (b.nearby_targets?.length ?? 0) - safeTargets.length
-          const hasSafeHere = (b.can_build_here?.length ?? 0) > 0 && (!hereExposed || (b.charges === 1 && b.can_build_here[0] !== 'REPAIR'))
           return {
             unit_id: b.unit_id,
             charges: b.charges,
             here_safe: !hereExposed,
-            here: b.can_build_here?.slice(0, 3) || [],
+            here: b.can_build_here || [],
             nearest_safe_target: safeTargets[0] || null,
             unsafe_targets_count: unsafeTargetsCount,
-            ...(!hasSafeHere && safeTargets.length === 0
-              ? { recommendation: hereExposed ? 'retreat_to_safe_city' : 'stay_safe_skip_unit' }
-              : {}),
           }
         }),
       free_ranged_shots: (inspect.attack_options || [])
-        .filter((a) => a.action === 'ranged_attack' || a.action === 'city_ranged_attack')
-        .slice(0, 5),
+        .filter((a) => a.action === 'ranged_attack' || a.action === 'city_ranged_attack'),
       unused_envoys: envoysAvail > 0 && metCityStates.length > 0 ? envoysAvail : 0,
       unused_governor_points: inspect.governors?.points_available ?? 0,
       can_choose_pantheon: Boolean(inspect.religion?.can_choose_pantheon),
@@ -581,7 +576,6 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
             ready_trade_route_targets: inspect.trade.targets.filter((t) => t.legal !== false).length,
           }
         : {}),
-      ...(macroHints.pacing_gaps.length > 0 ? { pacing_gaps: macroHints.pacing_gaps } : {}),
       ...(() => {
         const cityList = Object.entries(inspect.cities || {}).map(([id, c]) => ({
           id: Number(id),
@@ -964,8 +958,6 @@ export function normalizeTurnAdviceFromModelStream(
   )
   const needsEnvoys = envoysAvail > 0 && metCityStates.length > 0
   const plan = leaderPlan(inspect, params.learning?.sites, params.learning?.memory.atRisk)
-  const reserved = (id: number) => plan?.reserve_last_charge === id ||
-    plan?.active.some(a => a.send_builder === id) || plan?.rush_now.includes(id)
   const builderTaskMap = new Map((inspect.builder_tasks || []).map((b) => [b.unit_id, b]))
 
   const elapsed_ms = streamed.elapsed_ms
@@ -1756,9 +1748,6 @@ export function normalizeTurnAdviceFromModelStream(
     if (isCivilianUnit(unit)) {
       if (CIVILIAN_FORBIDDEN_COMBAT_ACTIONS.has(actionCode)) continue
       if (CIVILIAN_STAY_PUT_ALIASES.has(actionCode)) {
-        if (isSettlerUnit(unit) && (inspect.settler_sites || []).some((s) => s.unit_id === uid)) {
-          continue
-        }
         seenKeys.add(`unit:${uid}`)
         addModelStep({
           unit_id: uid,
@@ -1838,31 +1827,10 @@ export function normalizeTurnAdviceFromModelStream(
       continue
     }
     if (isSettlerUnit(unit)) {
-      if (actionCode === 'explore') continue
-      const safeSettlerSites = (inspect.settler_sites || []).filter(
-        (s) => s.unit_id === uid && !exposed(safetyWorld, s, plannedDeparting),
-      )
-      if (
-        actionCode === 'skip_unit' &&
-        !params.userInstruction &&
-        !reviewingRisk &&
-        safeSettlerSites.length > 0
-      ) {
-        continue
-      }
       if (actionCode === 'move_unit') {
         const tx = Number(rawParams.x)
         const ty = Number(rawParams.y)
-        const wrapW = inspect.map_info?.wrap_x ? inspect.map_info.width : undefined
-        const validCoord = Number.isInteger(tx) && Number.isInteger(ty) && (tx !== unit.x || ty !== unit.y)
-        const inSettlerSites = (inspect.settler_sites || []).some((s) => s.unit_id === uid && s.x === tx && s.y === ty)
-        const nearNaturalWonder = validCoord && (inspect.natural_wonders || []).some((nw) => hexDistance({ x: tx, y: ty }, nw, wrapW) <= 3)
-        const nearRevealedResource = validCoord && (inspect.revealed_map_resources || []).some((r) => hexDistance({ x: tx, y: ty }, r, wrapW) <= 2)
-        const safeCustomTarget =
-          validCoord &&
-          (Boolean(params.userInstruction) || nearNaturalWonder || nearRevealedResource) &&
-          !exposed(safetyWorld, { x: tx, y: ty }, plannedDeparting)
-        if (!inSettlerSites && !safeCustomTarget) continue
+        if (!Number.isInteger(tx) || !Number.isInteger(ty) || (tx === unit.x && ty === unit.y)) continue
       }
       if (actionCode === 'found_city' && uid === inspect.ready_unit &&
           !(inspect.ready_unit_actions || []).includes('found_city')) continue
@@ -1870,39 +1838,6 @@ export function normalizeTurnAdviceFromModelStream(
 
     if (isBuilderUnit(unit)) {
       const bt = builderTaskMap.get(uid)
-      if (actionCode === 'explore') continue
-      const builderExposedNow = exposed(safetyWorld, unit, plannedDeparting)
-      const safeNearbyTargets = (bt?.nearby_targets || []).filter(
-        (t) => !exposed(safetyWorld, t, plannedDeparting),
-      )
-      const safeNearbyChops = (bt?.nearby_chops || []).filter(
-        (t) => !exposed(safetyWorld, t, plannedDeparting),
-      )
-      const canSafelyBuildHere = Boolean(
-        bt &&
-          bt.can_build_here.length > 0 &&
-          (!builderExposedNow || (bt.charges === 1 && bt.can_build_here[0] !== 'REPAIR')),
-      )
-      const canSafelyChopHere = Boolean(
-        bt &&
-          (bt.can_remove_feature || bt.can_harvest_resource || unitAvail?.includes('remove_feature') || unitAvail?.includes('harvest_resource')) &&
-          (!builderExposedNow || bt.charges === 1),
-      )
-      if (actionCode === 'skip_unit' && !params.userInstruction) {
-        if (builderExposedNow) {
-          const maxDist = Math.max(1, Math.floor(unit.mp))
-          const hasRetreat =
-            Boolean(findSafeRetreatCity(safetyWorld, unit, maxDist, uid)) ||
-            Boolean(findSafeRetreatEscort(safetyWorld, unit, maxDist, plannedDeparting, uid))
-          if (hasRetreat) continue
-        } else if (
-          !reviewingRisk &&
-          !reserved(uid) &&
-          (canSafelyBuildHere || canSafelyChopHere || safeNearbyTargets.length > 0 || safeNearbyChops.length > 0)
-        ) {
-          continue
-        }
-      }
       if (actionCode === 'build_improvement') {
         const buildable = (bt?.can_build_here || []).filter((x) => x !== 'REPAIR')
         if (buildable.length === 0) continue
@@ -1988,19 +1923,6 @@ export function normalizeTurnAdviceFromModelStream(
           plan?.active.some((a) => a.site && a.site.x === tx && a.site.y === ty) ||
           (inspect.active_wonder_sites || []).some((s) => s.x === tx && s.y === ty)
         )
-        const isChopTarget = Boolean(
-          (bt?.nearby_chops || []).some((c) => c.x === tx && c.y === ty)
-        )
-        if (
-          !params.userInstruction &&
-          !reviewingRisk &&
-          canSafelyBuildHere &&
-          !isOwnCityTile(safetyWorld, { x: tx, y: ty }) &&
-          !isActiveWonderSite &&
-          !isChopTarget
-        ) {
-          continue
-        }
         seenKeys.add(`unit:${uid}`)
         addModelStep({
           unit_id: uid,
@@ -2053,10 +1975,7 @@ export function normalizeTurnAdviceFromModelStream(
   const fallbackUnitIds = new Set<number>()
   if (!modelRequestedDefer) {
   if (needsGovernment && !seenKeys.has('government')) {
-    const preferredGov =
-      availGovs.find((g) => g === 'GOVERNMENT_CLASSICAL_REPUBLIC') ||
-      availGovs.find((g) => g === 'GOVERNMENT_OLIGARCHY') ||
-      availGovs[0]
+    const preferredGov = availGovs[0]
     if (preferredGov) {
       normalized.unshift({
         unit_id: 0,
@@ -2068,28 +1987,17 @@ export function normalizeTurnAdviceFromModelStream(
         parameters: { item: preferredGov },
         target: translateCode(preferredGov),
         urgency: 'critical',
-        reason: '已解锁高级政体，切换可获得更多政策槽位与政体加成',
+        reason: '模型未提供合法政体选择，暂取首个可用合法政体',
       })
       seenKeys.add('government')
     }
   }
 
   if (needsPolicies) {
-    const wantsGodKing =
-      !params.learning?.memory.pantheonChosen &&
-      !inspect.religion?.can_choose_pantheon &&
-      typeof inspect.economy?.faith === 'number' &&
-      typeof inspect.economy?.faith_per_turn === 'number' &&
-      inspect.economy.faith < 25 &&
-      inspect.economy.faith_per_turn <= 0 &&
-      inspect.turn <= 45
-    const policyPriority = wantsGodKing
-      ? ['POLICY_GOD_KING', 'POLICY_URBAN_PLANNING', 'POLICY_DISCIPLINE', 'POLICY_COLONIZATION', 'POLICY_ILKUM']
-      : ['POLICY_URBAN_PLANNING', 'POLICY_DISCIPLINE', 'POLICY_COLONIZATION', 'POLICY_ILKUM', 'POLICY_GOD_KING']
     for (const [slotKey, cands] of emptyPolicySlots) {
       const slotNum = Number(slotKey)
       if (!seenKeys.has(`policy:${slotNum}`) && cands.length > 0) {
-        const preferredPolicy = policyPriority.find((p) => cands.includes(p)) || cands[0]
+        const preferredPolicy = cands[0]
         normalized.unshift({
           unit_id: slotNum,
           unit_name: `政策槽 #${slotNum + 1}`,
@@ -2100,7 +2008,7 @@ export function normalizeTurnAdviceFromModelStream(
           parameters: { slot: slotNum, item: preferredPolicy },
           target: translateCode(preferredPolicy),
           urgency: 'critical',
-          reason: '政策槽空置，自动装配当前阶段高收益政策卡',
+          reason: '政策槽空置且模型未指定，暂取首个可用合法政策卡',
         })
         seenKeys.add(`policy:${slotNum}`)
       }
@@ -2108,10 +2016,7 @@ export function normalizeTurnAdviceFromModelStream(
   }
 
   if (needsEnvoys && !seenKeys.has('envoy')) {
-    const bestCs =
-      metCityStates.find((c) => c.category === 'scientific') ||
-      metCityStates.find((c) => c.category === 'trade') ||
-      metCityStates[0]
+    const bestCs = metCityStates[0]
     if (bestCs) {
       normalized.push({
         unit_id: bestCs.player_id,
@@ -2123,17 +2028,14 @@ export function normalizeTurnAdviceFromModelStream(
         parameters: { target_player: bestCs.player_id },
         target: bestCs.name,
         urgency: 'high',
-        reason: '已有可用使者，优先投入高收益城邦解锁加成',
+        reason: '模型未指定使者去向，暂取首个可用合法城邦',
       })
       seenKeys.add('envoy')
     }
   }
 
   if (needsResearch && !seenKeys.has('research')) {
-    const preferred = upgradeResearch ||
-      (inspect.available_research || []).find((t) =>
-        ['TECH_ANIMAL_HUSBANDRY', 'TECH_MINING', 'TECH_POTTERY'].includes(t)
-      ) || (inspect.available_research || [])[0]
+    const preferred = (inspect.available_research || [])[0]
     if (preferred) {
       normalized.unshift({
         unit_id: 0,
@@ -2145,9 +2047,7 @@ export function normalizeTurnAdviceFromModelStream(
         parameters: { item: preferred },
         target: translateCode(preferred),
         urgency: 'critical',
-        reason: preferred === upgradeResearch
-          ? '优先研究现有部队换代所需的可用科技或其前置科技'
-          : '当前回合阻塞项为选择科技，优先开启基础资源与前期防线科技',
+        reason: '当前回合阻塞项为选择科技且模型未指定，暂取首个可用科技',
       })
       seenKeys.add('research')
     }
@@ -2166,7 +2066,7 @@ export function normalizeTurnAdviceFromModelStream(
         parameters: { item: preferred },
         target: translateCode(preferred),
         urgency: 'high',
-        reason: '当前回合需要选定市政研发目标',
+        reason: '当前回合需要选定市政研发目标，暂取首个可用市政',
       })
       seenKeys.add('civic')
     }
@@ -2177,9 +2077,7 @@ export function normalizeTurnAdviceFromModelStream(
       const cid = Number(cidStr)
       if (!isIdleProductionCity(cid)) continue
       if (!seenKeys.has(`prod:${cid}`) && avail.length > 0) {
-        const chosen =
-          avail.find((x) => ['UNIT_SCOUT', 'UNIT_SLINGER', 'BUILDING_MONUMENT', 'UNIT_BUILDER'].includes(x)) ||
-          avail[0]
+        const chosen = avail[0]
         const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
         normalized.push({
           unit_id: cid,
@@ -2191,68 +2089,9 @@ export function normalizeTurnAdviceFromModelStream(
           parameters: { city_id: cid, item: chosen },
           target: translateCode(chosen),
           urgency: 'high',
-          reason: '当前城市生产空闲，安排前期开图或发育项目',
+          reason: '当前城市生产空闲且模型未指定，暂取首个可用生产项',
         })
         seenKeys.add(`prod:${cid}`)
-      }
-    }
-  }
-
-  if (!params.userInstruction && !params.config.hard_constraints.length) {
-    let remainingGold = inspect.economy?.gold ?? 0
-    const remainingResources = new Map(Object.entries(inspect.strategic_resources || {})
-      .map(([resource, stockpile]) => [resource, stockpile.amount]))
-    const progressionByUnit = new Map(params.unitProgression?.map((unit) => [unit.unit_id, unit]))
-    const resourceCosts = (uid: number) => Object.entries(progressionByUnit.get(uid)?.upgrade?.strategic_cost || {})
-    for (const step of normalized) {
-      if (step.action_code !== 'upgrade_unit') continue
-      remainingGold -= upgradesByUnit.get(step.unit_id)?.gold_cost ?? 0
-      for (const [resource, cost] of resourceCosts(step.unit_id)) {
-        remainingResources.set(resource, (remainingResources.get(resource) ?? 0) - cost)
-      }
-    }
-
-    for (const unit of actionableUnits) {
-      const blocked = (code: string, promotion?: string) => params.blockedActions?.some((action) =>
-        action.action_code === code && (action.unit_id === undefined || action.unit_id === unit.id) &&
-        (action.item === undefined || action.item === promotion)
-      )
-      const promotion = promotionsByUnit.get(unit.id)?.find((item) => !blocked('promote_unit', item))
-      const key = `unit:${unit.id}`
-      const existingIndex = normalized.findIndex((step) => step.parameters.unit_id === unit.id)
-      const canReplace = existingIndex >= 0 &&
-        ['skip_unit', 'explore', 'sleep_unit'].includes(normalized[existingIndex].action_code)
-      if (seenKeys.has(key) && (!promotion || !canReplace)) continue
-
-      const upgrade = upgradesByUnit.get(unit.id)
-      const costs = resourceCosts(unit.id)
-      const canPay = upgrade && upgrade.gold_cost <= remainingGold &&
-        costs.every(([resource, cost]) => cost <= (remainingResources.get(resource) ?? 0))
-      const useUpgrade = !promotion && upgrade && progressionByUnit.get(unit.id)?.upgrade?.strategic_cost != null &&
-        canPay && !blocked('upgrade_unit')
-      if (!promotion && !useUpgrade) continue
-
-      const target = translateCode(promotion ?? upgrade?.to_type ?? '')
-      const step: TurnActionStep = {
-        unit_id: unit.id,
-        unit_name: unit.name,
-        unit_type: unit.type,
-        coords: `(${unit.x}, ${unit.y})`,
-        action_code: promotion ? 'promote_unit' : 'upgrade_unit',
-        action_label: promotion ? `晋升：${target}` : `升级为${target}`,
-        parameters: promotion ? { unit_id: unit.id, item: promotion } : { unit_id: unit.id },
-        target,
-        urgency: 'high',
-        reason: promotion ? '游戏已确认该经验晋升可用' : '游戏已确认能换代，且剩余预算足够',
-      }
-      if (existingIndex >= 0) normalized[existingIndex] = step
-      else normalized.push(step)
-      seenKeys.add(key)
-      if (useUpgrade) {
-        remainingGold -= upgrade.gold_cost
-        for (const [resource, cost] of costs) {
-          remainingResources.set(resource, (remainingResources.get(resource) ?? 0) - cost)
-        }
       }
     }
   }
@@ -2312,17 +2151,6 @@ export function normalizeTurnAdviceFromModelStream(
             target: u.name,
             urgency: 'critical',
             reason: '暂无安全撤回路径，需重新评估',
-          })
-          seenKeys.add(`unit:${u.id}`)
-          continue
-        }
-        if (reserved(u.id) && !params.userInstruction) {
-          normalized.push({
-            unit_id: u.id, unit_name: u.name, unit_type: u.type, coords: '(' + u.x + ', ' + u.y + ')',
-            action_code: 'skip_unit',
-            action_label: '为奇观保留劳动力',
-            parameters: { unit_id: u.id }, target: u.name, urgency: 'low',
-            reason: '下回合复核选址、施工进度与工人任务',
           })
           seenKeys.add(`unit:${u.id}`)
           continue
@@ -2408,9 +2236,9 @@ export function normalizeTurnAdviceFromModelStream(
         (u.id === inspect.ready_unit ? inspect.ready_unit_actions || [] : [])
       const readyActions = rawAvail.filter((a) => !unitBlocked(a))
       const settlerSite = isSettler && !readyActions.includes('found_city')
-        ? (inspect.settler_sites || []).find(
-            (s) => s.unit_id === u.id && !exposed(safetyWorld, s, activeDeparting),
-          )
+        ? (inspect.settler_sites || [])
+            .filter((s) => s.unit_id === u.id && !exposed(safetyWorld, s, activeDeparting))
+            .sort((a, b) => a.distance - b.distance || a.x - b.x || a.y - b.y)[0]
         : undefined
       if (settlerSite) {
         const traits = [
@@ -2428,7 +2256,7 @@ export function normalizeTurnAdviceFromModelStream(
           action_code: 'move_unit', action_label: `前往建城候选地 (${settlerSite.x}, ${settlerSite.y})`,
           parameters: { unit_id: u.id, x: settlerSite.x, y: settlerSite.y },
           target: `(${settlerSite.x}, ${settlerSite.y})`, urgency: 'high',
-          reason: `前往综合评分 ${settlerSite.score} 的安全建城候选地（${traits.join('，')}），到达后重新检查建城条件`,
+          reason: `前往距当前 ${settlerSite.distance} 格的安全建城候选地（${traits.join('，')}），到达后重新检查建城条件`,
         })
         seenKeys.add(`unit:${u.id}`)
         continue

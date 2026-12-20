@@ -375,7 +375,7 @@ test('passive resource shortages do not raise effort, but an affordable conflict
   }, { pending: true, important: false }).tier, 'important')
 })
 
-test('soft last-charge feedback reviews the existing plan at a bounded budget and keeps it if the review fails', async () => {
+test('safe last-charge builder action is accepted without advisory leader-plan nagging retry', async () => {
   const w = makeWorld({
     units: { 11: { id: 11, type: 'UNIT_BUILDER', x: 5, y: 6, moves: 2, damage: 0, activity: -1 } },
     matchMeta: { leader_type: 'LEADER_QIN' }, research: 'TECH_MASONRY',
@@ -393,18 +393,13 @@ test('soft last-charge feedback reviews the existing plan at a bounded budget an
     ...input, learning: input.learning!,
     completionFn: async (request) => {
       requests.push([request.adaptiveTier, request.reasoningBudgetTokens])
-      const prompt = JSON.parse(request.messages[1].content)
-      if (requests.length === 2) {
-        assert.ok(prompt.risk_feedback.length)
-        assert.equal(prompt.advisory_review.unit_final_actions[0].action_code, 'build_improvement')
-      }
-      return { content: requests.length === 1 ? response : '', reasoning: '', elapsed_ms: 1 }
+      return { content: response, reasoning: '', elapsed_ms: 1 }
     },
   })
-  assert.deepEqual(requests, [['routine', 16384], ['review', 16384]])
+  assert.deepEqual(requests, [['routine', 16384]])
   assert.equal(result.advice.parse_failed, false)
   assert.equal(result.advice.unit_final_actions[0].action_code, 'build_improvement')
-  assert.ok(result.feedback.some((message) => message.includes('保留初版')))
+  assert.deepEqual(result.feedback, [])
 })
 
 test('adaptive strategic refresh keeps event-triggered planning deep and backs off to full budget on malformed output', async () => {
@@ -1033,7 +1028,7 @@ test('a conditional builder follow-up is reused only after exact position, legal
   const w = makeWorld({ units: { 11: { id: 11, type: 'UNIT_BUILDER', x: 5, y: 6, moves: 2, damage: 0, activity: -1 } },
     blocker: 'ENDTURN_BLOCKING_UNITS', readyUnit: 11, unitActions: { 11: ['skip_unit'] },
     builderTasks: [{ unit_id: 11, x: 5, y: 6, charges: 2, can_build_here: [], nearby_targets: [
-      { x: 5, y: 7, distance: 1, terrain: 'TERRAIN_GRASS', feature: null, improvement: 'IMPROVEMENT_FARM', resource: null, resource_name: null, priority: 1 },
+      { x: 5, y: 7, distance: 1, terrain: 'TERRAIN_GRASS', feature: null, improvement: 'IMPROVEMENT_FARM', resource: null, resource_name: null },
     ] }],
   })
   const input = { ...adaptiveInput(w), enablePreparedPlanning: true,
