@@ -19,6 +19,7 @@ export interface WorldUnit {
   moves: number
   damage: number
   activity: number
+  autoExplore?: boolean
 }
 
 import { cityTelemetry, knownNumber, type CityTelemetry, type VictoryProgress, type TerminalResult } from "./cityHealth.js"
@@ -233,6 +234,11 @@ export function buildWorldStateFromBridge(
       moves: Number(u.moves ?? 0),
       damage: Number(u.damage ?? 0),
       activity: Number(u.activity ?? -1),
+      ...(typeof u.auto_explore === 'boolean'
+        ? { autoExplore: u.auto_explore }
+        : typeof (u as { autoExplore?: boolean }).autoExplore === 'boolean'
+        ? { autoExplore: (u as { autoExplore?: boolean }).autoExplore }
+        : {}),
     }
   }
 

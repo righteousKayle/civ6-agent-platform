@@ -296,6 +296,95 @@ test('V1-R1 Scenario 2b: explore submitted with 1-tile move only stays unverifie
   assert.match(outcome.verificationSummary, /仅位移无法证明自动探索已启用/)
 })
 
+test('V1-R1 Scenario 2c: explore with explicit auto_explore=true confirms cleanly', async () => {
+  const persistence = makeMemoryPersistence()
+  let snap = 0
+  const bridge: BridgeAdapter = {
+    fetchSnapshot: async () => {
+      snap += 1
+      if (snap === 1) {
+        return { state: makeState(), inspect: makeInspect() }
+      }
+      return {
+        state: makeState(),
+        inspect: makeInspect({
+          units: {
+            '65536': { x: 11, y: 12, moves: 1, damage: 0, activity: 1225574625, auto_explore: true, type: 'UNIT_SCOUT' },
+          },
+        }),
+      }
+    },
+    executeAction: async (args) =>
+      args.check_only
+        ? { status: 'ready', request_id: args.request_id }
+        : { status: 'submitted', request_id: args.request_id },
+  }
+
+  const outcome = await executeVerifiedAction(
+    {
+      matchId: 'match-eval-2c',
+      stepId: 'plan2c-s1',
+      actionCode: 'explore',
+      parameters: { unit_id: 65536 },
+      expectedSession: '10:5000',
+      expectedTurn: 11,
+      actionMode: 'manual',
+    },
+    { bridge, persistence, pollDelayMs: 0, verifyAttempts: 2 }
+  )
+
+  assert.equal(outcome.status, 'confirmed')
+  assert.equal(outcome.evidence?.auto_explore, true)
+})
+
+test('V1-R1 Scenario 2d: explore confirms on activity transition plus movement (live Civ 6 behavior)', async () => {
+  const persistence = makeMemoryPersistence()
+  let snap = 0
+  const bridge: BridgeAdapter = {
+    fetchSnapshot: async () => {
+      snap += 1
+      if (snap === 1) {
+        return {
+          state: makeState(),
+          inspect: makeInspect({
+            units: {
+              '65536': { x: 37, y: 16, moves: 2, damage: 0, activity: 1797587246, type: 'UNIT_WARRIOR' },
+            },
+          }),
+        }
+      }
+      return {
+        state: makeState(),
+        inspect: makeInspect({
+          units: {
+            '65536': { x: 36, y: 16, moves: 1, damage: 0, activity: 1225574625, type: 'UNIT_WARRIOR' },
+          },
+        }),
+      }
+    },
+    executeAction: async (args) =>
+      args.check_only
+        ? { status: 'ready', request_id: args.request_id }
+        : { status: 'submitted', request_id: args.request_id },
+  }
+
+  const outcome = await executeVerifiedAction(
+    {
+      matchId: 'match-eval-2d',
+      stepId: 'plan2d-s1',
+      actionCode: 'explore',
+      parameters: { unit_id: 65536 },
+      expectedSession: '10:5000',
+      expectedTurn: 11,
+      actionMode: 'manual',
+    },
+    { bridge, persistence, pollDelayMs: 0, verifyAttempts: 2 }
+  )
+
+  assert.equal(outcome.status, 'confirmed')
+  assert.equal(outcome.evidence?.auto_explore_proof, 'activity_and_move')
+})
+
 test('V1-R1 Scenario 3a: end_turn submitted without turn advance stays waiting and distinguishes dialogue/AI turn', async () => {
   const persistence = makeMemoryPersistence()
   let snap = 0

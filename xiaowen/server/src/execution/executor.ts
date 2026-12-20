@@ -432,12 +432,31 @@ export function evaluateActionEvidence(
     const movesChanged = Boolean(bUnit && aUnit && aUnit.moves !== bUnit.moves)
     const activityChanged = Boolean(bUnit && aUnit && aUnit.activity !== bUnit.activity && aUnit.activity >= 0)
     // Per architecture baseline: moving one tile alone does NOT prove auto-explore is active.
-    const explicitAutoExplore = Boolean((aUnit as unknown as { autoExplore?: boolean } | undefined)?.autoExplore)
+    const explicitAutoExplore = Boolean(aUnit?.autoExplore)
     if (explicitAutoExplore) {
       return {
         status: 'confirmed',
         summary: `已确认单位 ${uid} 开启自动探索状态`,
-        evidence: { unit_id: uid, moved, moves_changed: movesChanged, auto_explore: true },
+        evidence: { unit_id: uid, moved, moves_changed: movesChanged, auto_explore: true, auto_explore_proof: 'explicit_flag' },
+      }
+    }
+    // Civ 6's InGame Lua API has no Unit:GetOperationType() and Unit:IsAutomated() returns
+    // false for AUTOMATE_EXPLORE. After RequestOperation(AUTOMATE_EXPLORE) succeeds, confirm
+    // when the unit transitions into an operation activity AND moves or spends movement.
+    if ((moved || movesChanged) && activityChanged) {
+      return {
+        status: 'confirmed',
+        summary: moved
+          ? `已确认自动探索并观测到单位操作状态切换与位移 (${bUnit?.x},${bUnit?.y})→(${aUnit?.x},${aUnit?.y})`
+          : `已确认自动探索并观测到单位操作状态切换与移动力变化`,
+        evidence: {
+          unit_id: uid,
+          moved,
+          moves_changed: movesChanged,
+          activity_before: bUnit?.activity ?? null,
+          activity_after: aUnit?.activity ?? null,
+          auto_explore_proof: 'activity_and_move',
+        },
       }
     }
     if (!isFinalAttempt && !moved && !movesChanged && !activityChanged) {

@@ -55,6 +55,7 @@ export interface LiveInspectResult {
       moves: number
       damage: number
       activity?: number
+      auto_explore?: boolean
       type?: string
     }
   >
