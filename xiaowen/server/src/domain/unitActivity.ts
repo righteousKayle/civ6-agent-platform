@@ -16,8 +16,13 @@ export function unitActivityState(activity?: number, autoExplore?: boolean): str
   return typeof activity === 'number' ? ACTIVITY_STATES[activity >>> 0] ?? 'unknown' : 'unknown'
 }
 
-export function unitAwaitingOrder(activity?: number): boolean {
-  return typeof activity !== 'number' || unitActivityState(activity) === 'awake'
+export function unitAwaitingOrder(activity?: number, autoExplore?: boolean): boolean {
+  return !autoExplore && (typeof activity !== 'number' || unitActivityState(activity) === 'awake')
+}
+
+export function unitHasOngoingOrder(activity?: number, autoExplore?: boolean): boolean {
+  const state = unitActivityState(activity, autoExplore)
+  return state === 'operation_in_progress' || state === 'auto_exploring'
 }
 
 export function unitActivityLabel(activity?: number, autoExplore?: boolean): string | undefined {

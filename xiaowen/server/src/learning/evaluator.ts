@@ -4,6 +4,7 @@ import { translateCode, UNIT_TYPE_ZH } from '../domain/i18n.js'
 import { leaderPlan } from '../agent/leaderPlan.js'
 import { restoreInspect } from '../domain/world.js'
 import type { WorldState, WorldUnit } from '../domain/world.js'
+import { unitHasOngoingOrder } from '../domain/unitActivity.js'
 import {
   analyzeMacroState,
   isSpecialtyDistrict,
@@ -13,7 +14,7 @@ import {
 } from './macroPacing.js'
 import { defender, exposed, memory, metrics, risks, type Frame, type Memory, type Step } from './policy.js'
 
-export const EVALUATOR_VERSION = '2.1'
+export const EVALUATOR_VERSION = '2.2'
 export type EvaluationDimension = 'execution' | 'tactical' | 'economy' | 'tempo'
 
 export interface EvaluationDeduction {
@@ -423,7 +424,14 @@ function evaluateSingleFrame(
         Number(s.parameters.unit_id) === u.id &&
         ['build_improvement', 'repair_improvement', 'remove_feature', 'harvest_resource', 'move_unit', 'rush_wonder', 'rush_district'].includes(s.action_code),
     )
-    if (!worked && !idleRiskFlags.some((f) => f.unit === u.id)) {
+    // An order can continue during end-turn settlement without a new move submission.
+    const nextBuilder = nextWorld?.turn === w.turn + 1 ? nextWorld.units[String(u.id)] : undefined
+    const continuingOrder = unitHasOngoingOrder(u.activity, u.autoExplore)
+    const observedMovement = continuingOrder && nextBuilder && (nextBuilder.x !== u.x || nextBuilder.y !== u.y)
+    const orderInterrupted = observedActions.some(s => Number(s.parameters.unit_id) === u.id &&
+      ['skip_unit', 'sleep_unit', 'fortify_unit', 'alert_unit', 'heal_unit'].includes(s.action_code))
+    const awaitingMovementReadback = continuingOrder && !orderInterrupted && nextWorld?.turn !== w.turn + 1
+    if (!worked && !observedMovement && !awaitingMovementReadback && !idleRiskFlags.some((f) => f.unit === u.id)) {
       missedBuilderWork++
     }
   }

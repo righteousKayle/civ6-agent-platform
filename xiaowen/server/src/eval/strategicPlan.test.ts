@@ -21,7 +21,7 @@ import {
   type StrategicPlanDoc,
   type StrategicPlanRecord,
 } from '../agent/strategicPlanner.js'
-import { invokeLocalModelForTurn, type TurnPlanningInput } from '../agent/turnAdvisor.js'
+import { invokeLocalModelForTurn, normalizeTurnAdviceFromModelStream, type TurnPlanningInput } from '../agent/turnAdvisor.js'
 import { turnPlanningEffort, verifiedDeferredBatch } from '../agent/planningEffort.js'
 import { describeModelRequest } from '../agent/llmClient.js'
 import { reviewedPlan } from '../learning/planning.js'
@@ -245,6 +245,64 @@ test('ongoing movement and stationary units are not mislabeled as having already
       return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 1 }
     },
   })
+})
+
+test('remote builder work is not a new pending order and continuing movement is never implicitly skipped', async () => {
+  const world = makeWorld({
+    turn: 20, blocker: 'NO_ENDTURN_BLOCKING',
+    units: {
+      10: { id: 10, type: 'UNIT_WARRIOR', x: 43, y: 20, moves: 2, damage: 0, activity: 1225574625 },
+      11: { id: 11, type: 'UNIT_BUILDER', x: 38, y: 13, moves: 2, damage: 0, activity: 1225574625 },
+    },
+    builderTasks: [{ unit_id: 11, x: 38, y: 13, charges: 1, can_build_here: [],
+      can_remove_feature: false, can_harvest_resource: false, nearby_targets: [],
+      nearby_chops: [{ x: 35, y: 13, kind: 'RESOURCE', code: 'RESOURCE_STONE', distance: 3, owner_city_id: 1 }] }],
+  })
+  const input = adaptiveInput(world)
+  input.units = Object.values(world.units).map(u => ({ ...u, name: u.type, mp: u.moves, hp: 100 }))
+  input.inspect.unit_actions = { '10': ['skip_unit', 'fortify_unit'], '11': ['skip_unit', 'sleep_unit'] }
+  input.history = [makeFrame('prior-order', { ...world, turn: 19 }, {
+    submitted: [{ status: 'confirmed', action_code: 'move_unit', parameters: { unit_id: 11, x: 35, y: 13 } }],
+  })]
+  const advice = await invokeLocalModelForTurn({
+    ...input, completionFn: async request => {
+      const prompt = JSON.parse(request.messages[1].content)
+      assert.equal(request.adaptiveTier, 'quiet')
+      assert.deepEqual(prompt.actionable_units, [])
+      const builder = prompt.inactive_units.find((u: { id: number }) => u.id === 11)
+      assert.equal(builder.activity_state, 'following_route')
+      assert.equal(builder.needs_order, false)
+      assert.equal(builder.can_reorder, true)
+      assert.deepEqual(builder.route_target, { x: 35, y: 13 })
+      assert.deepEqual(builder.available_inplace_actions, ['skip_unit', 'sleep_unit'])
+      return { content: '{"steps":[{"action_code":"end_turn","parameters":{}}]}', reasoning: '', elapsed_ms: 1 }
+    },
+  })
+  assert.deepEqual(advice.unit_final_actions.map(s => s.action_code), ['end_turn'])
+
+  // The decision model may still deliberately redirect or interrupt a continuing order.
+  const redirected = normalizeTurnAdviceFromModelStream(input, {
+    content: '{"steps":[{"action_code":"move_unit","parameters":{"unit_id":11,"x":37,"y":14}},{"action_code":"end_turn","parameters":{}}]}',
+    reasoning: '', elapsed_ms: 1,
+  })
+  assert.ok(redirected.unit_final_actions.some(s => s.action_code === 'move_unit' && s.parameters.x === 37))
+  const interrupted = normalizeTurnAdviceFromModelStream(input, {
+    content: '{"steps":[{"action_code":"skip_unit","parameters":{"unit_id":11}},{"action_code":"end_turn","parameters":{}}]}',
+    reasoning: '', elapsed_ms: 1,
+  })
+  assert.ok(interrupted.unit_final_actions.some(s => s.action_code === 'skip_unit' && s.unit_id === 11))
+
+  // A real available improvement is an optional opportunity, not a reason for the loop to cancel the route.
+  input.inspect.builder_tasks![0] = { ...input.inspect.builder_tasks![0], can_build_here: ['IMPROVEMENT_FARM'] }
+  const opportunity = await invokeLocalModelForTurn({
+    ...input, completionFn: async request => {
+      const prompt = JSON.parse(request.messages[1].content)
+      assert.equal(prompt.actionable_units[0].id, 11)
+      assert.equal(prompt.actionable_units[0].needs_order, false)
+      return { content: '{"steps":[{"action_code":"end_turn","parameters":{}}]}', reasoning: '', elapsed_ms: 1 }
+    },
+  })
+  assert.deepEqual(opportunity.unit_final_actions.map(s => s.action_code), ['end_turn'])
 })
 
 test('adaptive continuation requires every deferred step to have been confirmed and rechecks the fresh state', async () => {

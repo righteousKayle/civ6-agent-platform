@@ -18,7 +18,7 @@ import {
   type AdaptiveTier,
 } from './planningEffort.js'
 import { reportedTurnStrategies, type StrategySelection } from './strategySelection.js'
-import { unitActivityState, unitAwaitingOrder } from '../domain/unitActivity.js'
+import { unitActivityState, unitAwaitingOrder, unitHasOngoingOrder } from '../domain/unitActivity.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
 import { buildMacroDecisionHints } from '../learning/macroPacing.js'
@@ -182,7 +182,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 6. 总督与伟人（依据 governors 与 great_people）：
    - 若 governors.points_available > 0，可输出 appoint_governor（{"item":"GOVERNOR_..."}）或 promote_governor（{"item":"GOVERNOR_...","promotion":"GOVERNOR_PROMOTION_..."}）；若已任命总督尚未派驻（city_id < 0），可输出 assign_governor（{"city_id":城市ID,"item":"GOVERNOR_..."}）；
    - 若 great_people 中有 can_recruit=true，可输出 recruit_great_person（{"individual_id":数字}）或 reject_great_person；符合赞助条件时可输出 patronize_great_person（{"individual_id":数字,"currency":"gold|faith"}）。
-7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
+7. 单位操作（针对 actionable_units、inactive_units 中 can_reorder=true 的持续指令单位，以及 attack_options / unit_upgrades / unit_promotions）：
    - 经验晋升使用 unit_promotions 的具体选项，兵种换代只使用 unit_upgrades；请结合金钱、战略资源、战术价值与当前局势自行权衡时机。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
    - 仅传 unit_id（禁止额外传 x/y）：found_city / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
    - **禁止使用自动探索（explore）**：所有开图、侦察、寻村与巡逻均由你直接输出 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。请结合全图客观边界 map_overview.fog_boundary（所有已揭露可通行且紧邻黑雾的陆地边界格；涉水单位看 water_fog_boundary）、map_overview.pois（已揭露的部落村庄/蛮族哨站）、tile_base["x,y"]（含地形、产出与相邻黑雾数 fog）、各单位在 actionable_units 中的轨迹与局部障碍（recent_positions、last_direction、oscillation_detected、adjacent_blocked、nearby_impassable），不确定某目标通行性、绕障回合数或首步坐标时直接调用 check_unit_path / inspect_tile_area / check_tile_distance 自行决定目标：
@@ -205,7 +205,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
 12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
 
-13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险，非可操作单位不能下令。inactive_units 仅指当前无需或无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力已经耗尽，两者独立。正在自动寻路的单位可以在结束回合时继续原指令。生产时评估近期损失。
+13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险。inactive_units 包含当前无待办的持续指令单位和无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力已经耗尽，两者独立。can_reorder=true 表示该持续指令仍可由你主动改派。skip_unit 和 sleep_unit 会中断当前自动寻路，结束回合则可以续行；结合实际局势自行决定是否改变原指令。生产时评估近期损失。
 14. active_strategies 是供参考的全部候选策略。结合当前实机状态核对触发、放弃条件和玩家约束，在 strategy_ids 中列出本批决策实际采用的策略 ID（必须来自 active_strategies，无适用策略返回 []）。策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 16. 长期战略与跨回合连续性：
@@ -368,7 +368,11 @@ function filterActionableUnits(
 ): TurnPlanningInput['units'] {
   const specialUnitIds = new Set<number>([
     ...(inspect.attack_options || []).map((a) => Number(a.parameters.unit_id)).filter(Number.isFinite),
-    ...(inspect.builder_tasks || []).map((b) => b.unit_id),
+    ...(inspect.builder_tasks || []).filter((b) =>
+      (b.can_build_here?.length ?? 0) > 0 || b.can_remove_feature || b.can_harvest_resource ||
+      inspect.unit_actions?.[String(b.unit_id)]?.some(a =>
+        ['build_improvement', 'repair_improvement', 'remove_feature', 'harvest_resource', 'rush_wonder', 'rush_district'].includes(a)),
+    ).map((b) => b.unit_id),
   ])
 
   const progressionIds = new Set([
@@ -380,11 +384,16 @@ function filterActionableUnits(
     if (u.mp <= 0) return false
     if (specialUnitIds.has(u.id)) return true
     const raw = inspect.units?.[String(u.id)]
-    if (raw && !unitAwaitingOrder(raw.activity)) {
+    if (raw && !unitAwaitingOrder(raw.activity, raw.auto_explore)) {
       return false
     }
     return true
   })
+}
+
+function canReorderUnit(u: TurnPlanningInput['units'][number], inspect: LiveInspectResult): boolean {
+  const raw = inspect.units?.[String(u.id)]
+  return u.mp > 0 && unitHasOngoingOrder(raw?.activity, raw?.auto_explore)
 }
 
 // A syntax-only repair is admissible only if each original action and its
@@ -519,6 +528,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     return {
       activity_state: hasRoute ? 'following_route' : activityState,
       movement_exhausted: u.mp <= 0,
+      needs_order: u.id === inspect.ready_unit || (u.mp > 0 && unitAwaitingOrder(raw?.activity, raw?.auto_explore)),
+      can_reorder: canReorderUnit(u, inspect),
       ...(hasRoute ? { route_target: { x, y }, status: '正在自动寻路' } : {}),
     }
   }
@@ -622,7 +633,14 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       }
     }),
     ...(params.blockedActions?.length ? { blocked_actions_this_turn: params.blockedActions } : {}),
-    ...(inactiveUnits.length > 0 ? { inactive_units: inactiveUnits.map(u => ({ ...u, ...describeActivity(u) })) } : {}),
+    ...(inactiveUnits.length > 0 ? { inactive_units: inactiveUnits.map(u => ({
+      ...u,
+      ...describeActivity(u),
+      ...(exposed(safetyWorld, u) ? { exposed_to_hostiles: true } : {}),
+      ...(canReorderUnit(u, inspect) && inspect.unit_actions?.[String(u.id)]
+        ? { available_inplace_actions: inspect.unit_actions[String(u.id)].filter(a => a !== 'explore') }
+        : {}),
+    })) } : {}),
     learning: params.learning
       ? {
           memory: params.learning.memory,
@@ -1027,7 +1045,9 @@ export function normalizeTurnAdviceFromModelStream(
   }
 
   const safetyWorld = resolveSafetyWorld(params)
-  const actionableMap = new Map(actionableUnits.map((u) => [u.id, u]))
+  // An existing operation is not a pending task, but the model may deliberately change it.
+  const commandableMap = new Map([...actionableUnits, ...params.units.filter(u => canReorderUnit(u, inspect))]
+    .map(u => [u.id, u]))
   const rawSteps = Array.isArray(parsed?.steps)
     ? parsed.steps
     : Array.isArray(parsed?.unit_final_actions)
@@ -1045,7 +1065,7 @@ export function normalizeTurnAdviceFromModelStream(
         ? (obj.parameters as Record<string, unknown>)
         : {}
     const uid = Number(obj.unit_id || rp.unit_id)
-    const u = actionableMap.get(uid)
+    const u = commandableMap.get(uid)
     if (!u) continue
     if (code === 'move_unit') {
       const tx = Number(rp.x)
@@ -1775,7 +1795,7 @@ export function normalizeTurnAdviceFromModelStream(
     }
 
     const uid = Number(obj.unit_id || rawParams.unit_id)
-    const unit = actionableMap.get(uid)
+    const unit = commandableMap.get(uid)
     if (!unit) continue
     if (seenKeys.has(`unit:${uid}`)) continue
     // Auto-explore is disabled for the agent; units must explore via explicit move_unit decisions.
@@ -2127,6 +2147,7 @@ export function normalizeTurnAdviceFromModelStream(
   }
 
   for (const u of actionableUnits) {
+    if (u.id !== inspect.ready_unit && canReorderUnit(u, inspect)) continue
     if (!seenKeys.has(`unit:${u.id}`) && (u.mp > 0 || u.id === inspect.ready_unit)) {
       fallbackUnitIds.add(u.id)
       const isSettler = isSettlerUnit(u)
@@ -2186,7 +2207,7 @@ export function normalizeTurnAdviceFromModelStream(
         (s) => Number(s.parameters?.unit_id ?? s.unit_id) === flag.unit,
       )
       if (idx < 0) continue
-      const u = actionableMap.get(flag.unit)
+      const u = commandableMap.get(flag.unit)
       if (!u) continue
       if (flag.rule === 'abandon' || flag.rule === 'fragile') {
         const unitBlocked = (code: string) =>
@@ -2276,13 +2297,13 @@ export function normalizeTurnAdviceFromModelStream(
     ) {
       return true
     }
-    if (s.action_code === 'move_unit' && isSettlerUnit({ type: s.unit_type, raw_type: actionableMap.get(s.unit_id)?.raw_type })) return true
-    if (s.action_code === 'move_unit' && isBuilderUnit({ type: s.unit_type, raw_type: actionableMap.get(s.unit_id)?.raw_type })) {
+    if (s.action_code === 'move_unit' && isSettlerUnit({ type: s.unit_type, raw_type: commandableMap.get(s.unit_id)?.raw_type })) return true
+    if (s.action_code === 'move_unit' && isBuilderUnit({ type: s.unit_type, raw_type: commandableMap.get(s.unit_id)?.raw_type })) {
       const bt = builderTaskMap.get(s.unit_id)
       const tx = Number(s.parameters.x)
       const ty = Number(s.parameters.y)
       const matched = bt?.nearby_targets.find((t) => t.x === tx && t.y === ty)
-      const unitObj = actionableMap.get(s.unit_id)
+      const unitObj = commandableMap.get(s.unit_id)
       const wrapWidth = inspect.map_info?.wrap_x ? inspect.map_info.width : undefined
       const movingToActiveWonder = Boolean(
         unitObj &&

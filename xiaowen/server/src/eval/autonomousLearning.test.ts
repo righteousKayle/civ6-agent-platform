@@ -108,6 +108,26 @@ function makeFrame(id: string, world: WorldState, extra: Partial<Frame> = {}): F
   }
 }
 
+test('builder work evaluation recognizes confirmed automatic movement and still penalizes a canceled order that stalls', () => {
+  const before = makeWorld({
+    turn: 20,
+    units: { '88': { id: 88, type: 'UNIT_BUILDER', x: 38, y: 13, moves: 2, damage: 0 } },
+    builder_tasks: [{ unit_id: 88, charges: 1, can_build_here: [], nearby_targets: [{ x: 35, y: 13 }] }],
+  })
+  before.units['88'].activity = 1225574625
+  const ongoing = makeFrame('ongoing', before)
+  const moved = { ...before, turn: 21, units: { '88': { ...before.units['88'], x: 37 } } }
+  const stopped = { ...before, turn: 21, units: { '88': { ...before.units['88'], activity: 1797587246 } } }
+  const missed = (rows: Frame[]) => evaluateTimeline(rows)[0].deductions.some(d => d.code === 'builder_missed_task')
+  assert.equal(missed([ongoing]), false)
+  assert.equal(missed([ongoing, makeFrame('moved', moved)]), false)
+  assert.equal(missed([ongoing, makeFrame('stopped', stopped)]), true)
+  const canceled = makeFrame('canceled', before, {
+    submitted: [{ action_code: 'skip_unit', parameters: { unit_id: 88 }, status: 'confirmed' }],
+  })
+  assert.equal(missed([canceled, makeFrame('stopped', stopped)]), true)
+})
+
 test('multi-dimensional evaluator distinguishes clean turns from tactical, execution, and economy mistakes', () => {
   // Opening fixture: T17/18/22/25 had losses, T19 was clean
   const rows: Frame[] = opening.map(({ turn, units, enemies, steps }) => {
