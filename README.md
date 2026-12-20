@@ -39,9 +39,9 @@ An early Campus rule can require Writing and a valid tile, with an immediate thr
 
 #### Player feedback in the Agent chat
 
-On **turn 43**, Xiaowen proposed sending out a trader. The player chose **重新思考决策** (Replan) and asked for domestic routes to prioritize food and production. Xiaowen revised the plan, sent the trader to Handan and extracted two lessons for cross-match trials.
+On **turn 38**, Xiaowen kept the trader waiting. The player used **提问信息** (Ask) to question why it was not connecting to Jiaodong. Xiaowen answered in 10.9s from live state (coordinates, route commitment, trade capacity and yields), ran an adaptive deep-thinking pass (`xhigh`, `65,536` max tokens) to handle a diplomatic delegation, and `distill_user_feedback` extracted a reusable trial lesson (`商路空槽须派商人连城`).
 
-[![Turn 43 chat showing the original plan, player instruction, revised plan, lesson extraction and input controls](./assets/readme/gallery/intervention.en.webp)](./assets/readme/intervention.png)
+[![Turn 38 chat showing the initial plan, player question, grounded answer, adaptive deep thinking, lesson extraction and input controls](./assets/readme/gallery/intervention.en.webp)](./assets/readme/intervention.png)
 
 Use **提问信息** (Ask) to discuss a choice without rerunning the plan. Use **重新思考决策** (Replan) to change the current turn’s orders. The screenshot highlights the exchange. Click it to see the full panel, including retrieval, tool calls and game feedback.
 
@@ -52,30 +52,30 @@ Use **提问信息** (Ask) to discuss a choice without rerunning the plan. Use *
 3. **Test offline.** Auto-reflection, stage macro pacing audits and GEPA multi-variant candidates all enter as isolated candidates. Replay historical positions from independent openings with a candidate lesson and run a dual-order blind comparison (swapping A/B order to eliminate position bias). A pass requires improvement on a problem case, no new high risks, no parse failures and no regressions on reference cases; insufficient evidence leaves a candidate pending. Player feedback can enter trials directly.
 4. **Validate in play.** Normal matches record factual multi-window evidence (`T+1/T+5/T+15`) for confirmed cited actions without auto-promoting. Promotion and retirement are decided by frozen same-save A/B controlled experiments on held-out saves: at least three independent saves improved with zero regressions promotes a lesson to active, while two or more independent saves regressed retire it and record counter-examples. Users can lock, disable, roll back along version lineage or trigger GEPA candidate evolution. [Blind review](./xiaowen/server/src/learning/autoGate.ts) · [Controlled experiments](./xiaowen/server/src/learning/experimentProtocol.ts) · [Learning guide](./docs/xiaowen-learning.md)
 
-[![Lesson counts and the conditions and outcomes of a builder lesson](./assets/readme/gallery/lessons.en.webp)](./assets/readme/lessons.png)
+[![Global lesson library showing 25 active of 180 lessons, T+1/T+5/T+15 execution evidence, version history and GEPA evolution controls](./assets/readme/gallery/lessons.en.webp)](./assets/readme/lessons.png)
 
-To follow a lesson, open “复盘与学习 → 全局经验库” in the console. Check its trigger, source turns and settled outcomes. A lesson can match a position before enough evidence exists to score its effect. The counts in the screenshots come from a test installation.
+To follow a lesson, open “复盘与学习 → 全局经验库” in the console. Check its trigger, multi-window execution counts (`T+1/T+5/T+15`), controlled-experiment tallies, version history and GEPA candidate evolution. The counts in the screenshots come from a test installation.
 
 ## A live turn
 
-### Can Xi’an keep building while enemies approach?
+### Founding Jiaodong and coordinating a three-phase turn
 
-Qin Shi Huang, turn 38. The map shows **235 explored tiles**, with **29 currently visible**. Selecting the slinger reveals its Campus tile, yields, movement and proposed action. The target coordinates match step 3 below.
+Qin Shi Huang, **turn 24**. The map shows **289 explored tiles**, with **63 currently visible**, framing both **Xi’an** and the newly founded **Jiaodong**. Selecting the builder at `(37,15)` reveals its Silk/Woods tile yields, movement (`MP 2`) and planned move to `(33,16)`, matching step 5 below.
 
-[![Xi’an on turn 38 with the slinger selected at (11,11) and the target at (11,10)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
+[![Xi’an and Jiaodong on turn 24 with the builder selected at (37,15) and its planned route toward (33,16)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
 
-Xiaowen recorded **six distinct actions, all six verified**. It started Archery, queued a Library in Xi’an, used the slinger, fortified the warrior, kept the builder waiting and advanced to T39. Each card shows the rationale and evidence from the game.
+Across **three same-turn phases**, Xiaowen executed **six steps, all six confirmed**: moving the settler to `(33,17)` and holding the builder in phase 1, founding **Jiaodong** (`cities 1 → 2`) in phase 2, then refreshing live state in phase 3 to start a Granary in Jiaodong, advance the builder along `(37,15) → (36,16)` and end `T24 → T25`. Each card records the rationale and readback evidence from the game.
 
-[![Six verified actions for research, production, three units and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
+[![Six verified actions across three same-turn phases: settler move, city founding, Granary production, builder move and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
 
-For Archery, `inspect_game` lists research choices. The agent calls `execute_game_action` with `check_only` before submitting `research`. The game reports `TECH_ARCHERY` as current research. That confirms **research started**. Completion needs later evidence.
+For Jiaodong’s Granary, `inspect_game` refreshes production options immediately after phase 2 founds the city. The agent calls `execute_game_action` with `check_only` before submitting `set_production`. Readback confirms Jiaodong started `BUILDING_GRANARY` — **production started**, while completion needs later evidence.
 
 <details>
-<summary><strong>Why did two actions remain unverified in an eight-step turn?</strong></summary>
+<summary><strong>Why did two actions remain unverified in an eight-step, four-phase turn?</strong></summary>
 
-A different match had seven friendly units on T28. Six steps were confirmed. Steps 5 and 7 requested automatic exploration. One warrior moved a tile, but movement alone could not establish that automatic exploration was active. Both requests remain marked as submitted and unverified.
+In another match on **T27**, Xiaowen ran **8 steps across 4 phases**. Six steps were confirmed, while phases 2 and 3 submitted redirected `move_unit` orders to `(34,14)` that produced no observed coordinate or movement-point change. Both requests stay marked **submitted and unverified**; in phase 4 Xiaowen recognized the repeated unverified move, kept the existing route with `skip_unit` and advanced `T27 → T28`.
 
-[![Eight steps on turn 28 with two unverified exploration requests](./assets/readme/gallery/eight.en.webp)](./assets/readme/eight.png)
+[![Eight steps across four phases on turn 27 with two unverified movement requests and phase-4 recovery](./assets/readme/gallery/eight.en.webp)](./assets/readme/eight.png)
 
 </details>
 
@@ -107,9 +107,13 @@ The screenshot shows a sample import. Installed content and available caches det
 
 ## Comparing runs
 
-**What changed across three runs of the same save?** The chart includes only Qwen4-35B-A3B-Compact runs. By turn 51, run 3 scored **5.2 points lower** on empire strength than run 1. Its mean decision score was **0.8 points higher** across the 36 turns with matching settlement progress. The two metrics capture different outcomes.
+**What changed across eight runs of the same save?** Comparing run 8 against baseline run 1 at shared turn **T39** (with runs extending to T54), run 8 achieved a **+3.5 higher mean decision score** across 24 matched turns, **+1 city**, **+1 population** and **+3.7 gold/turn**, while its 10-dimension empire strength sat **1.5 points lower**. Switching across 15 metrics shows where tactical gains and long-term pacing diverge.
 
-[![Three Qwen4 runs with empire scores through T51 and a comparison of runs 1 and 3](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
+[![Eight runs from the same save compared through T39 with 10-dimension empire strength curves and delta cards](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
+
+Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed, context peaks and clickable per-turn truncation and reasoning-budget diagnostics.
+
+[![Per-match Agent performance trends over 51 turns showing wall-clock duration, token speed, call count and budget diagnostics](./assets/readme/gallery/trends.en.webp)](./assets/readme/trends.png)
 
 - **Inspect a turn.** Review six decision dimensions (execution, tactical safety, economy, city management, opportunity cost and strategic pacing) alongside the plan, action history and per-turn budget/truncation diagnostics.
 - **Check trends.** At standard speed, the agent reviews progress every 15 turns. Switch the chart to science, culture, city count or production.
@@ -243,4 +247,4 @@ Join the QQ group **文明6 AI平台交流** (Group ID: `1001204179`) to discuss
   <img src="./assets/readme/qq-group.jpg" alt="QQ Group: 文明6 AI平台交流 (ID: 1001204179)" width="260">
 </p>
 
-Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The eight screenshots show recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
+Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The nine screenshots show recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
