@@ -130,6 +130,10 @@ export interface TurnResources {
       kind?: 'domestic' | 'foreign' | string
       legal?: boolean
       yields?: Record<string, number>
+      dest_yields?: Record<string, number>
+      path_length?: number
+      trips?: number
+      turns?: number
     }>
   }
   wonders?: {

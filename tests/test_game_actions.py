@@ -269,7 +269,7 @@ while header := sys.stdin.buffer.read(8):
         ]
         extra = [
             "", "", "", "", "", "", "", "", "", "", "",
-            "~~0:1:131073_33_17_0_393216_胶东_5_domestic_1_food=2&production=1/65536_22_12_3_393216_沃林_16_foreign_1_gold=4&science=1",
+            "~~0:1:131073_33_17_0_393216_胶东_5_domestic_1_food=2&production=1__5_2_20/65536_35_6_4_393216_塔那那利佛_10_foreign_1_gold=3_gold=1&science=1_10_1_20",
         ]
         self.tuner.run.return_value = "observed|" + "|".join(core + extra)
         inspected = self.service.inspect(GAME)
@@ -288,18 +288,25 @@ while header := sys.stdin.buffer.read(8):
                 "kind": "domestic",
                 "legal": True,
                 "yields": {"food": 2.0, "production": 1.0},
+                "path_length": 5,
+                "trips": 2,
+                "turns": 20,
             },
             {
                 "city_id": 65536,
-                "x": 22,
-                "y": 12,
-                "owner": 3,
+                "x": 35,
+                "y": 6,
+                "owner": 4,
                 "unit_id": 393216,
-                "name": "沃林",
-                "distance": 16,
+                "name": "塔那那利佛",
+                "distance": 10,
                 "kind": "foreign",
                 "legal": True,
-                "yields": {"gold": 4.0, "science": 1.0},
+                "yields": {"gold": 3.0},
+                "dest_yields": {"gold": 1.0, "science": 1.0},
+                "path_length": 10,
+                "trips": 1,
+                "turns": 20,
             },
         ])
 
