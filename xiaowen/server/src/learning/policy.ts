@@ -17,7 +17,7 @@ export const lessons = {
   ],
   abandon: [
     '近期受威胁时离开防区',
-    '先确认平民和城市安全，再安排唯一守军自动探索。',
+    '先确认平民和城市安全，再安排唯一守军外出探索。',
     '连续三回合未见近城威胁或有替代守军时解除。',
   ],
   idle: [
@@ -336,6 +336,21 @@ export function risks(w: SafetyWorld, steps: Step[], m: Memory) {
       add('fragile', true, u.id)
     if (a === 'explore' && u && defender(u) && guards(w).length === 1 && m.recentlyThreatened)
       add('abandon', true, u.id)
+    if (a === 'move_unit' && u && defender(u) && guards(w).length === 1 && m.recentlyThreatened) {
+      const tx = Number(s.parameters.x)
+      const ty = Number(s.parameters.y)
+      const ownCities = Object.values(w.cities || {})
+      if (Number.isInteger(tx) && Number.isInteger(ty) && ownCities.length > 0) {
+        const wrapWidth = wrapWidthOf(w)
+        const dest = { x: tx, y: ty }
+        const curDist = Math.min(...ownCities.map((c) => hexDistance(u, c, wrapWidth)))
+        const destDist = Math.min(...ownCities.map((c) => hexDistance(dest, c, wrapWidth)))
+        const intercepting = threats(w).some((h) => hexDistance(dest, h, wrapWidth) <= 1)
+        if (destDist > 2 && destDist > curDist && !intercepting) {
+          add('abandon', true, u.id)
+        }
+      }
+    }
     if (
       a === 'set_production' &&
       String(s.parameters.item).startsWith('BUILDING_') &&

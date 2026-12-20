@@ -97,7 +97,7 @@ export function buildTurnPayloadFromLive(
       max_mp: Math.max(2, mp),
       status:
         (isReady
-          ? `当前待命（${(inspect.ready_unit_actions || []).map((a) => ACTION_LABEL_ZH[a] || a).join(' / ') || '可操作'}）`
+          ? `当前待命（${(inspect.ready_unit_actions || []).filter((a) => a !== 'explore').map((a) => ACTION_LABEL_ZH[a] || a).join(' / ') || '可操作'}）`
           : mp > 0
           ? '可移动'
           : '本回合已行动') + (suffixes.length > 0 ? ` · ${suffixes.join(' · ')}` : ''),

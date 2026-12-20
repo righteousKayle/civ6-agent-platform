@@ -132,7 +132,7 @@ local function inspect()
     local function collectUnitActions(targetUnit)
         local acts = {}
         if not targetUnit then return acts end
-        for _, entry in ipairs({{"skip_unit", "SKIP_TURN"}, {"explore", "AUTOMATE_EXPLORE"},
+        for _, entry in ipairs({{"skip_unit", "SKIP_TURN"},
                 {"fortify_unit", "FORTIFY"}, {"alert_unit", "ALERT"}, {"heal_unit", "HEAL"},
                 {"sleep_unit", "SLEEP"}, {"found_city", "FOUND_CITY"}}) do
             local operation = UnitOperationTypes[entry[2]]

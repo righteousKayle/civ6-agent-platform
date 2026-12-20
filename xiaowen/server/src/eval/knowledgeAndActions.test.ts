@@ -294,7 +294,7 @@ test('a unit whose explore did nothing can wait instead of repeatedly exploring'
   assert.equal(unit?.action_code, 'skip_unit')
 })
 
-test('explicit explore is respected even when a promotion is available; illegal upgrade_unit is dropped', () => {
+test('explicit move_unit is respected even when a promotion is available; explore and illegal upgrade_unit are dropped', () => {
   const inspect = makeRichInspect()
   inspect.dialogue = undefined
   inspect.unit_upgrades = []
@@ -311,11 +311,19 @@ test('explicit explore is respected even when a promotion is available; illegal 
     cities: [], strategies: [],
     config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
   }
-  const exploreAdvice = normalizeTurnAdviceFromModelStream(params, {
+  const moveAdvice = normalizeTurnAdviceFromModelStream(params, {
+    content: JSON.stringify({ steps: [{ action_code: 'move_unit', parameters: { unit_id: 327682, x: 22, y: 31 } }] }),
+    reasoning: '', elapsed_ms: 0,
+  })
+  const moved = moveAdvice.unit_final_actions.find((step) => step.unit_id === 327682)
+  assert.equal(moved?.action_code, 'move_unit')
+  assert.deepEqual(moved?.parameters, { unit_id: 327682, x: 22, y: 31 })
+
+  const blockedExplore = normalizeTurnAdviceFromModelStream(params, {
     content: JSON.stringify({ steps: [{ action_code: 'explore', parameters: { unit_id: 327682 } }] }),
     reasoning: '', elapsed_ms: 0,
   })
-  assert.equal(exploreAdvice.unit_final_actions.find((step) => step.unit_id === 327682)?.action_code, 'explore')
+  assert.notEqual(blockedExplore.unit_final_actions.find((step) => step.unit_id === 327682)?.action_code, 'explore')
 
   const promoteAdvice = normalizeTurnAdviceFromModelStream(params, {
     content: JSON.stringify({ steps: [{ action_code: 'promote_unit', parameters: { unit_id: 327682, item: 'PROMOTION_RANGER' } }] }),
@@ -663,9 +671,9 @@ test('generic same-turn multi-phase defer keeps resumable site switch, skips uni
             },
             {
               unit_id: 327682,
-              action_code: 'explore',
-              parameters: { unit_id: 327682 },
-              reason: '侦察兵与切队列无关，本段一并开图',
+              action_code: 'move_unit',
+              parameters: { unit_id: 327682, x: 21, y: 10 },
+              reason: '侦察兵与切队列无关，本段一并向东开图',
             },
           ],
         }),
@@ -686,7 +694,7 @@ test('generic same-turn multi-phase defer keeps resumable site switch, skips uni
   assert.equal(phase1.continuation_note, '下段用建造者262144加速埃特曼安吉，随后将西安切回UNIT_SETTLER')
   assert.deepEqual(
     phase1.unit_final_actions.map((s) => s.action_code),
-    ['set_production', 'explore'],
+    ['set_production', 'move_unit'],
   )
   assert.deepEqual(phase1.unit_final_actions[0].parameters, {
     city_id: 65536,

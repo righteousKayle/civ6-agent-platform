@@ -30,11 +30,17 @@ import {
   isOwnCityTile,
   isSoleDefender,
   risks,
+  type Frame,
   type Memory,
   type SafetyWorld,
 } from '../learning/policy.js'
 import { ACTION_LABEL_ZH, translateCode } from '../domain/i18n.js'
-import { sanitizeActionParameters, type LiveInspectResult } from '../bridge/mcpClient.js'
+import { sanitizeActionParameters, type LiveInspectResult, type LiveMapSnapshot } from '../bridge/mcpClient.js'
+import {
+  buildUnitExplorationContext,
+  buildUnitMovementHistories,
+  normalizeX,
+} from '../domain/explorationContext.js'
 import {
   retrieveKnowledgeForQuestion,
   retrieveKnowledgeForTurn,
@@ -171,7 +177,12 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - 若 great_people 中有 can_recruit=true，可输出 recruit_great_person（{"individual_id":数字}）或 reject_great_person；符合赞助条件时可输出 patronize_great_person（{"individual_id":数字,"currency":"gold|faith"}）。
 7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
    - 经验晋升使用 unit_promotions 的具体选项，兵种换代只使用 unit_upgrades；请结合金钱、战略资源、战术价值与当前局势自行权衡时机。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
-   - 仅传 unit_id（禁止额外传 x/y）：found_city / explore / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
+   - 仅传 unit_id（禁止额外传 x/y）：found_city / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
+   - **禁止使用自动探索（explore）**：所有开图、侦察、寻村与巡逻均由你直接输出 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。请结合各单位在 actionable_units 中的历史轨迹（recent_positions、last_direction、oscillation_detected）以及 exploration_targets 中的实时地图迷雾信息（nearby_pois 部落村庄/蛮族哨站、adjacent_blocked 相邻障碍、frontier_targets 迷雾边界候选格及其可揭开格数 unrevealed_nearby、地形、是否延续方向 continues_heading、是否刚访问过 recently_visited、最近敌军距离 min_hostile_dist）自主规划路线：
+     * 优先前往安全可达的部落村庄（goody_hut）或能揭开较多新迷雾的未访问边界/高地格；
+     * **严禁无故来回走/原地折返**：除非遇敌撤退、回城防御/治疗/升级、护送平民或遇到海岸/山脉/国境死路掉头，否则不要移回 recent_positions / visited_tiles 中刚经过的地块；若某单位出现 oscillation_detected=true，必须改向未访问的迷雾边界持续推进；
+     * 多个探索单位应向不同方向扇区展开，尽量避开 ally_nearby=true 的重复方向；
+     * move_unit 优先指向 1–3 格内的安全推进坐标（如 frontier_targets 提供的坐标），避免单次下达过远路径导致多回合脱离控制；跳过 blocked_actions_this_turn 中本回合已被拒绝的 (unit_id, x, y) 目标格；
    - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
    - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
@@ -208,7 +219,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
     {
       "kind": "dialogue | diplomacy | government | policy | research | civic | production | envoy | governor | great_person | religion | unit | end_turn",
       "unit_id": 0,
-      "action_code": "respond_to_dialogue | open_diplomacy | respond_to_deal | propose_exchange | change_government | set_policy_slot | research | civic | set_production | purchase_item | purchase_plot | swap_tile | manage_citizen | send_envoy | appoint_governor | assign_governor | promote_governor | recruit_great_person | choose_pantheon | choose_dedication | found_city | build_improvement | repair_improvement | remove_feature | harvest_resource | rush_wonder | rush_district | move_unit | melee_attack | ranged_attack | city_ranged_attack | upgrade_unit | promote_unit | trade_route | explore | skip_unit | end_turn ...",
+      "action_code": "respond_to_dialogue | open_diplomacy | respond_to_deal | propose_exchange | change_government | set_policy_slot | research | civic | set_production | purchase_item | purchase_plot | swap_tile | manage_citizen | send_envoy | appoint_governor | assign_governor | promote_governor | recruit_great_person | choose_pantheon | choose_dedication | found_city | build_improvement | repair_improvement | remove_feature | harvest_resource | rush_wonder | rush_district | move_unit | melee_attack | ranged_attack | city_ranged_attack | upgrade_unit | promote_unit | trade_route | skip_unit | end_turn ...",
       "action_label": "简明中文动作，例如：建造世界奇观金字塔于(12,18) / 向马其顿派遣代表团 / 任命总督马格努斯 / 研发炼铁术 / 结束本回合",
       "parameters": {},
       "target": "目标说明",
@@ -221,6 +232,8 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 
 export interface TurnPlanningInput {
   inspect: LiveInspectResult
+  rawMap?: LiveMapSnapshot | null
+  history?: Frame[]
   unitProgression?: ReturnType<typeof describeUnitProgression>
   world?: SafetyWorld
   attemptedDiplomacy?: Array<{ target_player: number; interaction: string }>
@@ -229,6 +242,8 @@ export interface TurnPlanningInput {
     action_code: string
     unit_id?: number
     city_id?: number
+    x?: number
+    y?: number
     item?: string
     currency?: string
     detail?: string
@@ -443,6 +458,32 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const needsEnvoys = envoysAvail > 0 && metCityStates.length > 0
 
   const safetyWorld = resolveSafetyWorld(params)
+  const fullWorld = params.world as
+    | (SafetyWorld & { host?: string; player?: number; ruleset?: string })
+    | undefined
+  const movementHistories =
+    params.history?.length || params.sameTurnContext?.executedSteps?.length
+      ? buildUnitMovementHistories({
+          world: {
+            session: inspect.session,
+            host: fullWorld?.host ?? params.history?.at(-1)?.world.host ?? '',
+            player: fullWorld?.player ?? params.history?.at(-1)?.world.player ?? 0,
+            ruleset: inspect.ruleset ?? fullWorld?.ruleset ?? params.history?.at(-1)?.world.ruleset ?? 'RULESET_EXPANSION_2',
+            turn: inspect.turn,
+            mapInfo: inspect.map_info,
+          },
+          units: actionableUnits,
+          history: params.history || [],
+          sameTurnExecutedSteps: params.sameTurnContext?.executedSteps,
+        })
+      : new Map()
+  const explorationTargets = buildUnitExplorationContext({
+    rawMap: params.rawMap,
+    world: safetyWorld,
+    actionableUnits,
+    histories: movementHistories,
+    blockedActions: params.blockedActions,
+  })
   const exposedBuilderIds = new Set<number>([
     ...(params.learning?.memory.atRisk || []),
     ...params.units.filter((u) => isBuilderUnit(u) && exposed(safetyWorld, u)).map((u) => u.id),
@@ -504,13 +545,25 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       },
     } : {}),
     ready_unit: inspect.ready_unit,
-    ready_unit_actions: inspect.ready_unit_actions || [],
+    ready_unit_actions: (inspect.ready_unit_actions || []).filter((a) => a !== 'explore'),
     actionable_units: actionableUnits.map((u) => {
-      const avail =
+      const rawAvail =
         inspect.unit_actions?.[String(u.id)] ??
         (u.id === inspect.ready_unit ? inspect.ready_unit_actions : undefined)
-      return avail ? { ...u, available_inplace_actions: avail } : u
+      const avail = rawAvail?.filter((a) => a !== 'explore')
+      const hist = movementHistories.get(u.id)
+      return {
+        ...u,
+        ...(avail ? { available_inplace_actions: avail } : {}),
+        ...(hist?.recent_positions?.length ? { recent_positions: hist.recent_positions } : {}),
+        ...(hist?.last_direction ? { last_direction: hist.last_direction } : {}),
+        ...(hist && hist.turns_stationary > 0 ? { turns_stationary: hist.turns_stationary } : {}),
+        ...(hist?.oscillation_detected
+          ? { oscillation_detected: true, oscillation_note: hist.oscillation_note }
+          : {}),
+      }
     }),
+    ...(explorationTargets.length > 0 ? { exploration_targets: explorationTargets } : {}),
     ...(params.blockedActions?.length ? { blocked_actions_this_turn: params.blockedActions } : {}),
     all_units: params.units,
     learning: params.learning
@@ -1730,7 +1783,8 @@ export function normalizeTurnAdviceFromModelStream(
     const unit = actionableMap.get(uid)
     if (!unit) continue
     if (seenKeys.has(`unit:${uid}`)) continue
-    if (actionCode === 'explore' && params.unsuccessfulExploreUnits?.includes(uid)) continue
+    // Auto-explore is disabled for the agent; units must explore via explicit move_unit decisions.
+    if (actionCode === 'explore') continue
     if (isCivilianUnit(unit)) {
       if (CIVILIAN_FORBIDDEN_COMBAT_ACTIONS.has(actionCode)) continue
       if (CIVILIAN_STAY_PUT_ALIASES.has(actionCode)) {
@@ -1750,13 +1804,29 @@ export function normalizeTurnAdviceFromModelStream(
         continue
       }
     }
+    const reqX = rawParams.x !== undefined ? Number(rawParams.x) : undefined
+    const reqY = rawParams.y !== undefined ? Number(rawParams.y) : undefined
+    if (actionCode === 'move_unit') {
+      if (!Number.isInteger(reqX) || !Number.isInteger(reqY)) continue
+      const mi = inspect.map_info
+      const normX = mi && mi.width > 0 ? normalizeX(reqX!, mi.width, Boolean(mi.wrap_x)) : reqX!
+      if (mi && mi.height > 0 && (reqY! < 0 || reqY! >= mi.height)) continue
+      if (mi && mi.width > 0 && !mi.wrap_x && (normX < 0 || normX >= mi.width)) continue
+      if (normX === unit.x && reqY === unit.y) continue
+      rawParams.x = normX
+      rawParams.y = reqY
+    }
+    const effX = rawParams.x !== undefined ? Number(rawParams.x) : undefined
+    const effY = rawParams.y !== undefined ? Number(rawParams.y) : undefined
     const isBlockedThisTurn = (code: string) =>
       Boolean(
         params.blockedActions?.some(
           (b) =>
             b.action_code === code &&
             (b.unit_id === undefined || b.unit_id === uid) &&
-            (b.item === undefined || b.item === String(rawParams.item || '')),
+            (b.item === undefined || b.item === String(rawParams.item || '')) &&
+            (b.x === undefined || b.x === effX) &&
+            (b.y === undefined || b.y === effY),
         ),
       )
 
@@ -2195,9 +2265,10 @@ export function normalizeTurnAdviceFromModelStream(
       }
       const unitBlocked = (code: string) =>
         Boolean(params.blockedActions?.some((b) => b.action_code === code && (b.unit_id === undefined || b.unit_id === u.id)))
-      const rawAvail =
+      const rawAvail = (
         inspect.unit_actions?.[String(u.id)] ??
         (u.id === inspect.ready_unit ? inspect.ready_unit_actions || [] : [])
+      ).filter((a) => a !== 'explore')
       const readyActions = rawAvail.filter((a) => !unitBlocked(a))
       const settlerSite = isSettler && !readyActions.includes('found_city')
         ? (inspect.settler_sites || [])
@@ -2231,17 +2302,15 @@ export function normalizeTurnAdviceFromModelStream(
       const defensiveHoldFallback = ['fortify_unit', 'alert_unit', 'heal_unit', 'skip_unit'].find(
         (c) => (rawAvail.length === 0 || readyActions.includes(c)) && !unitBlocked(c),
       )
+      const skipOrHoldFallback =
+        (rawAvail.length === 0 || readyActions.includes('skip_unit')) && !unitBlocked('skip_unit')
+          ? 'skip_unit'
+          : defensiveHoldFallback || readyActions[0] || 'skip_unit'
       const defaultAction = isSettler
         ? readyActions.includes('found_city') ? 'found_city' : 'skip_unit'
-        : params.unsuccessfulExploreUnits?.includes(u.id) && readyActions.includes('skip_unit')
-          ? 'skip_unit'
         : mustHoldDefense && defensiveHoldFallback
           ? defensiveHoldFallback
-          : readyActions.length > 0 && !readyActions.includes('explore')
-            ? readyActions[0]
-            : !unitBlocked('explore')
-              ? 'explore'
-              : defensiveHoldFallback || 'skip_unit'
+          : skipOrHoldFallback
       normalized.push({
         unit_id: u.id,
         unit_name: u.name,
@@ -2253,8 +2322,6 @@ export function normalizeTurnAdviceFromModelStream(
             ? '原地建立首都'
             : isSettler && defaultAction === 'skip_unit'
             ? '等待安全可确认的建城地点'
-            : defaultAction === 'explore'
-            ? '探索周边未知地块'
             : ACTION_LABEL_ZH[defaultAction] || defaultAction,
         parameters: { unit_id: u.id },
         target: defaultAction === 'found_city' ? `坐标 (${u.x}, ${u.y})` : '当前可执行动作',
@@ -2264,11 +2331,9 @@ export function normalizeTurnAdviceFromModelStream(
             ? '尽快建城开启帝国产能与科研'
             : isSettler && defaultAction === 'skip_unit'
             ? '当前地块无法确认可建城或周边存在威胁，暂留原地等待安全窗口'
-            : defaultAction === 'explore'
-            ? '利用剩余移动力开图获取视野与村庄收益'
             : mustHoldDefense
             ? '近期存在近城威胁，守军优先维持防线避免空城探索'
-            : '按游戏当前允许的就绪动作处理该单位',
+            : '模型未指定移动目标，暂留原地待命以便下回合由模型自主规划路线',
       })
       seenKeys.add(`unit:${u.id}`)
     }

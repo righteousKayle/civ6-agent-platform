@@ -1091,15 +1091,6 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
          AND parameters_json->>'target_player' ~ '^[0-9]+$'`,
       [matchId, world.session, world.turn]
     )
-    const failedExplorations = await queryAll<{ unit_id: number }>(
-      `SELECT DISTINCT (parameters_json->>'unit_id')::int AS unit_id FROM action_executions
-       WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
-         AND action_code = 'explore' AND verification_status = 'unverified'
-         AND verification_evidence_json->'moved' = 'false'::jsonb
-         AND verification_evidence_json->'moves_changed' = 'false'::jsonb
-         AND parameters_json->>'unit_id' ~ '^[0-9]+$'`,
-      [matchId, world.session, world.turn]
-    )
     // Only treat rejections that happened after the latest confirmed action as active blockers;
     // once a confirmed action changes game state, previously blocked prerequisites may now succeed.
     const blockedRows = await queryAll<{
@@ -1129,6 +1120,14 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       city_id:
         b.parameters_json?.city_id !== undefined && Number.isFinite(Number(b.parameters_json.city_id))
           ? Number(b.parameters_json.city_id)
+          : undefined,
+      x:
+        b.parameters_json?.x !== undefined && Number.isFinite(Number(b.parameters_json.x))
+          ? Number(b.parameters_json.x)
+          : undefined,
+      y:
+        b.parameters_json?.y !== undefined && Number.isFinite(Number(b.parameters_json.y))
+          ? Number(b.parameters_json.y)
           : undefined,
       item: typeof b.parameters_json?.item === 'string' ? b.parameters_json.item : undefined,
       currency: typeof b.parameters_json?.currency === 'string' ? b.parameters_json.currency : undefined,
@@ -1230,9 +1229,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
         matchId,
         learning,
         inspect,
+        rawMap,
+        history: branchHistory,
         unitProgression: describeUnitProgression(gameState, inspect),
         attemptedDiplomacy,
-        unsuccessfulExploreUnits: failedExplorations.map((a) => a.unit_id),
         blockedActions,
         units: payload.units,
         cities: payload.cities,
