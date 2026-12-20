@@ -448,8 +448,33 @@ export function reachedReasoningBudget(reasoning: string, used?: number, budget?
     /I have thought about this long enough; time to give my answer\./i.test(reasoning)))
 }
 
+export interface LlmToolDefinition {
+  type: 'function'
+  function: {
+    name: string
+    description: string
+    parameters: Record<string, unknown>
+  }
+}
+
+export interface LlmToolCall {
+  id: string
+  type: 'function'
+  function: {
+    name: string
+    arguments: string
+  }
+}
+
+export type LlmChatMessage =
+  | { role: 'system' | 'user'; content: string }
+  | { role: 'assistant'; content: string; tool_calls?: LlmToolCall[] }
+  | { role: 'tool'; tool_call_id: string; name?: string; content: string }
+
 export function streamLocalChatCompletion(params: ModelRequestProfile & {
-  messages: Array<{ role: 'system' | 'user' | 'assistant'; content: string }>
+  messages: LlmChatMessage[]
+  tools?: LlmToolDefinition[]
+  toolChoice?: 'auto' | 'none'
   temperature?: number
   topP?: number
   topK?: number
@@ -462,6 +487,7 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
 }): Promise<{
   content: string
   reasoning: string
+  tool_calls?: LlmToolCall[]
   elapsed_ms: number
   finish_reason?: string
   truncated?: boolean
@@ -490,6 +516,10 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
       stream: true,
       stream_options: { include_usage: true },
     }
+    if (params.tools && params.tools.length > 0) {
+      payload.tools = params.tools
+      payload.tool_choice = params.toolChoice ?? 'auto'
+    }
     if (CONFIG.modelSendExtendedParams) {
       payload.top_k = params.topK ?? 20
     }
@@ -506,6 +536,7 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
 
     let reasoningTotal = ''
     let contentTotal = ''
+    const toolCallsByIndex = new Map<number, LlmToolCall>()
     let finishReason: string | undefined
     let reportedModel: string | undefined
     let capturedUsage: LlmTokenUsage | undefined
@@ -529,6 +560,11 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
       void modelMetaPromise.then((meta) => {
         const resolvedModel = capturedUsage?.model || meta.modelId || reportedModel || CONFIG.modelName
         const effectiveFinish = opts.finishReasonOverride || finishReason || (opts.incompleteStream ? 'incomplete_stream' : opts.runawayOutput ? 'runaway_guard' : undefined)
+        const resolvedToolCalls = [...toolCallsByIndex.entries()]
+          .sort((a, b) => a[0] - b[0])
+          .map(([, tc]) => tc)
+          .filter((tc) => Boolean(tc.function.name))
+        const hasToolCalls = resolvedToolCalls.length > 0
         if (opts.truncated || opts.incompleteStream || opts.runawayOutput || opts.budgetReached) {
           const eventKind = opts.runawayOutput
             ? 'runaway_output'
@@ -552,7 +588,11 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
             reasoningTokens: capturedUsage?.reasoning_tokens ?? null,
             contentLength: contentTotal.length,
             finishReason: effectiveFinish || 'length',
-            parseFailed: opts.runawayOutput || contentTotal.trim().length === 0 || (isStructuredJsonCallSite(params.callSite) && !extractJsonObject(contentTotal)),
+            parseFailed:
+              opts.runawayOutput ||
+              (!hasToolCalls &&
+                (contentTotal.trim().length === 0 ||
+                  (isStructuredJsonCallSite(params.callSite) && !extractJsonObject(contentTotal)))),
             detail: opts.detail || (!opts.truncated && !opts.incompleteStream && !opts.runawayOutput
               ? '推理达到预算，正文仍需独立核验'
               : opts.incompleteStream
@@ -575,6 +615,7 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
         resolve({
           content: contentTotal,
           reasoning: reasoningTotal,
+          ...(hasToolCalls ? { tool_calls: resolvedToolCalls } : {}),
           elapsed_ms: Date.now() - started,
           finish_reason: effectiveFinish,
           truncated: opts.truncated || opts.incompleteStream || opts.runawayOutput,
@@ -643,7 +684,16 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
                 model?: string
                 choices?: Array<{
                   finish_reason?: string | null
-                  delta?: { content?: string; reasoning_content?: string }
+                  delta?: {
+                    content?: string
+                    reasoning_content?: string
+                    tool_calls?: Array<{
+                      index?: number
+                      id?: string
+                      type?: string
+                      function?: { name?: string; arguments?: string }
+                    }>
+                  }
                 }>
                 usage?: {
                   prompt_tokens?: number
@@ -698,6 +748,26 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
               }
               const delta = choice?.delta
               if (!delta) continue
+              if (Array.isArray(delta.tool_calls)) {
+                firstTokenMs ??= Date.now() - started
+                for (let i = 0; i < delta.tool_calls.length; i++) {
+                  const chunk = delta.tool_calls[i]
+                  const idx = typeof chunk.index === 'number' ? chunk.index : i
+                  const existing = toolCallsByIndex.get(idx) ?? {
+                    id: chunk.id || `call_${idx}_${Date.now()}`,
+                    type: 'function' as const,
+                    function: { name: '', arguments: '' },
+                  }
+                  if (chunk.id) existing.id = chunk.id
+                  if (typeof chunk.function?.name === 'string') {
+                    existing.function.name += chunk.function.name
+                  }
+                  if (typeof chunk.function?.arguments === 'string') {
+                    existing.function.arguments += chunk.function.arguments
+                  }
+                  toolCallsByIndex.set(idx, existing)
+                }
+              }
               const reasoningDelta = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
               const contentDelta = typeof delta.content === 'string' ? delta.content : ''
               if (reasoningDelta || contentDelta) {

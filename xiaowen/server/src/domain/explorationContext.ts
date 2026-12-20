@@ -44,6 +44,7 @@ export interface FrontierCandidate {
   min_hostile_dist?: number
   toward_frontier?: [number, number]
   frontier_distance?: number
+  frontier_unrevealed?: number
 }
 
 export interface UnitExplorationEntry {
@@ -662,7 +663,10 @@ export function buildUnitExplorationContext(params: {
     }
 
     const nearbyPois: ExplorationPoi[] = []
-    const sectorBest = new Map<CompassDir, { score: number; candidate: FrontierCandidate }>()
+    const sectorNearest = new Map<
+      CompassDir,
+      { frontierDist: number; unrevR1: number; unrevR2: number; candidate: FrontierCandidate }
+    >()
 
     for (const [k, node] of nodes.entries()) {
       if (node.dist === 0) continue
@@ -687,7 +691,7 @@ export function buildUnitExplorationContext(params: {
         })
       }
 
-      // Evaluate fog-of-war frontier potential.
+      // Evaluate fog-of-war frontier potential (pure objective geometry, no heuristic scoring).
       const unrev = countUnrevealedWithinRadius(node.x, node.y, 2, width, height, wrapX, tileByKey)
       if (unrev.r2 === 0) continue
 
@@ -699,35 +703,32 @@ export function buildUnitExplorationContext(params: {
       if (!destTile) continue
 
       const dir = compassDirection({ x: u.x, y: u.y }, { x: node.x, y: node.y }, wrapWidth)
+      const isDistant = destNode.x !== node.x || destNode.y !== node.y
+      const destUnrev = isDistant
+        ? countUnrevealedWithinRadius(destNode.x, destNode.y, 2, width, height, wrapX, tileByKey)
+        : unrev
       const destVisited = visitedSet.has(destKey)
       const frontierVisited = visitedSet.has(k)
       const recentlyVisited = destVisited || frontierVisited
       const hDist = minHostileDistOf(destNode.x, destNode.y)
       const allyNearby = allies.some((a) => hexDistance(a, node, wrapWidth) <= 3)
       const continuesHeading = hist?.last_direction ? isAlignedDir(hist.last_direction, dir) : undefined
-      const reversesHeading = hist?.last_direction ? isOppositeDir(hist.last_direction, dir) : false
 
-      // Objective ranking score to pick ONE representative frontier tile per compass sector.
-      let score = unrev.r2 * 4 + unrev.r1 * 5
-      score -= node.dist * 3.5
-      if (isHill(destTile.t)) score += 3.5
-      if (destTile.f === 'for' || destTile.f === 'jun') score += 1.5
-      if (continuesHeading) score += 4
-      if (reversesHeading) score -= 6
-      if (recentlyVisited) score -= 24
-      if (allyNearby) score -= 5
-      if (hDist !== undefined && hDist <= 2) score -= 10
-
-      const existing = sectorBest.get(dir)
-      if (!existing || score > existing.score) {
-        const isDistant = destNode.x !== node.x || destNode.y !== node.y
+      // Per compass sector, keep the geometrically nearest reachable fog-edge tile (objective tie-break by unrevealed count).
+      const existing = sectorNearest.get(dir)
+      const isCloser =
+        !existing ||
+        node.dist < existing.frontierDist ||
+        (node.dist === existing.frontierDist &&
+          (unrev.r1 > existing.unrevR1 || (unrev.r1 === existing.unrevR1 && unrev.r2 > existing.unrevR2)))
+      if (isCloser) {
         const featLabel = destTile.f ? FEATURE_ZH[destTile.f] : undefined
         const candidate: FrontierCandidate = {
           x: destNode.x,
           y: destNode.y,
           direction: dir,
           distance: destNode.dist,
-          unrevealed_nearby: unrev.r2,
+          unrevealed_nearby: destUnrev.r2,
           terrain: TERRAIN_ZH[destTile.t] || destTile.t,
           ...(featLabel ? { feature: featLabel } : {}),
           ...(continuesHeading !== undefined ? { continues_heading: continuesHeading } : {}),
@@ -735,10 +736,19 @@ export function buildUnitExplorationContext(params: {
           ...(allyNearby ? { ally_nearby: true } : {}),
           ...(hDist !== undefined ? { min_hostile_dist: hDist } : {}),
           ...(isDistant
-            ? { toward_frontier: [node.x, node.y] as [number, number], frontier_distance: node.dist }
+            ? {
+                toward_frontier: [node.x, node.y] as [number, number],
+                frontier_distance: node.dist,
+                frontier_unrevealed: unrev.r2,
+              }
             : {}),
         }
-        sectorBest.set(dir, { score, candidate })
+        sectorNearest.set(dir, {
+          frontierDist: node.dist,
+          unrevR1: unrev.r1,
+          unrevR2: unrev.r2,
+          candidate,
+        })
       }
     }
 
@@ -747,19 +757,22 @@ export function buildUnitExplorationContext(params: {
       return a.distance - b.distance
     })
 
-    // Deduplicate waypoints (two distant sectors could share an immediate chokepoint waypoint).
-    const dedupTargets: Array<{ score: number; candidate: FrontierCandidate }> = []
+    // Deduplicate waypoints and sort purely by geometric distance to fog edge ascending.
+    const dedupTargets: FrontierCandidate[] = []
     const seenDest = new Set<string>()
-    const rankedSectors = COMPASS_ORDER.map((dir) => sectorBest.get(dir))
-      .filter((x): x is { score: number; candidate: FrontierCandidate } => Boolean(x))
-      .sort((a, b) => b.score - a.score)
+    const orderedSectors = COMPASS_ORDER.map((dir) => sectorNearest.get(dir))
+      .filter(
+        (x): x is { frontierDist: number; unrevR1: number; unrevR2: number; candidate: FrontierCandidate } =>
+          Boolean(x),
+      )
+      .sort((a, b) => a.frontierDist - b.frontierDist || b.unrevR2 - a.unrevR2)
 
-    for (const item of rankedSectors) {
+    for (const item of orderedSectors) {
       const dk = tileKey(item.candidate.x, item.candidate.y)
       if (seenDest.has(dk)) continue
       seenDest.add(dk)
-      dedupTargets.push(item)
-      if (dedupTargets.length >= 5) break
+      dedupTargets.push(item.candidate)
+      if (dedupTargets.length >= 6) break
     }
 
     entries.push({
@@ -769,7 +782,7 @@ export function buildUnitExplorationContext(params: {
       ...(hist?.visited_tiles?.length ? { visited_tiles: hist.visited_tiles.slice(0, 8) } : {}),
       ...(adjacentBlocked.length ? { adjacent_blocked: adjacentBlocked } : {}),
       ...(nearbyPois.length ? { nearby_pois: nearbyPois.slice(0, 4) } : {}),
-      frontier_targets: dedupTargets.map((d) => d.candidate),
+      frontier_targets: dedupTargets,
       ...(dedupTargets.length === 0 ? { fully_explored_nearby: true } : {}),
     })
   }

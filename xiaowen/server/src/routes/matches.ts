@@ -4,7 +4,7 @@ import { pool, queryAll, queryOne } from '../db.js'
 import { CONFIG } from '../config.js'
 import { parseCsvOrArray, readJsonBody, sendError, sendJson } from '../httpUtils.js'
 import { buildMapPayloadFromLive, buildTurnPayloadFromLive } from '../bridge/snapshotMapper.js'
-import { fetchLiveMapSnapshot } from '../bridge/mcpClient.js'
+import { fetchLiveMapSnapshot, type LiveMapSnapshot } from '../bridge/mcpClient.js'
 import { captureTrustedWorldState, persistObservation, restoreInspect, type WorldState } from '../domain/world.js'
 import { confirmedSites, leaderPlan } from '../agent/leaderPlan.js'
 import {
@@ -606,6 +606,7 @@ export async function handleMatchesRoutes(
       unit_final_actions_json: Array<Record<string, unknown>>
       thinking_duration_ms: number
       summary: string
+      map_json?: LiveMapSnapshot | null
       context_usage_json?: Partial<TurnContextUsage> | null
     }>(
       `SELECT * FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
@@ -707,6 +708,8 @@ export async function handleMatchesRoutes(
           unitActions: effectiveInspect?.unit_actions,
           leaderPlan: qaLeaderPlan,
           mapInfo: effectiveInspect?.map_info,
+          rawMap: existing.map_json || null,
+          inspect: effectiveInspect || null,
           recentMessages: recentMessages.slice(0, -1),
           completionFn: modelReporter.completionFn,
         })

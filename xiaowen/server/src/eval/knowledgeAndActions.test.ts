@@ -377,7 +377,7 @@ test('settlers cannot explore or found a city when the ready actions disallow it
   }
 })
 
-test('settler explicit skip_unit is respected and omitted settler moves to nearest safe site', () => {
+test('settler explicit skip_unit is respected and omitted settler stays on neutral skip_unit', () => {
   const inspect = makeRichInspect()
   inspect.dialogue = undefined
   inspect.ready_unit = 327682
@@ -399,9 +399,8 @@ test('settler explicit skip_unit is respected and omitted settler moves to neare
     { content: JSON.stringify({ steps: [] }), reasoning: '', elapsed_ms: 0 },
   )
   const unit = omitted.unit_final_actions.find((a) => a.unit_id === 327682)
-  assert.equal(unit?.action_code, 'move_unit')
-  assert.deepEqual(unit?.parameters, { unit_id: 327682, x: 24, y: 32 })
-  assert.ok(!omitted.unit_final_actions.some((a) => a.action_code === 'end_turn'))
+  assert.equal(unit?.action_code, 'skip_unit')
+  assert.deepEqual(unit?.parameters, { unit_id: 327682 })
 })
 
 test('civilian builder fortify_unit/alert_unit/heal_unit normalizes to skip_unit', () => {
@@ -1175,7 +1174,7 @@ test('settler allows safe moves toward revealed natural wonders and resources be
   })
   assert.equal(customMove.unit_final_actions.find((s) => s.unit_id === 262144)?.parameters.x, 40)
 
-  // Invalid coordinate falls back to the nearest safe settler_site with descriptive traits and no score
+  // Invalid coordinate falls back to neutral skip_unit (code never overrides settler destination)
   const fallback = normalizeTurnAdviceFromModelStream(baseParams, {
     content: JSON.stringify({
       steps: [{ action_code: 'move_unit', parameters: { unit_id: 262144, x: 'bad', y: 'bad' } }],
@@ -1184,8 +1183,6 @@ test('settler allows safe moves toward revealed natural wonders and resources be
     elapsed_ms: 0,
   })
   const fallbackSettler = fallback.unit_final_actions.find((s) => s.unit_id === 262144)
-  assert.equal(fallbackSettler?.parameters.x, 12)
-  assert.match(fallbackSettler?.reason || '', /平原丘陵/)
-  assert.match(fallbackSettler?.reason || '', /距当前 2 格/)
-  assert.doesNotMatch(fallbackSettler?.reason || '', /评分/)
+  assert.equal(fallbackSettler?.action_code, 'skip_unit')
+  assert.deepEqual(fallbackSettler?.parameters, { unit_id: 262144 })
 })

@@ -55,6 +55,30 @@ local function action()
         parameters[UnitOperationTypes.PARAM_Y] = args.y
     end
     if options.attack then parameters[UnitOperationTypes.PARAM_MODIFIERS] = UnitOperationMoveModifiers.ATTACK end
+    if operationName == "MOVE_TO" and not options.attack and args.x ~= nil then
+        if unit.GetX and unit.GetY and args.x == unit:GetX() and args.y == unit:GetY() then
+            return "blocked|Unit is already on that tile"
+        end
+        local targetPlot = plotAt(args.x, args.y)
+        if targetPlot then
+            local unitInfo = GameInfo and GameInfo.Units and unit.GetType and GameInfo.Units[unit:GetType()] or nil
+            local domain = unitInfo and unitInfo.Domain or ""
+            if domain ~= "DOMAIN_AIR" then
+                local impIdx = targetPlot.GetImprovementType and targetPlot:GetImprovementType() or -1
+                local impRow = (impIdx >= 0 and GameInfo and GameInfo.Improvements) and GameInfo.Improvements[impIdx] or nil
+                local hasTunnel = impRow and impRow.ImprovementType == "IMPROVEMENT_MOUNTAIN_TUNNEL" or false
+                if not hasTunnel and ((targetPlot.IsImpassable and targetPlot:IsImpassable()) or (targetPlot.IsMountain and targetPlot:IsMountain())) then
+                    return "blocked|Target plot is impassable"
+                end
+            end
+            if UnitManager.GetMoveToPath and targetPlot.GetIndex then
+                local okPath, path = pcall(UnitManager.GetMoveToPath, unit, targetPlot:GetIndex())
+                if okPath and type(path) == "table" and #path == 0 then
+                    return "blocked|No reachable path to target plot"
+                end
+            end
+        end
+    end
     if operationName == "BUILD_IMPROVEMENT" then
         local improvement = GameInfo.Improvements[args.item]
         if improvement == nil then return "blocked|Unknown improvement" end

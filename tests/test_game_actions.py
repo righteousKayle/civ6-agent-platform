@@ -747,3 +747,85 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         self.addCleanup(lua.lua_close, state)
         source = Path('civ6_advisor/actions/inspect.lua').read_text(encoding='utf-8')
         self.assertEqual(lua.luaL_loadstring(state, source.encode('utf-8')), 0, "inspect.lua failed to compile")
+
+    def test_unit_lua_blocks_impassable_and_unreachable_move_to(self):
+        library = ctypes.util.find_library('lua5.3')
+        if not library:
+            self.skipTest('Lua 5.3 runtime unavailable')
+        lua = ctypes.CDLL(library)
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.luaL_loadstring.restype = ctypes.c_int
+        lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_void_p]
+        lua.lua_pcallk.restype = ctypes.c_int
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        self.addCleanup(lua.lua_close, state)
+        lua.luaL_openlibs(state)
+        unit_src = Path('civ6_advisor/actions/unit.lua').read_text(encoding='utf-8')
+        harness = '''
+local plots = {
+  ["38,16"] = { idx = 100, x = 38, y = 16, mtn = false, imp = false, impr = -1 },
+  ["38,18"] = { idx = 101, x = 38, y = 18, mtn = true,  imp = true,  impr = -1 },
+  ["39,18"] = { idx = 102, x = 39, y = 18, mtn = true,  imp = true,  impr = 7 },
+  ["40,18"] = { idx = 103, x = 40, y = 18, mtn = false, imp = false, impr = -1 },
+  ["38,15"] = { idx = 104, x = 38, y = 15, mtn = false, imp = false, impr = -1 },
+}
+local function makePlot(p)
+  return {
+    GetIndex = function() return p.idx end,
+    GetX = function() return p.x end,
+    GetY = function() return p.y end,
+    IsMountain = function() return p.mtn end,
+    IsImpassable = function() return p.imp end,
+    GetImprovementType = function() return p.impr end,
+  }
+end
+plotAt = function(x, y)
+  local p = plots[tostring(x) .. "," .. tostring(y)]
+  return p and makePlot(p) or nil
+end
+GameInfo = {
+  Units = { [1] = { UnitType = "UNIT_SETTLER", Domain = "DOMAIN_LAND" } },
+  Improvements = { [7] = { ImprovementType = "IMPROVEMENT_MOUNTAIN_TUNNEL" } },
+}
+UnitOperationTypes = { MOVE_TO = 10, PARAM_X = 1, PARAM_Y = 2 }
+UnitOperationMoveModifiers = { ATTACK = 99 }
+local mockUnit = {
+  GetX = function() return 38 end,
+  GetY = function() return 16 end,
+  GetType = function() return 1 end,
+}
+player = {
+  GetUnits = function()
+    return { FindID = function(_, id) return id == 262144 and mockUnit or nil end }
+  end
+}
+local requested = 0
+UnitManager = {
+  GetMoveToPath = function(_, plotIdx)
+    if plotIdx == 103 then return {} end
+    return { 100, plotIdx }
+  end,
+  CanStartOperation = function() return true end,
+  RequestOperation = function() requested = requested + 1; return true end,
+}
+submit = function(fn) fn(); return "submitted" end
+options = { operation = "MOVE_TO" }
+''' + unit_src + '''
+args = { unit_id = 262144, x = 38, y = 16 }
+assert(action() == "blocked|Unit is already on that tile")
+args = { unit_id = 262144, x = 38, y = 18 }
+assert(action() == "blocked|Target plot is impassable")
+args = { unit_id = 262144, x = 40, y = 18 }
+assert(action() == "blocked|No reachable path to target plot")
+assert(requested == 0)
+args = { unit_id = 262144, x = 39, y = 18 }
+assert(action() == "submitted")
+args = { unit_id = 262144, x = 38, y = 15 }
+assert(action() == "submitted")
+assert(requested == 2)
+'''
+        self.assertEqual(lua.luaL_loadstring(state, harness.encode('utf-8')), 0, "unit.lua harness failed to compile")
+        self.assertEqual(lua.lua_pcallk(state, 0, 0, 0, 0, None), 0, "unit.lua assertions failed")

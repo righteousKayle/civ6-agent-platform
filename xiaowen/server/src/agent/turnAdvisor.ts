@@ -24,8 +24,6 @@ import { buildMacroDecisionHints } from '../learning/macroPacing.js'
 import {
   departingUnits,
   exposed,
-  findSafeRetreatCity,
-  findSafeRetreatEscort,
   hexDistance,
   isOwnCityTile,
   isSoleDefender,
@@ -37,10 +35,17 @@ import {
 import { ACTION_LABEL_ZH, translateCode } from '../domain/i18n.js'
 import { sanitizeActionParameters, type LiveInspectResult, type LiveMapSnapshot } from '../bridge/mcpClient.js'
 import {
-  buildUnitExplorationContext,
   buildUnitMovementHistories,
   normalizeX,
 } from '../domain/explorationContext.js'
+import {
+  buildSpatialBase,
+  getUnconditionalMoveBlockReason,
+} from '../domain/spatialBase.js'
+import {
+  runCompletionWithSpatialTools,
+  SPATIAL_TOOL_PROMPT_NOTE,
+} from '../domain/spatialTools.js'
 import {
   retrieveKnowledgeForQuestion,
   retrieveKnowledgeForTurn,
@@ -53,6 +58,7 @@ import {
   mergeTurnContextUsage,
   streamLocalChatCompletion,
   usageToTurnContext,
+  type LlmChatMessage,
   type StreamDeltaEvent,
   type TurnContextUsage,
 } from './llmClient.js'
@@ -158,16 +164,17 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
      * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项；若希望追加到队列末尾而非替换当前项目，可附加 "append": true；注意 available_production 仅列可切换项，故意不包含城市当前正在建造的项目，看到当前项目不在列表中属正常现象，非数据不一致）；
      * 新拍世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
      * 恢复已拍下但暂停施工的奇观或专业区域：从 resumable_sites（或 active_wonder_sites / active_district_sites）挑选对应城市的 item 及真实坐标，parameters={"city_id":数字,"item":"...","x":真实x,"y":真实y}；
-   - 城市地块与市民管理（依据 city_tiles）：
+   - 城市地块与市民管理（依据 tile_base 基础地块底座与 city_tiles 关联关系）：
+     * tile_base 为全图相关地块的唯一真源（键为 "x,y"，含地形 t、地貌 f、六维产出 y=[粮,产,金,科,文,信]、资源 r、改良 im、区域 di、奇观 wo、淡水 fw、河流 rv、归属 ow、pass:false 不可通行）；city_tiles[city_id] 通过坐标关联给出 worked_tiles（当前工作格）、idle_workable_tiles（本城空闲可工作格）、owned_resources（已拥有资源格）、ring3_unowned_resources（3 环未占领资源格）、purchasable_plots 与 swappable_plots，查 tile_base["x,y"] 即可对比完整产出与资源；
      * 购买地块：从 city_tiles[city_id].purchasable_plots 中选择且确保金币余额足够时输出 purchase_plot，parameters={"city_id":城市ID,"x":x,"y":y}（如抢关键资源/奇观格/高相邻格）；
-     * 交换地块归属（切地）：从 city_tiles[city_id].swappable_plots 中选择输出 swap_tile，parameters={"city_id":目标接收城市ID,"x":x,"y":y}（如把邻城的森林/石头切给目标城砍树加速奇观/区域）；
-     * 锁定/解锁市民：从 city_tiles[city_id].worked_tiles 调整需要锁定或释放的地块，输出 manage_citizen，parameters={"city_id":城市ID,"x":x,"y":y,"locked":true|false}。
+     * 交换地块归属（切地）：从 city_tiles[city_id].swappable_plots 中选择输出 swap_tile，parameters={"city_id":目标接收城市ID,"x":x,"y":y}（如把邻城的森林/石头/高产格切给目标城）；
+     * 锁定/解锁市民：对照 city_tiles[city_id].worked_tiles 与 idle_workable_tiles 在 tile_base["x,y"] 中的六维产出（[粮,产,金,科,文,信]）与资源，输出 manage_citizen，parameters={"city_id":城市ID,"x":x,"y":y,"locked":true|false}（对空闲高产格输出 locked:true 可直接调配并锁定市民，对已锁定低产格输出 locked:false 释放）。
    - 需要紧急补兵、扩张、改良地块、发展宗教或尽快获得建筑收益时，比较即时购买与排队生产。可对 purchase_options 中该城市的候选输出 purchase_item，parameters={"city_id":数字,"item":"...","currency":"gold|faith"}，按候选填写实际币种。分别核算金币和信仰余额，考虑升级、伟人赞助等开支和玩家的储备要求。正在生产的城市也可购买。跳过 blocked_actions_this_turn 中已拒绝的城市、物品和币种组合。
    - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
    - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
    - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）；religion.can_found_religion=true 时可输出 found_religion（item 来自 religion.available_religions）与 add_belief（item 来自 religion.available_beliefs）；有宗教单位传教目标时依据 religion.spread_targets 输出 spread_religion（{"unit_id":单位ID,"x":目标x,"y":目标y}）。
    - 有空闲间谍（spy_tasks 非空）时可输出 spy_mission（{"unit_id":单位ID,"item":"UNITOPERATION_SPY_...","x":当前x,"y":当前y}）或 spy_travel（{"unit_id":单位ID,"x":目标x,"y":目标y}）；世界议会投票开启（world_congress.voting_open=true）时依据 world_congress.resolutions 与 favor 输出 congress_vote 与 congress_submit。
-   - 和平发育期可参考 decision_hints 中的客观信息：pantheon_window（当前信仰、每回合信仰与神王卡可用状态）、district_opportunities（各城可建区域、预估回合数与合法坐标；缺测不要臆测）、unused_trade_routes（空余商路槽数量），结合 production_options、purchase_options 的实际成本与 city_health 自行权衡。
+   - 和平发育期可参考 decision_hints 中的派生客观信息（pantheon_window 万神殿窗口、empire_amenity_delta_if_plus1/minus1 帝国宜居度边际影响），并直接结合 placement_candidates、production_options、purchase_options、trade、governors、religion、economy 与 city_health 自行权衡。
 5. 主要文明外交与交易（依据 diplomacy_details 与 extra_luxuries）：
    - 可输出 open_diplomacy，parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}（interaction 必须来自该文明的 available_actions）；
    - 若某文明有 incoming_deal，可输出 respond_to_deal，parameters={"target_player":id,"accept":true|false}；
@@ -178,19 +185,19 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
    - 经验晋升使用 unit_promotions 的具体选项，兵种换代只使用 unit_upgrades；请结合金钱、战略资源、战术价值与当前局势自行权衡时机。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
    - 仅传 unit_id（禁止额外传 x/y）：found_city / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
-   - **禁止使用自动探索（explore）**：所有开图、侦察、寻村与巡逻均由你直接输出 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。请结合各单位在 actionable_units 中的历史轨迹（recent_positions、last_direction、oscillation_detected）以及 exploration_targets 中的实时地图迷雾信息（nearby_pois 部落村庄/蛮族哨站、adjacent_blocked 相邻障碍、frontier_targets 迷雾边界候选格及其可揭开格数 unrevealed_nearby、地形、是否延续方向 continues_heading、是否刚访问过 recently_visited、最近敌军距离 min_hostile_dist）自主规划路线：
-     * 优先前往安全可达的部落村庄（goody_hut）或能揭开较多新迷雾的未访问边界/高地格；
-     * **严禁无故来回走/原地折返**：除非遇敌撤退、回城防御/治疗/升级、护送平民或遇到海岸/山脉/国境死路掉头，否则不要移回 recent_positions / visited_tiles 中刚经过的地块；若某单位出现 oscillation_detected=true，必须改向未访问的迷雾边界持续推进；
-     * 多个探索单位应向不同方向扇区展开，尽量避开 ally_nearby=true 的重复方向；
-     * move_unit 优先指向 1–3 格内的安全推进坐标（如 frontier_targets 提供的坐标），避免单次下达过远路径导致多回合脱离控制；跳过 blocked_actions_this_turn 中本回合已被拒绝的 (unit_id, x, y) 目标格；
+   - **禁止使用自动探索（explore）**：所有开图、侦察、寻村与巡逻均由你直接输出 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。请结合全图客观边界 map_overview.fog_boundary（所有已揭露可通行且紧邻黑雾的陆地边界格；涉水单位看 water_fog_boundary）、map_overview.pois（已揭露的部落村庄/蛮族哨站）、tile_base["x,y"]（含地形、产出与相邻黑雾数 fog）、各单位在 actionable_units 中的轨迹与局部障碍（recent_positions、last_direction、oscillation_detected、adjacent_blocked、nearby_impassable），不确定某目标通行性、绕障回合数或首步坐标时直接调用 check_unit_path / inspect_tile_area / check_tile_distance 自行决定目标：
+     * 优先前往安全可达的部落村庄（goody_hut）或紧邻黑雾的未访问边界/高地格；
+     * **严禁无故来回走/原地折返**：除非遇敌撤退、回城防御/治疗/升级、护送平民或遇到海岸/山脉/国境死路掉头，否则不要移回 recent_positions 中刚经过的地块；若某单位出现 oscillation_detected=true，必须改向未访问的迷雾边界持续推进；
+     * 多个探索单位应向不同方向的迷雾边界展开，避免扎堆走同一方向；
+     * 若想每回合保持精细控制、避免游戏跨回合自动寻路托管，可先调 check_unit_path 获取首步或选择本回合可达格，也可直接传目标边界坐标让游戏自动寻路；跳过 blocked_actions_this_turn 中本回合已被拒绝的 (unit_id, x, y) 目标格；
    - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
-   - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
+   - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；坐标系为 +x=东、+y=北，结合各单位的 adjacent_blocked / nearby_impassable 及 tile_base["x,y"].pass，严禁将山脉/浮冰/不可通行地貌（pass:false）设为 move_unit 目标！
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
    - 商人（UNIT_TRADER）发起商路不需要先 move_unit 走到目标城市：只要 trade.capacity > trade.used 且 trade.targets 中存在合法目标（legal !== false，含己方城市 domestic 内商与和平他国/城邦 foreign 外商），直接在当前起始城输出 trade_route，parameters={"unit_id":对应商人ID,"x":目标x,"y":目标y}（目标带 unit_id 时须与之一致），并结合预期产出 yields、目的城收益 dest_yields、实际路径 path_length、往返次数 trips 与预计总耗时 turns 权衡选择；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标格距离大于移动力就误判无法发起商路而跳过；仅当无合法商路目标或商路槽已满时才使用 skip_unit。
-8. 建造者（UNIT_BUILDER）操作依据 builder_tasks 与 decision_hints 中的客观安全与地块信息：
-   - 可参考安全状态（是否暴露在敌方 2 格威胁范围内、本回合护卫是否离开、可达己方城市列表）以及 leader_plan 中已开工奇观的真实坐标与工期数据，自行决定修复（repair_improvement）、改良（build_improvement）、砍树清地貌（remove_feature）、收获加成资源（harvest_resource）、加速奇观/区域（rush_wonder / rush_district）、移动（move_unit）或原地待命（skip_unit）。
+8. 建造者（UNIT_BUILDER）操作依据 builder_tasks、actionable_units 中的客观安全状态（exposed_to_hostiles）与 tile_base 地块信息：
+   - 可结合 leader_plan 中已开工奇观的真实坐标与工期数据，并用 check_unit_path 核实目标格及沿途的敌军威胁距离（target_min_hostile_dist / path_min_hostile_dist），自行决定撤退避险（move_unit）、修复（repair_improvement）、改良（build_improvement）、砍树清地貌（remove_feature）、收获加成资源（harvest_resource）、加速奇观/区域（rush_wonder / rush_district）或原地待命（skip_unit）。
    - 需要配合 swap_tile / set_production 分步操作时，可设 defer_end_turn=true 并在 continuation_note 说明下阶段衔接动作。
-9. 开拓者可自行权衡原地建城（found_city）、移动到任意合法坐标（move_unit）或原地待命（skip_unit）。settler_sites 仅提供部分按距离轮询采样的客观候选信息（不设综合评分，按距离排列）：fresh_water、coastal、plains_hill、ring1_food/ring1_prod、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles、adjacency_tiles、chop_tiles 与 distance；也可结合 natural_wonders 或 revealed_map_resources 自行规划远期目标并评估敌军威胁。
+9. 开拓者（UNIT_SETTLER）可自行权衡原地建城（found_city）、移动到任意合法坐标（move_unit）或原地待命（skip_unit）。settler_sites 仅提供部分按六角格距离轮询采样的客观候选信息（不设综合评分，按六角格距离排列）：fresh_water、coastal、plains_hill、ring1_yields（[粮,产,金,科,文,信]）、ring2_extra_yields（2 环科/文/信加成）、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles、adjacency_tiles、chop_tiles、distance 以及 reachable、path_steps、path_turns、first_step；也可结合 map_overview.high_yield_tiles、natural_wonders、map_overview.unclaimed_resources（均关联至 tile_base["x,y"]）与通用空间工具（check_unit_path、find_map_tiles、preview_city_site）自行规划远期目标并评估敌军威胁。注意：受城市最小间距限制，刚出城的开拓者到合法 settler_sites 的 distance 天然 >= 4，move_unit 支持直接传入该目标坐标由游戏跨回合自动寻路（无需单回合直达）；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标 distance > 移动力就误判无落点而跳过，仅当附近存在敌军威胁需避险或等待护航时才考虑 skip_unit。
 10. 回合结束与同回合分步：
    - 如果本批步骤执行完即可结束本回合，在 steps 最后追加一条 action_code="end_turn"、parameters={}，并设 "defer_end_turn": false；
    - 如果本回合需要分步（例如：先切生产队列再让建造者加速并切回原项目、先交易/卖资源筹钱再购买或升级、先开图探视野再决定其他单位走位、先换政体/政策再执行后续操作），只输出当前实机已合法的前置步骤（可合并互不依赖的其他动作），不要输出 end_turn，设 "defer_end_turn": true，并在 "continuation_note" 写清下阶段要衔接的具体动作与目标（如原生产项）；
@@ -198,7 +205,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
 12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
 
-13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 与近期威胁情况自行权衡保护关系与行动风险，非可操作单位不能下令。生产时评估近期损失。
+13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险，非可操作单位不能下令。生产时评估近期损失。
 14. 策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 16. 长期战略与跨回合连续性：
@@ -477,12 +484,10 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
           sameTurnExecutedSteps: params.sameTurnContext?.executedSteps,
         })
       : new Map()
-  const explorationTargets = buildUnitExplorationContext({
+  const spatialBase = buildSpatialBase({
     rawMap: params.rawMap,
-    world: safetyWorld,
+    inspect,
     actionableUnits,
-    histories: movementHistories,
-    blockedActions: params.blockedActions,
   })
   const exposedBuilderIds = new Set<number>([
     ...(params.learning?.memory.atRisk || []),
@@ -493,6 +498,35 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     params.config.victory_goal,
     Boolean(params.learning?.memory.pantheonChosen),
   )
+
+  const hasProductionOptions = Boolean(
+    inspect.production_options && Object.keys(inspect.production_options).length > 0,
+  )
+  const actionableIdSet = new Set(actionableUnits.map((u) => u.id))
+  const inactiveUnits = params.units.filter((u) => !actionableIdSet.has(u.id))
+  const derivedDecisionHints: Record<string, unknown> = {
+    ...(macroHints.pantheon_window ? { pantheon_window: macroHints.pantheon_window } : {}),
+    ...(() => {
+      const cityList = Object.entries(inspect.cities || {}).map(([id, c]) => ({
+        id: Number(id),
+        name: c.name,
+        science: c.science,
+        culture: c.culture,
+        production: c.production_yield,
+        gold: c.gold,
+        faith: c.faith,
+        amenities: c.amenities,
+        amenities_needed: c.amenities_needed,
+      }))
+      const plus1 = estimateEmpireAmenityDelta(cityList, 1)
+      const minus1 = estimateEmpireAmenityDelta(cityList, -1)
+      if (plus1.observedCities === 0) return {}
+      return {
+        empire_amenity_delta_if_plus1: plus1,
+        empire_amenity_delta_if_minus1: minus1,
+      }
+    })(),
+  }
 
   const userPayload = {
     turn: inspect.turn,
@@ -518,7 +552,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     available_governments: availGovs,
     available_research: inspect.available_research || [],
     available_civics: inspect.available_civics || [],
-    available_production: inspect.available_production || {},
+    ...(!hasProductionOptions ? { available_production: inspect.available_production || {} } : {}),
     purchase_options: inspect.purchase_options || {},
     production_options: inspect.production_options ?? null,
     research_details: inspect.research_details ?? null,
@@ -552,8 +586,11 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         (u.id === inspect.ready_unit ? inspect.ready_unit_actions : undefined)
       const avail = rawAvail?.filter((a) => a !== 'explore')
       const hist = movementHistories.get(u.id)
+      const spatialRel = spatialBase?.unit_relations.get(u.id)
+      const isExposed = exposed(safetyWorld, u)
       return {
         ...u,
+        ...(isExposed ? { exposed_to_hostiles: true } : {}),
         ...(avail ? { available_inplace_actions: avail } : {}),
         ...(hist?.recent_positions?.length ? { recent_positions: hist.recent_positions } : {}),
         ...(hist?.last_direction ? { last_direction: hist.last_direction } : {}),
@@ -561,101 +598,25 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         ...(hist?.oscillation_detected
           ? { oscillation_detected: true, oscillation_note: hist.oscillation_note }
           : {}),
+        ...(spatialRel?.adjacent_blocked?.length ? { adjacent_blocked: spatialRel.adjacent_blocked } : {}),
+        ...(spatialRel?.nearby_impassable?.length ? { nearby_impassable: spatialRel.nearby_impassable } : {}),
       }
     }),
-    ...(explorationTargets.length > 0 ? { exploration_targets: explorationTargets } : {}),
     ...(params.blockedActions?.length ? { blocked_actions_this_turn: params.blockedActions } : {}),
-    all_units: params.units,
+    ...(inactiveUnits.length > 0 ? { inactive_units: inactiveUnits } : {}),
     learning: params.learning
       ? {
           memory: params.learning.memory,
           lessons: params.learning.lessons,
         }
       : undefined,
-    decision_hints: {
-      exposed_builders_retreat_cities: [...exposedBuilderIds]
-        .map((bid) => {
-          const bu = params.units.find((u) => u.id === bid)
-          if (!bu) return null
-          const cityEntries = Object.entries(inspect.cities || {})
-            .filter(([, c]) => typeof c.x === 'number' && typeof c.y === 'number')
-            .map(([cid, c]) => {
-              const cx = c.x as number
-              const cy = c.y as number
-              return {
-                city_id: Number(cid),
-                name: c.name || `城市#${cid}`,
-                x: cx,
-                y: cy,
-                distance: hexDistance(bu, { x: cx, y: cy }, inspect.map_info?.wrap_x ? inspect.map_info.width : undefined),
-              }
-            })
-            .sort((a, b) => a.distance - b.distance)
-          return cityEntries.length > 0
-            ? { unit_id: bid, current: [bu.x, bu.y], nearest_safe_city: cityEntries[0], cities: cityEntries }
-            : null
-        })
-        .filter(Boolean),
-      idle_builders_with_tasks: (inspect.builder_tasks || [])
-        .filter((b) => (b.can_build_here?.length ?? 0) > 0 || (b.nearby_targets?.length ?? 0) > 0)
-        .map((b) => {
-          const bu = params.units.find((u) => u.id === b.unit_id)
-          const hereExposed = bu ? exposed(safetyWorld, bu) : false
-          const safeTargets = (b.nearby_targets || []).filter((t) => !exposed(safetyWorld, t))
-          const unsafeTargetsCount = (b.nearby_targets?.length ?? 0) - safeTargets.length
-          return {
-            unit_id: b.unit_id,
-            charges: b.charges,
-            here_safe: !hereExposed,
-            here: b.can_build_here || [],
-            nearest_safe_target: safeTargets[0] || null,
-            unsafe_targets_count: unsafeTargetsCount,
-          }
-        }),
-      free_ranged_shots: (inspect.attack_options || [])
-        .filter((a) => a.action === 'ranged_attack' || a.action === 'city_ranged_attack'),
-      unused_envoys: envoysAvail > 0 && metCityStates.length > 0 ? envoysAvail : 0,
-      unused_governor_points: inspect.governors?.points_available ?? 0,
-      can_choose_pantheon: Boolean(inspect.religion?.can_choose_pantheon),
-      ...(macroHints.pantheon_window ? { pantheon_window: macroHints.pantheon_window } : {}),
-      ...(macroHints.district_opportunities.length > 0
-        ? { district_opportunities: macroHints.district_opportunities }
-        : {}),
-      ...(macroHints.unused_trade_routes > 0
-        ? { unused_trade_routes: macroHints.unused_trade_routes }
-        : {}),
-      ...(inspect.trade && inspect.trade.capacity > inspect.trade.used && (inspect.trade.targets?.length ?? 0) > 0
-        ? {
-            ready_trade_route_targets: inspect.trade.targets.filter((t) => t.legal !== false).length,
-          }
-        : {}),
-      ...(() => {
-        const cityList = Object.entries(inspect.cities || {}).map(([id, c]) => ({
-          id: Number(id),
-          name: c.name,
-          science: c.science,
-          culture: c.culture,
-          production: c.production_yield,
-          gold: c.gold,
-          faith: c.faith,
-          amenities: c.amenities,
-          amenities_needed: c.amenities_needed,
-        }))
-        const plus1 = estimateEmpireAmenityDelta(cityList, 1)
-        const minus1 = estimateEmpireAmenityDelta(cityList, -1)
-        if (plus1.observedCities === 0) return {}
-        return {
-          empire_amenity_delta_if_plus1: plus1,
-          empire_amenity_delta_if_minus1: minus1,
-        }
-      })(),
-    },
+    ...(Object.keys(derivedDecisionHints).length > 0 ? { decision_hints: derivedDecisionHints } : {}),
     risk_feedback: params.riskFeedback,
     advisory_review: params.advisoryReview,
     current_research: inspect.research,
     current_civic: inspect.civic,
-    builder_tasks: inspect.builder_tasks || [],
-    settler_sites: inspect.settler_sites || [],
+    builder_tasks: spatialBase ? spatialBase.builder_tasks : inspect.builder_tasks || [],
+    settler_sites: spatialBase ? spatialBase.settler_sites : inspect.settler_sites || [],
     unit_upgrades: inspect.unit_upgrades || [],
     unit_promotions: inspect.unit_promotions || [],
     unit_progression: params.unitProgression,
@@ -695,7 +656,18 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     religion: inspect.religion || null,
     ...(inspect.spy_tasks?.length ? { spy_tasks: inspect.spy_tasks } : {}),
     ...(inspect.world_congress ? { world_congress: inspect.world_congress } : {}),
-    ...(inspect.city_tiles && Object.keys(inspect.city_tiles).length > 0 ? { city_tiles: inspect.city_tiles } : {}),
+    ...(spatialBase
+      ? {
+          spatial_legend: spatialBase.legend,
+          tile_base: spatialBase.tile_base,
+          map_overview: spatialBase.map_overview,
+        }
+      : {}),
+    ...(spatialBase && Object.keys(spatialBase.city_tiles).length > 0
+      ? { city_tiles: spatialBase.city_tiles }
+      : inspect.city_tiles && Object.keys(inspect.city_tiles).length > 0
+        ? { city_tiles: inspect.city_tiles }
+        : {}),
     trade: inspect.trade || null,
     visible_hostiles: inspect.visible_hostiles || [],
     ...(params.userInstruction ? { user_instruction: params.userInstruction } : {}),
@@ -796,7 +768,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         extra_luxuries: userPayload.extra_luxuries,
         diplomacy_details: userPayload.diplomacy_details,
         visible_hostiles: userPayload.visible_hostiles,
-        available_production: userPayload.available_production,
+        available_production: inspect.available_production || {},
         city_districts: userPayload.city_districts,
         district_opportunities: macroHints.district_opportunities,
         pantheon_window: macroHints.pantheon_window,
@@ -836,29 +808,52 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     ...stablePrefix,
     active_strategies: activeStrategies,
     ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
-    natural_wonders: inspect.natural_wonders || [],
-    ...(inspect.revealed_map_resources?.length ? { revealed_map_resources: inspect.revealed_map_resources } : {}),
+    ...(!spatialBase ? { natural_wonders: inspect.natural_wonders || [] } : {}),
+    ...(!spatialBase && inspect.revealed_map_resources?.length
+      ? { revealed_map_resources: inspect.revealed_map_resources }
+      : {}),
     civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
     ...userPayload,
     ...(effectiveTier ? { planning_focus: focus[effectiveTier] } : {}),
   })
   const userContent = buildUserContent(tier)
-  const streamed = await runCompletion({
-    messages: [
-      { role: 'system', content: systemPrompt + lookaheadPrompt },
-      { role: 'user', content: userContent },
-    ],
-    ...profile,
-    adaptiveTier: tier,
-    temperature: 0.95,
-    topP: 0.95,
-    topK: 20,
-    presencePenalty: 0.6,
-    callSite: 'turn_advisor',
-    matchId: params.matchId,
-    turnNumber: inspect.turn,
-    onDelta: params.onDelta,
+  const hasSpatialDecision =
+    actionableUnits.length > 0 ||
+    idleProductionCityIds.length > 0 ||
+    Object.keys(inspect.city_tiles || {}).length > 0 ||
+    (inspect.placement_candidates?.length ?? 0) > 0
+  const enableSpatialTools = Boolean(
+    params.rawMap && params.rawMap.tiles?.length > 0 && !simpleContact && hasSpatialDecision,
+  )
+  const spatialToolPrompt = enableSpatialTools ? `\n${SPATIAL_TOOL_PROMPT_NOTE}` : ''
+  const messages: LlmChatMessage[] = [
+    { role: 'system', content: systemPrompt + lookaheadPrompt + spatialToolPrompt },
+    { role: 'user', content: userContent },
+  ]
+  const toolRun = await runCompletionWithSpatialTools({
+    runCompletion,
+    messages,
+    completionArgs: {
+      ...profile,
+      adaptiveTier: tier,
+      temperature: 0.95,
+      topP: 0.95,
+      topK: 20,
+      presencePenalty: 0.6,
+      callSite: 'turn_advisor',
+      matchId: params.matchId,
+      turnNumber: inspect.turn,
+      onDelta: params.onDelta,
+    },
+    spatialContext: enableSpatialTools && params.rawMap
+      ? { rawMap: params.rawMap, inspect, units: params.units }
+      : null,
+    finalNudge: '空间工具查询已达本轮上限。请勿再调用工具，直接结合以上工具返回结果输出最终单个合法 JSON 对象（含 thought_process、turn_summary、steps）。',
   })
+  const streamed = toolRun.response
+  const spatialToolRecords = toolRun.records
+  const totalElapsedMs = toolRun.totalElapsedMs
+  let contextUsage = toolRun.contextUsage
 
   const normalizeResponse = (response: Awaited<ReturnType<typeof streamLocalChatCompletion>>) => {
     const normalized = normalizeTurnAdviceFromModelStream(params, response)
@@ -872,7 +867,11 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     return normalized
   }
   let advice = normalizeResponse(streamed)
-  let contextUsage = usageToTurnContext(streamed.usage)
+  advice.elapsed_ms = totalElapsedMs
+  if (spatialToolRecords.length > 0) {
+    const trace = spatialToolRecords.map((r) => `- ${r.summary}`).join('\n')
+    advice.thought_process = `【空间工具查询（${spatialToolRecords.length} 次）】\n${trace}\n\n${advice.thought_process}`
+  }
   let effectiveTier = tier
 
   // If the model finished its answer but emitted malformed JSON, repair the
@@ -913,14 +912,18 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       ? Math.min(profile.reasoningBudgetTokens, 16384)
       : Math.min(49152, Math.max(escalate ? profile.reasoningBudgetTokens * 2 : profile.reasoningBudgetTokens, 8192))
     if (escalate && retryBudget >= 16384) effectiveTier = 'deep'
+    const toolTraceBlock =
+      spatialToolRecords.length > 0
+        ? `\n\n已完成的空间工具查询结果：\n${spatialToolRecords.map((r) => `- ${r.summary}`).join('\n')}`
+        : ''
     const retryStreamed = await runCompletion({
       messages: [
         { role: 'system', content: systemPrompt + lookaheadPrompt },
         {
           role: 'user',
           content: runawayOrBloated
-            ? `${userContent}\n\n注意：上一次生成出现正文复读或异常膨胀已被中止。请严禁重复输出，保持思考简洁，直接输出单个合法精简 JSON 对象（含 thought_process、turn_summary、steps）。`
-            : `${escalate ? buildUserContent('deep') : userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
+            ? `${userContent}${toolTraceBlock}\n\n注意：上一次生成出现正文复读或异常膨胀已被中止。请严禁重复输出，保持思考简洁，直接输出单个合法精简 JSON 对象（含 thought_process、turn_summary、steps）。`
+            : `${escalate ? buildUserContent('deep') : userContent}${toolTraceBlock}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
         },
       ],
       maxTokens: Math.min(65536, Math.max(profile.maxTokens, retryBudget + 16384)),
@@ -938,8 +941,12 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     const retryAdvice = normalizeResponse(retryStreamed)
     retryAdvice.elapsed_ms = advice.elapsed_ms + retryStreamed.elapsed_ms
     contextUsage = mergeTurnContextUsage(contextUsage, usageToTurnContext(retryStreamed.usage))
-    // Preserve the failure in the visible trace even when recovery succeeds.
-    retryAdvice.thought_process = `【首次生成未完成，已重试】${advice.parse_error || 'JSON 无效'}\n\n${retryAdvice.thought_process}`
+    // Preserve the failure and any spatial tool trace in the visible trace even when recovery succeeds.
+    const toolHeader =
+      spatialToolRecords.length > 0
+        ? `【空间工具查询（${spatialToolRecords.length} 次）】\n${spatialToolRecords.map((r) => `- ${r.summary}`).join('\n')}\n\n`
+        : ''
+    retryAdvice.thought_process = `${toolHeader}【首次生成未完成，已重试】${advice.parse_error || 'JSON 无效'}\n\n${retryAdvice.thought_process}`
     advice = retryAdvice
   }
 
@@ -1060,6 +1067,9 @@ export function normalizeTurnAdviceFromModelStream(
       const tx = Number(rp.x)
       const ty = Number(rp.y)
       if (!Number.isInteger(tx) || !Number.isInteger(ty) || (tx === u.x && ty === u.y)) continue
+      const mi = inspect.map_info
+      const nx = mi && mi.width > 0 ? normalizeX(tx, mi.width, Boolean(mi.wrap_x)) : tx
+      if (getUnconditionalMoveBlockReason(params.rawMap, u, nx, ty)) continue
     }
     plannedDeparting.add(uid)
   }
@@ -1649,6 +1659,7 @@ export function normalizeTurnAdviceFromModelStream(
       const cityTileInfo = inspect.city_tiles?.[String(cid)]
       const existing = cityTileInfo?.worked_tiles.find((p) => p.x === tx && p.y === ty)
       if (existing && existing.locked === locked) continue
+      if (!existing && !locked) continue
       const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
       seenKeys.add(lockKey)
       addModelStep({
@@ -1813,6 +1824,7 @@ export function normalizeTurnAdviceFromModelStream(
       if (mi && mi.height > 0 && (reqY! < 0 || reqY! >= mi.height)) continue
       if (mi && mi.width > 0 && !mi.wrap_x && (normX < 0 || normX >= mi.width)) continue
       if (normX === unit.x && reqY === unit.y) continue
+      if (getUnconditionalMoveBlockReason(params.rawMap, unit, normX, reqY!)) continue
       rawParams.x = normX
       rawParams.y = reqY
     }
@@ -2133,136 +2145,8 @@ export function normalizeTurnAdviceFromModelStream(
   for (const u of actionableUnits) {
     if (!seenKeys.has(`unit:${u.id}`) && (u.mp > 0 || u.id === inspect.ready_unit)) {
       fallbackUnitIds.add(u.id)
-      const activeDeparting = departingUnits(normalized)
       const isSettler = isSettlerUnit(u)
       const isBuilder = isBuilderUnit(u)
-      if (isBuilder) {
-        const builderExposedNow = exposed(safetyWorld, u, activeDeparting)
-        if (builderExposedNow) {
-          const maxDist = Math.max(1, Math.floor(u.mp))
-          const reachableCity = findSafeRetreatCity(safetyWorld, u, maxDist, u.id)
-          if (reachableCity) {
-            normalized.push({
-              unit_id: u.id,
-              unit_name: u.name,
-              unit_type: u.type,
-              coords: `(${u.x}, ${u.y})`,
-              action_code: 'move_unit',
-              action_label: `撤回${reachableCity.name} (${reachableCity.x}, ${reachableCity.y}) 避险`,
-              parameters: { unit_id: u.id, x: reachableCity.x, y: reachableCity.y },
-              target: `${reachableCity.name} (${reachableCity.x}, ${reachableCity.y})`,
-              urgency: 'critical',
-              reason: '建造者处于敌方 2 格威胁范围内，优先撤回可达己方城市避险',
-            })
-            seenKeys.add(`unit:${u.id}`)
-            continue
-          }
-          const reachableEscort = findSafeRetreatEscort(safetyWorld, u, maxDist, activeDeparting, u.id)
-          if (reachableEscort) {
-            normalized.push({
-              unit_id: u.id,
-              unit_name: u.name,
-              unit_type: u.type,
-              coords: `(${u.x}, ${u.y})`,
-              action_code: 'move_unit',
-              action_label: `前往护卫${reachableEscort.name} (${reachableEscort.x}, ${reachableEscort.y}) 格避险`,
-              parameters: { unit_id: u.id, x: reachableEscort.x, y: reachableEscort.y },
-              target: `护卫 ${reachableEscort.name} (${reachableEscort.x}, ${reachableEscort.y})`,
-              urgency: 'critical',
-              reason: '建造者处于敌方威胁范围内，优先向静止己方战斗单位靠拢获得同格保护',
-            })
-            seenKeys.add(`unit:${u.id}`)
-            continue
-          }
-          normalized.push({
-            unit_id: u.id,
-            unit_name: u.name,
-            unit_type: u.type,
-            coords: '(' + u.x + ', ' + u.y + ')',
-            action_code: 'skip_unit',
-            action_label: '待复核建造者安全',
-            parameters: { unit_id: u.id },
-            target: u.name,
-            urgency: 'critical',
-            reason: '暂无安全撤回路径，需重新评估',
-          })
-          seenKeys.add(`unit:${u.id}`)
-          continue
-        }
-        const bt = builderTaskMap.get(u.id)
-        const safeNearbyTargets = (bt?.nearby_targets || []).filter(
-          (t) => !exposed(safetyWorld, t, activeDeparting),
-        )
-        if (bt && bt.can_build_here.length > 0) {
-          const first = bt.can_build_here[0]
-          if (first === 'REPAIR') {
-            normalized.push({
-              unit_id: u.id,
-              unit_name: u.name,
-              unit_type: u.type,
-              coords: `(${u.x}, ${u.y})`,
-              action_code: 'repair_improvement',
-              action_label: '修复当前地块改良设施',
-              parameters: { unit_id: u.id },
-              target: `坐标 (${u.x}, ${u.y})`,
-              urgency: 'high',
-              reason: '当前地块存在被掠夺的改良设施，立即免费修复恢复产出',
-            })
-          } else {
-            const impName = translateCode(first)
-            normalized.push({
-              unit_id: u.id,
-              unit_name: u.name,
-              unit_type: u.type,
-              coords: `(${u.x}, ${u.y})`,
-              action_code: 'build_improvement',
-              action_label: `修建 ${impName}`,
-              parameters: { unit_id: u.id, item: first },
-              target: `${impName} (${u.x}, ${u.y})`,
-              urgency: 'high',
-              reason: `当前地块可直接修建${impName}（剩余 ${bt.charges} 次改良），立即改良提升产出`,
-            })
-          }
-        } else if (safeNearbyTargets.length > 0) {
-          const best = safeNearbyTargets[0]
-          const impName = translateCode(best.improvement)
-          const resLabel = best.resource_name ? `${best.resource_name}（${impName}）` : impName
-          normalized.push({
-            unit_id: u.id,
-            unit_name: u.name,
-            unit_type: u.type,
-            coords: `(${u.x}, ${u.y})`,
-            action_code: 'move_unit',
-            action_label: `前往 (${best.x}, ${best.y}) 修建${impName}`,
-            parameters: { unit_id: u.id, x: best.x, y: best.y },
-            target: `${resLabel} (${best.x}, ${best.y})`,
-            urgency: 'high',
-            reason: best.resource_name
-              ? `距目标 ${best.distance} 格，优先前往安全地块开发${best.resource_name}修建${impName}`
-              : `距目标 ${best.distance} 格，前往安全空地修建${impName}提升城市产出`,
-          })
-        } else {
-          const blockedByThreat = (bt?.nearby_targets?.length ?? 0) > 0
-          normalized.push({
-            unit_id: u.id,
-            unit_name: u.name,
-            unit_type: u.type,
-            coords: `(${u.x}, ${u.y})`,
-            action_code: 'skip_unit',
-            action_label: blockedByThreat
-              ? '建造者安全待命（周边目标处于威胁范围）'
-              : '建造者原地待命（暂无可改良地块）',
-            parameters: { unit_id: u.id },
-            target: `坐标 (${u.x}, ${u.y})`,
-            urgency: 'low',
-            reason: blockedByThreat
-              ? '当前位置安全，但附近可改良地块均处于敌方 2 格威胁范围内，暂留原地避险'
-              : '当前城圈内暂无已解锁科技可改良的己方空地，等待扩边或科技解锁',
-          })
-        }
-        seenKeys.add(`unit:${u.id}`)
-        continue
-      }
       const unitBlocked = (code: string) =>
         Boolean(params.blockedActions?.some((b) => b.action_code === code && (b.unit_id === undefined || b.unit_id === u.id)))
       const rawAvail = (
@@ -2270,70 +2154,39 @@ export function normalizeTurnAdviceFromModelStream(
         (u.id === inspect.ready_unit ? inspect.ready_unit_actions || [] : [])
       ).filter((a) => a !== 'explore')
       const readyActions = rawAvail.filter((a) => !unitBlocked(a))
-      const settlerSite = isSettler && !readyActions.includes('found_city')
-        ? (inspect.settler_sites || [])
-            .filter((s) => s.unit_id === u.id && !exposed(safetyWorld, s, activeDeparting))
-            .sort((a, b) => a.distance - b.distance || a.x - b.x || a.y - b.y)[0]
-        : undefined
-      if (settlerSite) {
-        const traits = [
-          settlerSite.fresh_water ? '淡水' : settlerSite.coastal ? '沿海' : '无水',
-          settlerSite.plains_hill ? '平原丘陵' : '',
-          settlerSite.natural_wonder_tiles ? `自然奇观${settlerSite.natural_wonder_tiles}格` : '',
-          settlerSite.luxuries?.length ? `奢侈:${settlerSite.luxuries.map((c) => translateCode(c)).join('/')}` : '',
-          settlerSite.strategics?.length ? `战略:${settlerSite.strategics.map((c) => translateCode(c)).join('/')}` : '',
-          settlerSite.ring1_food != null && settlerSite.ring1_prod != null
-            ? `1环${settlerSite.ring1_food}粮/${settlerSite.ring1_prod}产`
-            : '',
-        ].filter(Boolean)
-        normalized.push({
-          unit_id: u.id, unit_name: u.name, unit_type: u.type, coords: `(${u.x}, ${u.y})`,
-          action_code: 'move_unit', action_label: `前往建城候选地 (${settlerSite.x}, ${settlerSite.y})`,
-          parameters: { unit_id: u.id, x: settlerSite.x, y: settlerSite.y },
-          target: `(${settlerSite.x}, ${settlerSite.y})`, urgency: 'high',
-          reason: `前往距当前 ${settlerSite.distance} 格的安全建城候选地（${traits.join('，')}），到达后重新检查建城条件`,
-        })
-        seenKeys.add(`unit:${u.id}`)
-        continue
-      }
       const mustHoldDefense =
+        !isSettler && !isBuilder &&
         Boolean(params.learning?.memory.recentlyThreatened) &&
         (isSoleDefender(safetyWorld, u.id) || readyActions.includes('fortify_unit'))
-      const defensiveHoldFallback = ['fortify_unit', 'alert_unit', 'heal_unit', 'skip_unit'].find(
+      const civilianHoldFallback = ['skip_unit', 'sleep_unit'].find(
+        (c) => (rawAvail.length === 0 || readyActions.includes(c)) && !unitBlocked(c),
+      ) || 'skip_unit'
+      const defensiveHoldFallback = ['fortify_unit', 'alert_unit', 'heal_unit', 'skip_unit', 'sleep_unit'].find(
         (c) => (rawAvail.length === 0 || readyActions.includes(c)) && !unitBlocked(c),
       )
       const skipOrHoldFallback =
         (rawAvail.length === 0 || readyActions.includes('skip_unit')) && !unitBlocked('skip_unit')
           ? 'skip_unit'
-          : defensiveHoldFallback || readyActions[0] || 'skip_unit'
-      const defaultAction = isSettler
-        ? readyActions.includes('found_city') ? 'found_city' : 'skip_unit'
-        : mustHoldDefense && defensiveHoldFallback
-          ? defensiveHoldFallback
-          : skipOrHoldFallback
+          : defensiveHoldFallback || 'skip_unit'
+      const defaultAction =
+        isSettler || isBuilder
+          ? civilianHoldFallback
+          : mustHoldDefense && defensiveHoldFallback
+            ? defensiveHoldFallback
+            : skipOrHoldFallback
       normalized.push({
         unit_id: u.id,
         unit_name: u.name,
         unit_type: u.type,
         coords: `(${u.x}, ${u.y})`,
         action_code: defaultAction,
-        action_label:
-          defaultAction === 'found_city'
-            ? '原地建立首都'
-            : isSettler && defaultAction === 'skip_unit'
-            ? '等待安全可确认的建城地点'
-            : ACTION_LABEL_ZH[defaultAction] || defaultAction,
+        action_label: ACTION_LABEL_ZH[defaultAction] || defaultAction,
         parameters: { unit_id: u.id },
-        target: defaultAction === 'found_city' ? `坐标 (${u.x}, ${u.y})` : '当前可执行动作',
-        urgency: defaultAction === 'found_city' ? 'critical' : 'high',
-        reason:
-          defaultAction === 'found_city'
-            ? '尽快建城开启帝国产能与科研'
-            : isSettler && defaultAction === 'skip_unit'
-            ? '当前地块无法确认可建城或周边存在威胁，暂留原地等待安全窗口'
-            : mustHoldDefense
-            ? '近期存在近城威胁，守军优先维持防线避免空城探索'
-            : '模型未指定移动目标，暂留原地待命以便下回合由模型自主规划路线',
+        target: `坐标 (${u.x}, ${u.y})`,
+        urgency: 'low',
+        reason: mustHoldDefense
+          ? '近期存在近城威胁，守军暂留原位维持防线'
+          : '模型未为该单位指定动作，保持原地待命，不代为移动或消耗劳力',
       })
       seenKeys.add(`unit:${u.id}`)
     }
@@ -2584,6 +2437,8 @@ export async function invokeLocalModelForQuestion(params: {
   unitActions?: LiveInspectResult['unit_actions']
   leaderPlan?: ReturnType<typeof leaderPlan>
   mapInfo?: LiveInspectResult['map_info']
+  rawMap?: LiveMapSnapshot | null
+  inspect?: LiveInspectResult | null
   recentMessages: Array<{ role: string; content: string }>
   onDelta?: (ev: StreamDeltaEvent) => void
   completionFn?: typeof streamLocalChatCompletion
@@ -2645,26 +2500,49 @@ export async function invokeLocalModelForQuestion(params: {
     }))
 
   const runCompletion = params.completionFn || streamLocalChatCompletion
-  let streamed = await runCompletion({
-    messages: [
-      { role: 'system', content: systemPrompt },
-      { role: 'user', content: `当前回合局势上下文：\n${contextBlock}` },
-      ...historyMsgs,
-      { role: 'user', content: params.question },
-    ],
-    maxTokens: 32768,
-    temperature: 0.85,
-    topP: 0.95,
-    topK: 20,
-    presencePenalty: 0.6,
-    reasoningEffort: 'high',
-    reasoningBudgetTokens: 16384,
-    callSite: 'turn_qa',
-    turnNumber: params.turnNumber,
-    onDelta: params.onDelta,
+  const qaUnits = Array.isArray(params.units)
+    ? (params.units as Array<Record<string, unknown>>)
+        .filter((u) => Number.isInteger(Number(u.id)) && Number.isInteger(Number(u.x)) && Number.isInteger(Number(u.y)))
+        .map((u) => ({
+          id: Number(u.id),
+          x: Number(u.x),
+          y: Number(u.y),
+          mp: Number(u.mp ?? 2),
+          type: String(u.type || ''),
+          raw_type: typeof u.raw_type === 'string' ? u.raw_type : undefined,
+          category: typeof u.category === 'string' ? u.category : undefined,
+        }))
+    : []
+  const qaEnableTools = Boolean(params.rawMap?.tiles?.length)
+  const qaSystemPrompt = qaEnableTools ? `${systemPrompt}\n${SPATIAL_TOOL_PROMPT_NOTE}` : systemPrompt
+  const qaMessages: LlmChatMessage[] = [
+    { role: 'system', content: qaSystemPrompt },
+    { role: 'user', content: `当前回合局势上下文：\n${contextBlock}` },
+    ...historyMsgs,
+    { role: 'user', content: params.question },
+  ]
+  const qaToolRun = await runCompletionWithSpatialTools({
+    runCompletion,
+    messages: qaMessages,
+    completionArgs: {
+      maxTokens: 32768,
+      temperature: 0.85,
+      topP: 0.95,
+      topK: 20,
+      presencePenalty: 0.6,
+      reasoningEffort: 'high',
+      reasoningBudgetTokens: 16384,
+      callSite: 'turn_qa',
+      turnNumber: params.turnNumber,
+      onDelta: params.onDelta,
+    },
+    spatialContext: qaEnableTools && params.rawMap
+      ? { rawMap: params.rawMap, inspect: params.inspect, units: qaUnits }
+      : null,
   })
-  let totalElapsedMs = streamed.elapsed_ms
-  let contextUsage = usageToTurnContext(streamed.usage)
+  let streamed = qaToolRun.response
+  let totalElapsedMs = qaToolRun.totalElapsedMs
+  let contextUsage = qaToolRun.contextUsage
 
   if (streamed.truncated || streamed.incomplete_stream || streamed.runaway_output) {
     const retryStreamed = await runCompletion({
@@ -2693,7 +2571,10 @@ export async function invokeLocalModelForQuestion(params: {
   const elapsed_ms = totalElapsedMs
   const rawContent = streamed.content
   const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/)
-  const reasoning = (streamed.reasoning || thinkMatch?.[1] || '').trim()
+  const rawReasoning = (streamed.reasoning || thinkMatch?.[1] || '').trim()
+  const reasoning = qaToolRun.records.length > 0
+    ? `【空间工具查询（${qaToolRun.records.length} 次）】\n${qaToolRun.records.map((r) => `- ${r.summary}`).join('\n')}${rawReasoning ? `\n\n${rawReasoning}` : ''}`
+    : rawReasoning
   const cleanedContent = rawContent.replace(/<think>[\s\S]*?<\/think>/g, '').trim()
   const answer = (streamed.truncated || streamed.incomplete_stream || streamed.runaway_output ? '【回答未完整生成】\n' : '') + (
     cleanedContent ||

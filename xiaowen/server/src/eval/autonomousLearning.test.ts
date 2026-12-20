@@ -974,15 +974,15 @@ test('exposed builder retreats into adjacent city instead of stalling on skip_un
     },
   })
 
-  // Confirm prompt uses clear available_inplace_actions and exposes retreat city hint
+  // Confirm prompt uses clear available_inplace_actions and objective exposed_to_hostiles (no code-chosen retreat hint)
   const actionable = sentPayload.actionable_units as Array<Record<string, unknown>>
   assert.ok(Array.isArray(actionable[0].available_inplace_actions))
   assert.equal('available_actions' in actionable[0], false)
-  const hints = sentPayload.decision_hints as { exposed_builders_retreat_cities: Array<{ unit_id: number; nearest_safe_city: { x: number; y: number } }> }
-  assert.equal(hints.exposed_builders_retreat_cities[0].nearest_safe_city.x, 37)
-  assert.equal(hints.exposed_builders_retreat_cities[0].nearest_safe_city.y, 12)
+  assert.equal(actionable[0].exposed_to_hostiles, true)
+  const hints = (sentPayload.decision_hints || {}) as Record<string, unknown>
+  assert.equal(hints.exposed_builders_retreat_cities, undefined)
 
-  // Builder fallback automatically retreats into Xi'an (37,12) and eliminates exposed risk
+  // Explicit skip_unit is respected without silent code override, and risk check still flags the exposure
   const builderStep = advice.unit_final_actions.find((s) => Number(s.parameters.unit_id) === 327683)
   assert.equal(builderStep?.action_code, 'skip_unit')
   assert.ok(risks(w, advice.unit_final_actions, m).some((r) => r.high))
@@ -1191,12 +1191,8 @@ test('builder safe in city stays on skip_unit when all nearby_targets are expose
       }
     },
   })
-  const hints = sentPayload.decision_hints as {
-    idle_builders_with_tasks: Array<{ nearest_safe_target: unknown; unsafe_targets_count: number; recommendation?: string }>
-  }
-  assert.equal(hints.idle_builders_with_tasks[0].nearest_safe_target, null)
-  assert.equal(hints.idle_builders_with_tasks[0].unsafe_targets_count, 1)
-  assert.equal(hints.idle_builders_with_tasks[0].recommendation, undefined)
+  const hints = (sentPayload.decision_hints || {}) as Record<string, unknown>
+  assert.equal(hints.idle_builders_with_tasks, undefined)
 
   const builderStepA = adviceExplicit.unit_final_actions.find((s) => Number(s.parameters.unit_id) === 327683)
   assert.equal(builderStepA?.action_code, 'skip_unit')
@@ -1223,7 +1219,7 @@ test('builder safe in city stays on skip_unit when all nearby_targets are expose
   assert.equal(risks(w, adviceOmitted.unit_final_actions, m).filter((r) => r.high).length, 0)
 })
 
-test('builder fallback skips exposed nearby_targets[0] and picks safe nearby_targets[1]', async () => {
+test('omitted builder stays on neutral skip_unit instead of code-chosen move_unit', async () => {
   const { invokeLocalModelForTurn } = await import('../agent/turnAdvisor.js')
   const { risks } = await import('../learning/policy.js')
   const w = makeWorld({
@@ -1287,9 +1283,7 @@ test('builder fallback skips exposed nearby_targets[0] and picks safe nearby_tar
     }),
   })
   const step = advice.unit_final_actions.find((s) => Number(s.parameters.unit_id) === 327683)
-  assert.equal(step?.action_code, 'move_unit')
-  assert.equal(step?.parameters.x, 37)
-  assert.equal(step?.parameters.y, 10)
+  assert.equal(step?.action_code, 'skip_unit')
   assert.equal(risks(w, advice.unit_final_actions, m).filter((r) => r.high).length, 0)
 })
 

@@ -288,6 +288,8 @@ test('buildUnitExplorationContext produces step-ahead waypoints when unit spawns
     assert.ok(t.distance <= 3, `expected step waypoint <= 3, got ${t.distance}`)
     assert.ok(t.toward_frontier, 'expected toward_frontier reference for distant fog edge')
     assert.ok((t.frontier_distance ?? 0) > 3)
+    assert.ok((t.frontier_unrevealed ?? 0) > 0, 'expected frontier_unrevealed > 0 for distant fog edge')
+    assert.equal(t.unrevealed_nearby, 0, 'waypoint deep inside revealed patch must truthfully report 0 local unrevealed')
   }
 })
 
@@ -347,8 +349,10 @@ test('invokeLocalModelForTurn strips explore from prompt, injects unit history +
   // Historical positions and heading are attached to the unit
   assert.equal(actionable[0].last_direction, 'E')
   assert.equal((actionable[0].recent_positions as unknown[]).length, 2)
-  // exploration_targets is present
-  assert.ok(Array.isArray(capturedPayload.exploration_targets))
+  // map_overview.fog_boundary exposes objective revealed fog boundary (no per-unit exploration_targets)
+  const overview = capturedPayload.map_overview as { fog_boundary?: string[] }
+  assert.ok(Array.isArray(overview?.fog_boundary) && overview.fog_boundary.length > 0)
+  assert.equal(capturedPayload.exploration_targets, undefined)
 
   // Blocked (11,10) did NOT block moving to (12,10)!
   const unitStep = advice.unit_final_actions.find((s) => s.unit_id === 196608)

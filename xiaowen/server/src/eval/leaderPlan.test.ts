@@ -50,18 +50,18 @@ test('wonder rushing requires both an explicit model action and game availabilit
   const action = (steps: object[] = []) => normalizeTurnAdviceFromModelStream(input, {
     content:JSON.stringify({steps:[...steps,{kind:'end_turn', action_code:'end_turn',parameters:{}}]}),reasoning:'',elapsed_ms:1,
   }).unit_final_actions.find(s => s.unit_id === 2)?.action_code
-  assert.equal(action(), 'build_improvement')
+  assert.equal(action(), 'skip_unit')
   const rush = { kind: 'unit', unit_id: 2, action_code: 'rush_wonder', parameters: { unit_id: 2 } }
-  assert.equal(action([rush]), 'build_improvement')
+  assert.equal(action([rush]), 'skip_unit')
   i.unit_actions = {2:['rush_wonder']}
-  assert.equal(action(), 'build_improvement')
+  assert.equal(action(), undefined)
   assert.equal(action([rush]), 'rush_wonder')
   input.blockedActions = [{action_code:'rush_wonder',unit_id:2}]
-  assert.equal(action([rush]), 'build_improvement')
+  assert.equal(action([rush]), undefined)
   i.ready_unit = 2
   i.unit_actions = {2:['skip_unit', 'sleep_unit']}
   input.blockedActions = [{action_code:'skip_unit',unit_id:2}]
-  assert.equal(action(), 'build_improvement')
+  assert.equal(action(), 'sleep_unit')
   i.builder_tasks![0].can_build_here = []
   assert.equal(action(), 'sleep_unit')
   input.blockedActions.push({action_code:'sleep_unit',unit_id:2})
