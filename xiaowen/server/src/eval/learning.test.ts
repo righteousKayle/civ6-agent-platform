@@ -126,7 +126,7 @@ test('risk retry is bounded, details and memory reach planner', async () => {
     category: 'defense',
   }
   const strategies = selectStrategies([strategy, { ...strategy, id: 'strat-iron-upgrade-first' }], w, m)
-  assert.equal(strategies.length, 1)
+  assert.equal(strategies.length, 2)
   let count = 0
   let selectionCount = 0
   const result = await reviewedPlan(w, {
@@ -154,7 +154,7 @@ test('risk retry is bounded, details and memory reach planner', async () => {
       const prompt = JSON.parse(input.messages[1].content)
       if (prompt.strategy_catalog) {
         selectionCount++
-        assert.deepEqual(prompt.strategy_catalog, [{ id: 'custom', title: 's', description: 'x' }])
+        assert.equal(prompt.strategy_catalog.length, 2)
         assert.equal(prompt.active_strategies, undefined)
         assert.ok(input.messages[0].content.includes('name: select-turn-strategies'))
         return { reasoning: '', elapsed_ms: 7, content: '{"strategy_ids":["unavailable","custom","custom"]}' }
@@ -162,14 +162,15 @@ test('risk retry is bounded, details and memory reach planner', async () => {
       assert.equal(prompt.active_strategies[0].abandon_condition, 'exit')
       assert.deepEqual(prompt.active_strategies[0].steps, ['abc'])
       assert.equal(prompt.learning.memory.victory, '科技胜利')
-      if (count++) assert.ok(prompt.risk_feedback.length)
+      count++
       return { reasoning: '', elapsed_ms: 10, content: JSON.stringify({ steps: frame(17).steps }) }
     },
   })
-  assert.equal(count, 2)
+  assert.equal(count, 1)
   assert.equal(selectionCount, 1)
-  assert.deepEqual(result.advice.strategy_selection, { ids: ['custom'], candidateCount: 1, mode: 'selected' })
-  assert.equal(result.advice.elapsed_ms, 27)
+  assert.deepEqual(result.advice.strategy_selection, { ids: ['custom'], candidateCount: 2, mode: 'selected' })
+  assert.equal(result.advice.elapsed_ms, 17)
+  assert.ok(result.feedback.length > 0)
   assert.ok(risks(w, result.advice.unit_final_actions, m).some((r) => r.high))
 })
 

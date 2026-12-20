@@ -631,14 +631,11 @@ local function inspect()
             end
 
             if curPlot and buildOp then
-                local rIdx = curPlot.GetResourceType and curPlot:GetResourceType() or -1
-                local rRow = (rIdx >= 0 and GameInfo.Resources) and GameInfo.Resources[rIdx] or nil
-                local preferredImp = rRow and resToImp[rRow.ResourceType] or nil
                 local orderedImps = {}
-                if preferredImp then table.insert(orderedImps, preferredImp) end
                 for _, impType in ipairs(coreImps) do
-                    if impType ~= preferredImp then table.insert(orderedImps, impType) end
+                    table.insert(orderedImps, impType)
                 end
+                table.sort(orderedImps)
                 for _, impType in ipairs(orderedImps) do
                     if not canHereSeen[impType] then
                         local impRow = GameInfo.Improvements and GameInfo.Improvements[impType]
@@ -838,9 +835,6 @@ local function inspect()
                             end
                             if #validTiles > 0 then
                                 table.sort(validTiles, function(a, b)
-                                    local aa = a.adj or -999
-                                    local ba = b.adj or -999
-                                    if aa ~= ba then return aa > ba end
                                     if a.dist ~= b.dist then return a.dist < b.dist end
                                     if a.x ~= b.x then return a.x < b.x end
                                     return a.y < b.y

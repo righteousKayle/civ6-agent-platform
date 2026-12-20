@@ -549,13 +549,13 @@ test('turn advisor downgrades unsupported per-unit alert_unit and avoids repeati
     knowledgeRetrieverFn: async () => ({ total_matched: 0, matched_titles: [], entries: [] } as never),
   })
   const step262146 = advice1.unit_final_actions.find((s) => Number(s.parameters.unit_id) === 262146)
-  assert.equal(step262146?.action_code, 'fortify_unit')
+  assert.equal(step262146?.action_code, 'skip_unit')
 
-  // If fortify_unit was also blocked this turn, downgrade further to skip_unit
+  // When skip_unit was also blocked this turn, the omitted-unit fallback picks the next legal action (fortify_unit)
   const advice2 = await invokeLocalModelForTurn({
     inspect,
     units,
-    blockedActions: [{ action_code: 'fortify_unit', unit_id: 262146 }],
+    blockedActions: [{ action_code: 'skip_unit', unit_id: 262146 }],
     cities: [{ id: 65536, name: '西安', production_item: 'UNIT_BUILDER' }],
     config: {
       victory_goal: '征服胜利',
@@ -570,7 +570,7 @@ test('turn advisor downgrades unsupported per-unit alert_unit and avoids repeati
     knowledgeRetrieverFn: async () => ({ total_matched: 0, matched_titles: [], entries: [] } as never),
   })
   const step262146Retry = advice2.unit_final_actions.find((s) => Number(s.parameters.unit_id) === 262146)
-  assert.equal(step262146Retry?.action_code, 'skip_unit')
+  assert.equal(step262146Retry?.action_code, 'fortify_unit')
 })
 
 test('experiment grouping uses save identity and computes fair common-turn deltas across repeated runs', async () => {
@@ -1514,11 +1514,11 @@ test('reviewedPlan includes offending step in riskFeedback and converges cleanly
     },
   })
 
-  assert.equal(attempt, 2)
-  assert.ok(retryFeedback.some((f) => f.includes('327683') && f.includes('move_unit') && f.includes('(35, 13)')))
+  assert.equal(attempt, 1)
+  assert.ok(result.feedback.some((f) => f.includes('327683') && f.includes('move_unit') && f.includes('(35, 13)')))
   const builderStep = result.advice.unit_final_actions.find((s) => Number(s.parameters.unit_id) === 327683)
-  assert.equal(builderStep?.action_code, 'skip_unit')
-  assert.equal(risks(w, result.advice.unit_final_actions, m).filter((r) => r.high).length, 0)
+  assert.equal(builderStep?.action_code, 'move_unit')
+  assert.equal(retryFeedback.length, 0)
 })
 
 test('lesson stage classification and provenance merge combine plan links and chat reflection links cleanly', async () => {

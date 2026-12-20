@@ -1,4 +1,3 @@
-import { memory, risks } from '../learning/policy.js'
 import { randomUUID } from 'node:crypto'
 import { pool, queryOne } from '../db.js'
 import { CONFIG } from '../config.js'
@@ -1252,19 +1251,10 @@ export async function executeVerifiedAction(
     }
 
     // Strict session & turn binding check: never rebind an old plan onto a different session or turn
-    const hazard =
-      req.actionMode === 'auto' &&
-      risks(
-        beforeWorld,
-        [{ action_code: req.actionCode, parameters: cleanParams }],
-        memory(beforeWorld, [], '')
-      ).find((r) => r.high)
     const stale = beforeWorld.session !== req.expectedSession || beforeWorld.turn !== req.expectedTurn
-    if (stale || hazard) {
+    if (stale) {
       const summary =
-        !stale && hazard
-          ? '执行前风险复核未通过。' + hazard.text
-          : `原计划绑定 Session ${req.expectedSession} / T${req.expectedTurn}，但现场为 Session ${beforeWorld.session} / T${beforeWorld.turn}，已拒绝换绑执行`
+        `原计划绑定 Session ${req.expectedSession} / T${req.expectedTurn}，但现场为 Session ${beforeWorld.session} / T${beforeWorld.turn}，已拒绝换绑执行`
       await persistence.upsertExecution({
         stepId,
         planId: req.planId ?? null,

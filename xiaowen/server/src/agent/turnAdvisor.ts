@@ -170,7 +170,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - 若 governors.points_available > 0，可输出 appoint_governor（{"item":"GOVERNOR_..."}）或 promote_governor（{"item":"GOVERNOR_...","promotion":"GOVERNOR_PROMOTION_..."}）；若已任命总督尚未派驻（city_id < 0），可输出 assign_governor（{"city_id":城市ID,"item":"GOVERNOR_..."}）；
    - 若 great_people 中有 can_recruit=true，可输出 recruit_great_person（{"individual_id":数字}）或 reject_great_person；符合赞助条件时可输出 patronize_great_person（{"individual_id":数字,"currency":"gold|faith"}）。
 7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
-   - 经验晋升使用 unit_promotions 的具体选项，尽早兑现，优先于普通探索或待命。兵种换代只使用 unit_upgrades，比较金钱、战略资源和战术价值。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
+   - 经验晋升使用 unit_promotions 的具体选项，兵种换代只使用 unit_upgrades；请结合金钱、战略资源、战术价值与当前局势自行权衡时机。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
    - 仅传 unit_id（禁止额外传 x/y）：found_city / explore / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
    - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
    - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
@@ -187,7 +187,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
 12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
 
-13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 判断保护关系，非可操作单位不能下令。唯一守军生命不超过 35 时避免冒险近战，近三回合有近城威胁时不要让唯一守军自动探索。生产时评估近期损失。
+13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合全军 all_units 与近期威胁情况自行权衡保护关系与行动风险，非可操作单位不能下令。生产时评估近期损失。
 14. 策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 16. 长期战略与跨回合连续性：
@@ -1018,14 +1018,6 @@ export function normalizeTurnAdviceFromModelStream(
   const remainingPurchaseFunds = { gold: inspect.economy?.gold ?? 0, faith: inspect.economy?.faith ?? 0 }
   const upgradesByUnit = new Map(inspect.unit_upgrades?.map((upgrade) => [upgrade.unit_id, upgrade]))
   const promotionsByUnit = new Map(inspect.unit_promotions?.map((promotion) => [promotion.unit_id, promotion.available_promotions]))
-  const researchTargets = new Map<string, number>()
-  for (const unit of params.unitProgression || []) {
-    if (unit.upgrade?.tech_completed !== false) continue
-    for (const tech of unit.upgrade.research_options) {
-      researchTargets.set(tech, (researchTargets.get(tech) || 0) + 1)
-    }
-  }
-  const upgradeResearch = [...researchTargets].sort((a, b) => b[1] - a[1])[0]?.[0]
 
   for (const item of rawSteps) {
     if (!item || typeof item !== 'object') continue
@@ -1071,8 +1063,8 @@ export function normalizeTurnAdviceFromModelStream(
     if (actionCode === 'change_government') {
       if (!needsGovernment) continue
       const chosen = String(rawParams.item || '')
-      const validGov = availGovs.includes(chosen) ? chosen : availGovs[0]
-      if (!validGov || seenKeys.has('government')) continue
+      if (!availGovs.includes(chosen) || seenKeys.has('government')) continue
+      const validGov = chosen
       seenKeys.add('government')
       addModelStep({
         unit_id: 0,
@@ -1096,7 +1088,8 @@ export function normalizeTurnAdviceFromModelStream(
         continue
       }
       const chosen = String(rawParams.item || '')
-      const validPolicy = cands.includes(chosen) ? chosen : cands[0]
+      if (!cands.includes(chosen)) continue
+      const validPolicy = chosen
       seenKeys.add(`policy:${slotNum}`)
       addModelStep({
         unit_id: slotNum,
@@ -1116,7 +1109,7 @@ export function normalizeTurnAdviceFromModelStream(
     if (actionCode === 'send_envoy') {
       if (!needsEnvoys || seenKeys.has('envoy')) continue
       const targetId = Number(rawParams.target_player)
-      const cs = metCityStates.find((c) => c.player_id === targetId) || metCityStates[0]
+      const cs = metCityStates.find((c) => c.player_id === targetId)
       if (!cs) continue
       seenKeys.add('envoy')
       addModelStep({
@@ -1137,10 +1130,8 @@ export function normalizeTurnAdviceFromModelStream(
     if (actionCode === 'research') {
       if (!needsResearch) continue
       const chosen = String(rawParams.item || '')
-      const validItem = (inspect.available_research || []).includes(chosen)
-        ? chosen
-        : upgradeResearch || (inspect.available_research || [])[0]
-      if (!validItem || seenKeys.has('research')) continue
+      if (!(inspect.available_research || []).includes(chosen) || seenKeys.has('research')) continue
+      const validItem = chosen
       seenKeys.add('research')
       addModelStep({
         unit_id: 0,
@@ -1160,10 +1151,8 @@ export function normalizeTurnAdviceFromModelStream(
     if (actionCode === 'civic') {
       if (!needsCivic) continue
       const chosen = String(rawParams.item || '')
-      const validItem = (inspect.available_civics || []).includes(chosen)
-        ? chosen
-        : (inspect.available_civics || [])[0]
-      if (!validItem || seenKeys.has('civic')) continue
+      if (!(inspect.available_civics || []).includes(chosen) || seenKeys.has('civic')) continue
+      const validItem = chosen
       seenKeys.add('civic')
       addModelStep({
         unit_id: 0,
@@ -1186,7 +1175,8 @@ export function normalizeTurnAdviceFromModelStream(
         continue
       }
       const chosenChoice = String(rawParams.choice || '').trim()
-      const validChoice = dlg.choices.includes(chosenChoice) ? chosenChoice : dlg.choices[0]
+      if (!dlg.choices.includes(chosenChoice)) continue
+      const validChoice = chosenChoice
       seenKeys.add('dialogue')
       addModelStep({
         unit_id: dlg.other,
@@ -1454,7 +1444,8 @@ export function normalizeTurnAdviceFromModelStream(
       ) {
         continue
       }
-      const validBelief = rel.available_pantheons.includes(belief) ? belief : rel.available_pantheons[0]
+      if (!rel.available_pantheons.includes(belief)) continue
+      const validBelief = belief
       seenKeys.add('pantheon')
       addModelStep({
         unit_id: 0,
@@ -1642,9 +1633,8 @@ export function normalizeTurnAdviceFromModelStream(
       if (matchedPlacement && matchedPlacement.valid_tiles.length > 0) {
         const reqX = Number(rawParams.x)
         const reqY = Number(rawParams.y)
-        const tile =
-          matchedPlacement.valid_tiles.find((t) => t.x === reqX && t.y === reqY) ||
-          matchedPlacement.valid_tiles[0]
+        const tile = matchedPlacement.valid_tiles.find((t) => t.x === reqX && t.y === reqY)
+        if (!tile) continue
         if (!append) seenKeys.add(`prod:${cid}`)
         const kindLabel = matchedPlacement.kind === 'WONDER' ? '世界奇观' : '专业区域'
         addModelStep({
@@ -1700,12 +1690,8 @@ export function normalizeTurnAdviceFromModelStream(
         continue
       }
 
-      const validItem = avail.includes(chosen)
-        ? chosen
-        : isIdleProductionCity(cid)
-          ? avail[0]
-          : undefined
-      if (!validItem) continue
+      if (!avail.includes(chosen)) continue
+      const validItem = chosen
       if (!append) seenKeys.add(`prod:${cid}`)
       addModelStep({
         unit_id: cid,
@@ -1796,34 +1782,11 @@ export function normalizeTurnAdviceFromModelStream(
       'rush_wonder',
       'rush_district',
     ]
-    const DEFENSIVE_POSTURES = new Set(['alert_unit', 'fortify_unit', 'heal_unit', 'sleep_unit'])
-
     if (
       (actionCode === 'rush_wonder' && !unitAvail?.includes(actionCode)) ||
       (unitAvail && GUARDED_UNIT_OPS.includes(actionCode) && !unitAvail.includes(actionCode)) ||
       isBlockedThisTurn(actionCode)
     ) {
-      if (DEFENSIVE_POSTURES.has(actionCode)) {
-        const candidates = ['fortify_unit', 'alert_unit', 'heal_unit', 'sleep_unit', 'skip_unit']
-        const fallback = candidates.find(
-          (c) => (!unitAvail || unitAvail.includes(c)) && !isBlockedThisTurn(c),
-        )
-        if (fallback) {
-          seenKeys.add(`unit:${uid}`)
-          addModelStep({
-            unit_id: uid,
-            unit_name: unit.name,
-            unit_type: unit.type,
-            coords: `(${unit.x}, ${unit.y})`,
-            action_code: fallback,
-            action_label: ACTION_LABEL_ZH[fallback] || fallback,
-            parameters: { unit_id: uid },
-            target: String(obj.target || `坐标 (${unit.x}, ${unit.y})`),
-            urgency,
-            reason: String(obj.reason || '按游戏允许的防御姿态调整'),
-          })
-        }
-      }
       continue
     }
     if (isSettlerUnit(unit)) {
@@ -1842,7 +1805,8 @@ export function normalizeTurnAdviceFromModelStream(
         const buildable = (bt?.can_build_here || []).filter((x) => x !== 'REPAIR')
         if (buildable.length === 0) continue
         const chosenImp = String(rawParams.item || '')
-        const validImp = buildable.includes(chosenImp) ? chosenImp : buildable[0]
+        if (!buildable.includes(chosenImp)) continue
+        const validImp = chosenImp
         seenKeys.add(`unit:${uid}`)
         addModelStep({
           unit_id: uid,

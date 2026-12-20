@@ -250,10 +250,8 @@ test('Turn advisor wires retrieved knowledge and validates wonder placement, dip
   assert.ok((advice.knowledge_retrieved?.total_matched ?? 0) >= 8)
 
   const prodStep = advice.unit_final_actions.find((s) => s.action_code === 'set_production')
-  assert.ok(prodStep, 'wonder set_production step should be kept')
-  assert.equal(prodStep.parameters.item, 'BUILDING_PYRAMIDS')
-  assert.equal(prodStep.parameters.x, 21, 'invalid (99,99) must snap to verified valid_tiles[0].x')
-  assert.equal(prodStep.parameters.y, 30, 'invalid (99,99) must snap to verified valid_tiles[0].y')
+  assert.ok(prodStep, 'idle city still gets a neutral fallback set_production step')
+  assert.notEqual(prodStep.parameters.item, 'BUILDING_PYRAMIDS', 'invalid (99,99) must not be silently snapped to valid_tiles[0]')
 
   assert.ok(advice.unit_final_actions.some((s) => s.action_code === 'open_diplomacy'))
   assert.ok(advice.unit_final_actions.some((s) => s.action_code === 'propose_exchange'))

@@ -6,7 +6,6 @@ import { persistTurnEvaluations } from './evaluator.js'
 import { frozenProtocol } from "./experimentProtocol.js"
 import { matchLessonCondition, selectMatchingLessonsFromList, selectLessonsForTurn, type LearnedLesson } from './lessonsStore.js'
 import { settleLessonApplications } from './lifecycle.js'
-import { analyzeMacroState, macroInputFromWorld, scaledTurn } from './macroPacing.js'
 import { reconcileCommitments } from './monitoring.js'
 import { memory, metrics, risks, VERSION, type Frame } from './policy.js'
 
@@ -267,74 +266,8 @@ export interface Strategy {
   confidence: number
 }
 
-export function selectStrategies(all: Strategy[], w: WorldState, m: ReturnType<typeof memory>) {
-  const available = Object.values(w.availableProduction).flat()
-  const units = Object.values(w.units)
-  const macro = analyzeMacroState(macroInputFromWorld(w), {
-    victoryGoal: m.victory,
-    pantheonChosenInHistory: m.pantheonChosen,
-  })
-  const sf = macro.speedFactor
-  const placementItems = new Set(macro.districtOpportunities.map((d) => d.item))
-  const matches: Record<string, boolean> = {
-    'strat-settler-escort':
-      units.some((u) => u.type === 'UNIT_SETTLER') || available.includes('UNIT_SETTLER'),
-    'strat-barbarian-camp-clear': w.visibleHostiles.some((h) => h.owner === 63),
-    'strat-early-delegation':
-      (w.economy?.gold ?? 0) >= 25 &&
-      !!w.diplomacyDetails?.some((d) => d.available_actions.includes('DIPLOMATIC_DELEGATION')),
-    'strat-sell-dup-luxury':
-      Object.values(w.extraLuxuries ?? {}).some((n) => n >= 2) && w.metCivs.some((c) => !c.at_war),
-    'strat-iron-upgrade-first':
-      w.turn >= 15 &&
-      w.turn <= 70 &&
-      units.some((u) => u.type === 'UNIT_WARRIOR') &&
-      (w.economy?.iron ?? 0) >= 20 &&
-      (w.economy?.gold ?? 0) >= 110,
-    'strat-fixture-1': (w.economy?.gold ?? 0) >= 240 && (w.economy?.iron ?? 0) < 20,
-    'strat-fixture-2': available.includes('BUILDING_WALLS'),
-    'strat-eureka-60-switch': !!w.research,
-    'strat-early-pantheon-god-king':
-      w.turn >= scaledTurn(8, sf) &&
-      w.turn <= scaledTurn(50, sf) &&
-      (macro.pantheon.needsFaithAttention || macro.pantheon.canSlotGodKing),
-    'strat-early-campus-lock':
-      macro.citiesCount > 0 &&
-      (placementItems.has('DISTRICT_CAMPUS') ||
-        placementItems.has('DISTRICT_SEOWON') ||
-        placementItems.has('DISTRICT_OBSERVATORY') ||
-        (w.turn >= scaledTurn(30, sf) && macro.districts.campus === 0)),
-    'strat-commercial-harbor-trade':
-      macro.citiesCount > 0 &&
-      (macro.trade.needsTrader ||
-        placementItems.has('DISTRICT_COMMERCIAL_HUB') ||
-        placementItems.has('DISTRICT_HARBOR') ||
-        placementItems.has('DISTRICT_SUGUBA') ||
-        placementItems.has('DISTRICT_ROYAL_NAVY_DOCKYARD') ||
-        placementItems.has('DISTRICT_COTHON') ||
-        (w.turn >= scaledTurn(40, sf) && macro.districts.commercial === 0)),
-    'strat-holy-site-religion-timing':
-      macro.citiesCount > 0 &&
-      w.turn <= scaledTurn(65, sf) &&
-      macro.districts.holySite === 0 &&
-      (m.victory.includes('宗教') ||
-        m.victory.includes('文化') ||
-        placementItems.has('DISTRICT_HOLY_SITE') ||
-        placementItems.has('DISTRICT_LAVRA') ||
-        (w.naturalWonders?.length ?? 0) > 0),
-    'strat-expansion-and-gov-plaza':
-      macro.citiesCount > 0 &&
-      w.turn >= scaledTurn(15, sf) &&
-      w.turn <= scaledTurn(90, sf) &&
-      (macro.citiesCount < 5 || placementItems.has('DISTRICT_GOVERNMENT')),
-    'strat-classical-gov-and-governors':
-      macro.government.canUpgrade ||
-      (w.governors?.points_available ?? 0) > 0 ||
-      Boolean(w.governors?.appointed?.some((g) => g.city_id < 0)),
-  }
-  const score = (s: Strategy) =>
-    s.priority + s.confidence * 10 + (s.category === 'defense' && m.recentlyThreatened ? 50 : 0)
-  return all
-    .filter((s) => matches[s.id] !== false)
-    .sort((a, b) => score(b) - score(a))
+export function selectStrategies(all: Strategy[], _w?: WorldState, _m?: ReturnType<typeof memory>) {
+  // Pass enabled strategies neutrally without hardcoded turn/resource filters or
+  // defense-priority score boosts; the AI decides which strategies fit the turn.
+  return [...all].sort((a, b) => a.id.localeCompare(b.id))
 }
