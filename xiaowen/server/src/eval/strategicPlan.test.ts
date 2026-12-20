@@ -1094,6 +1094,7 @@ test('an ordinary delegation response uses a narrow prompt and validates the mod
   const input = adaptiveInput(makeWorld({ units: {}, dialogue: { id: 2, other: 1, serial: 3,
     type: 'DIPLOMATIC_DELEGATION', phase: 'NONE', choices: ['WELCOME', 'REFUSE', 'EXIT'] }, active: false }))
   const result = await invokeLocalModelForTurn({ ...input, completionFn: async request => {
+    assert.match(request.messages[0].content, /"action_code":"respond_to_dialogue"/)
     const prompt = JSON.parse(request.messages[1].content)
     assert.equal(prompt.dialogue.type, 'DIPLOMATIC_DELEGATION')
     assert.equal(prompt.all_units, undefined)
@@ -1101,6 +1102,14 @@ test('an ordinary delegation response uses a narrow prompt and validates the mod
     return { content: '{"steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":2,"statement_serial":3,"choice":"WELCOME"}}]}', reasoning: '', elapsed_ms: 1 }
   } })
   assert.deepEqual(result.unit_final_actions.map(s => s.action_code), ['respond_to_dialogue'])
+
+  const aliased = await invokeLocalModelForTurn({ ...input, completionFn: async () => ({
+    content: '{"steps":[{"respond_to_dialogue":{"dialogue_id":2,"statement_serial":3,"choice":"WELCOME"}}]}',
+    reasoning: '',
+    elapsed_ms: 1,
+  }) })
+  assert.deepEqual(aliased.unit_final_actions.map(s => s.action_code), ['respond_to_dialogue'])
+  assert.equal(aliased.unit_final_actions[0].parameters.choice, 'WELCOME')
 })
 
 test('token limit normalization enforces 16k output headroom and describeModelRequest reflects exact sent limits', async () => {

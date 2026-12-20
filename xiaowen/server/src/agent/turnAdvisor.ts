@@ -768,7 +768,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   // Keep stable/rarely-changing context before per-turn state to maximize KV-cache prefix hits,
   // and serialize compactly to avoid wasting prefill/context tokens on indentation whitespace.
   const systemPrompt = simpleContact
-    ? '你是文明VI外交助手。仅根据真实弹窗、玩家外交约束和长期战略，选择一个合法回复。输出单个 JSON 对象，含 thought_process、turn_summary、steps。steps 仅含 respond_to_dialogue，parameters 必须填写 dialogue_id、statement_serial、choice。不要规划与弹窗无关的游戏动作。'
+    ? '你是文明VI外交助手。仅根据真实弹窗、玩家外交约束和长期战略，选择一个合法回复。只输出单个 JSON 对象，格式示例：{"thought_process":"...","turn_summary":"...","steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME"}}]}。steps 仅含 1 项且 action_code 必须为 "respond_to_dialogue"，parameters 必须填写 dialogue_id、statement_serial、choice（choice 必须来自 dialogue.choices）。不要规划与弹窗无关的游戏动作。'
     : tier
     ? TURN_SYSTEM_PROMPT + '\n自适应思考：根据 planning_focus 控制分析范围。直接展开的小型策略候选集仍需逐条核对触发与放弃条件。合并互不依赖的合法步骤；确需刷新后续状态时才分段，明确后续目标。若有 unconfirmed_steps，应以最新实机状态判断先前动作是否已生效，避免重复提交。使用 leader_plan.reserve_last_charge 的最后劳力时，在该步 reason 中说明眼前改良的实际收益、可建奇观情况及保留劳力的取舍。'
     : TURN_SYSTEM_PROMPT
@@ -1037,12 +1037,21 @@ export function normalizeTurnAdviceFromModelStream(
   for (const item of rawSteps) {
     if (!item || typeof item !== 'object') continue
     const obj = item as Record<string, unknown>
-    const actionCode = String(obj.action_code || '').trim()
-    if (!actionCode) continue
-    const rawParams =
+    let actionCode = String(obj.action_code || '').trim()
+    let rawParams =
       obj.parameters && typeof obj.parameters === 'object'
         ? { ...(obj.parameters as Record<string, unknown>) }
         : {}
+    if (!actionCode && inspect.dialogue?.choices?.length) {
+      const alias = String(obj.action || obj.kind || obj.type || '').trim()
+      if (alias === 'respond_to_dialogue') {
+        actionCode = 'respond_to_dialogue'
+      } else if (obj.respond_to_dialogue && typeof obj.respond_to_dialogue === 'object') {
+        actionCode = 'respond_to_dialogue'
+        rawParams = { ...(obj.respond_to_dialogue as Record<string, unknown>) }
+      }
+    }
+    if (!actionCode) continue
     const urgencyRaw = String(obj.urgency || 'medium')
     const urgency = (['critical', 'high', 'medium', 'low'].includes(urgencyRaw)
       ? urgencyRaw
