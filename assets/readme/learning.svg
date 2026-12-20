@@ -3,17 +3,17 @@
 <rect width="1200" height="435" rx="20" fill="#0d192b"/>
 <defs><path id="tip" d="M-9-7 0 0-9 7" stroke-linejoin="round" stroke-linecap="round" fill="none"/></defs>
 <rect x="30" y="202" width="248" height="96" rx="14" stroke="#86c1ff" stroke-opacity=".7" fill="#86c1ff" fill-opacity=".08"/>
-<text x="154" y="246" font-size="24" fill="#86c1ff" font-weight="700">自动复盘</text>
-<text x="154" y="279" font-size="19" fill="#d2e1f5" font-weight="400">低分回合与事故</text>
+<text x="154" y="246" font-size="23" fill="#86c1ff" font-weight="700">自动复盘与阶段审计</text>
+<text x="154" y="279" font-size="18" fill="#d2e1f5" font-weight="400">低分、事故与 GEPA 演化</text>
 <rect x="30" y="42" width="248" height="96" rx="14" stroke="#86c1ff" stroke-opacity=".7" fill="#86c1ff" fill-opacity=".08"/>
-<text x="154" y="86" font-size="24" fill="#86c1ff" font-weight="700">玩家纠偏与阶段审计</text>
-<text x="154" y="119" font-size="19" fill="#d2e1f5" font-weight="400">提炼为通用条件</text>
+<text x="154" y="86" font-size="24" fill="#86c1ff" font-weight="700">玩家纠偏反馈</text>
+<text x="154" y="119" font-size="19" fill="#d2e1f5" font-weight="400">去坐标提炼为通用条件</text>
 <rect x="341" y="202" width="248" height="96" rx="14" stroke="#86c1ff" stroke-opacity=".7" fill="#86c1ff" fill-opacity=".08"/>
-<text x="465" y="246" font-size="24" fill="#86c1ff" font-weight="700">离线盲评</text>
-<text x="465" y="279" font-size="19" fill="#d2e1f5" font-weight="400">对比历史基准方案</text>
+<text x="465" y="246" font-size="24" fill="#86c1ff" font-weight="700">双盲离线门禁</text>
+<text x="465" y="279" font-size="19" fill="#d2e1f5" font-weight="400">独立开局正反顺序对比</text>
 <rect x="653" y="202" width="248" height="96" rx="14" stroke="#44e7c2" stroke-opacity=".7" fill="#44e7c2" fill-opacity=".08"/>
-<text x="777" y="246" font-size="24" fill="#44e7c2" font-weight="700">实机试用</text>
-<text x="777" y="279" font-size="19" fill="#d2e1f5" font-weight="400">跟踪被引用后的效果</text>
+<text x="777" y="246" font-size="24" fill="#44e7c2" font-weight="700">实机试用与对照</text>
+<text x="777" y="279" font-size="19" fill="#d2e1f5" font-weight="400">分窗口记录与同档 A/B</text>
 <rect x="922" y="42" width="248" height="96" rx="14" stroke="#44e7c2" stroke-opacity=".7" fill="#44e7c2" fill-opacity=".08"/>
 <text x="1046" y="86" font-size="24" fill="#44e7c2" font-weight="700">正式生效</text>
 <text x="1046" y="119" font-size="19" fill="#d2e1f5" font-weight="400">后续回合按需匹配</text>
@@ -26,9 +26,9 @@
 <g stroke="#44e7c2" stroke-width="2.6" fill="none"><path d="M278 90H777V194"/><use href="#tip" transform="translate(777 194) rotate(90)"/></g>
 <text x="493" y="75" font-size="20" fill="#44e7c2" font-weight="400">可直接进入试用</text>
 <g stroke="#44e7c2" stroke-width="2.6" fill="none"><path d="M901 250H1046V146"/><use href="#tip" transform="translate(1046 146) rotate(-90)"/></g>
-<text x="981" y="233" font-size="20" fill="#44e7c2" font-weight="400">达标</text>
+<text x="975" y="233" font-size="19" fill="#44e7c2" font-weight="400">对照达标</text>
 <g stroke="#ffb988" stroke-width="2.6" fill="none"><path d="M777 298V350H914"/><use href="#tip" transform="translate(914 350) rotate(0)"/></g>
-<text x="849" y="335" font-size="19" fill="#ffb988" font-weight="400">退步</text>
+<text x="849" y="335" font-size="19" fill="#ffb988" font-weight="400">对照退步</text>
 <g stroke="#ffb988" stroke-width="2.6" fill="none"><path d="M465 298V350H777"/><use href="#tip" transform="translate(777 350) rotate(0)"/></g>
 <text x="608" y="333" font-size="20" fill="#ffb988" font-weight="400">盲评失败</text>
 </svg>

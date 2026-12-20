@@ -4,7 +4,7 @@
 
 **An open-source AI agent platform for Civilization VI (Civ 6).** The Civilization VI mod and MCP server connect local models or hosted APIs to live single-player games. Use the built-in agent Xiaowen to plan turns, redirect moves in the web console, verify what happened in-game, and test lessons before reusing them across matches.
 
-**9 MCP tools · 50 native actions · 1,488 game code mappings · Cross-match learning**
+**9 MCP tools · 54 native actions · 1,488 game code mappings · Cross-match learning**
 
 The repository includes a [game code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json) and [example strategies](./fixtures/strategies). [Import the encyclopedia from your game files](#import-game-data-and-build-a-lesson-library). As you play, the platform records turns, reviews decisions and tests lessons for future matches.
 
@@ -18,7 +18,7 @@ The repository includes a [game code catalog](./xiaowen/server/src/domain/civ6Ca
 | --- | --- |
 | [Game · Mod](./mod/Civ6AdvisorProbe) | Civ6AdvisorProbe v5 records events, snapshots and save identity on Windows. FireTuner handles live inspection and game actions. |
 | [Bridge · MCP](./civ6_advisor/mcp) | The [collector](./civ6_advisor/collector) tails `Lua.log` over SSH. The [state layer](./civ6_advisor/state) caches events in SQLite and detects sequence gaps. External clients connect over Streamable HTTP. |
-| [Agent · Xiaowen](./xiaowen/server/src/agentGraph.ts) | LangGraph observes the game, plans a turn and handles approval or automatic play. The [executor](./xiaowen/server/src/execution/executor.ts) binds writes to a session, turn and request ID, checks prerequisites and reads back the result. |
+| [Agent · Xiaowen](./xiaowen/server/src/agentGraph.ts) | LangGraph observes the game, plans turns with adaptive thinking budgets and on-demand read-only [spatial query tools](./xiaowen/server/src/domain/spatialTools.ts), and handles approval or automatic play. The [executor](./xiaowen/server/src/execution/executor.ts) binds writes to a session, turn and request ID, runs preflight checks and reads back results without silently rewriting decisions. |
 | [Console](./xiaowen/web/src) and [evaluation](./xiaowen/server/src/learning) | React uses REST and SSE for the map, live progress and execution records. PostgreSQL stores strategies, lessons, scores and replay comparisons. |
 
 [Bring your own agent](#standalone-mcp-server) · [Run the full platform](#full-console) · [Deployment and ports](./docs/architecture.md)
@@ -29,13 +29,13 @@ The repository includes a [game code catalog](./xiaowen/server/src/domain/civ6Ca
 
 ### How a strategy reaches the model
 
-An early Campus rule can require Writing and a valid tile, with an immediate threat as a reason to pause. The model sees IDs, titles and triggers first, then requests the relevant full rules. Selection falls back to priority order on failure. Toggle, import or export strategies in the console. [Examples](./fixtures/strategies) · [Selection code](./xiaowen/server/src/agent/strategySelection.ts)
+An early Campus rule can require Writing and a valid tile, with an immediate threat as a reason to pause. All enabled strategies for the match ruleset are passed directly to the turn planning model with their triggers and steps, and the platform records which strategy IDs the model cites. Toggle, import or export strategies in the console. [Examples](./fixtures/strategies) · [Selection code](./xiaowen/server/src/agent/strategySelection.ts)
 
 [![Active strategy rules for early expansion and Campus placement](./assets/readme/gallery/strategies.en.webp)](./assets/readme/strategies.png)
 
 ### How a lesson reaches the next match
 
-![Candidate lessons enter trials through blind reviews or direct feedback, then graduate or retire based on outcomes](./assets/readme/learning.en.svg)
+![Auto-reflections and stage audits pass dual-order blind reviews before trials; player feedback enters trials directly, and frozen A/B controls decide promotion or retirement](./assets/readme/learning.en.svg)
 
 #### Player feedback in the Agent chat
 
@@ -47,10 +47,10 @@ Use **提问信息** (Ask) to discuss a choice without rerunning the plan. Use *
 
 #### How lessons are evaluated
 
-1. **Retrieve and cite.** Defaults allow up to 20 strategies and 20 lessons per turn. The platform tracks offered and cited lessons separately. An application counts when the model cites an offered ID and the associated plan passes validation.
-2. **Score and reflect.** Score execution, tactics, economy and pacing. Revisit delayed outcomes at T+5 and T+15. Low scores and incidents trigger reflection. A pacing review runs every 15 turns at standard speed. Player corrections are generalized by removing coordinates and unit IDs.
-3. **Test offline.** Replay historical positions with a candidate lesson and compare anonymized plans in shuffled order. A pass requires improvement on a problem case, no new high risks, no parse failures and no regressions on reference cases. Insufficient evidence leaves a candidate pending. Player feedback and pacing reviews can enter trials directly.
-4. **Validate in play.** Promotion requires at least three settled applications, two improvements, at most one regression and confidence of at least 0.65. Two regressions or confidence below 0.35 retire a trial lesson. Users can lock or disable lessons. [Blind review](./xiaowen/server/src/learning/autoGate.ts) · [Lifecycle rules](./xiaowen/server/src/learning/lifecycle.ts)
+1. **Retrieve and cite.** All enabled strategies are provided directly to the turn planner, while defaults allow up to 20 matched lessons per turn (`XIAOWEN_TURN_LESSON_LIMIT`). The platform tracks offered and cited lessons separately. An application counts when the model cites an offered ID and the associated plan passes validation.
+2. **Score and reflect.** Score six dimensions — execution, tactical safety, economy, city management, opportunity cost and strategic pacing — and revisit delayed outcomes at T+1, T+5 and T+15. Low scores and incidents trigger reflection, and a macro pacing audit runs every 15 turns at standard speed. Player corrections are generalized by removing coordinates and unit IDs.
+3. **Test offline.** Auto-reflection, stage macro pacing audits and GEPA multi-variant candidates all enter as isolated candidates. Replay historical positions from independent openings with a candidate lesson and run a dual-order blind comparison (swapping A/B order to eliminate position bias). A pass requires improvement on a problem case, no new high risks, no parse failures and no regressions on reference cases; insufficient evidence leaves a candidate pending. Player feedback can enter trials directly.
+4. **Validate in play.** Normal matches record factual multi-window evidence (`T+1/T+5/T+15`) for confirmed cited actions without auto-promoting. Promotion and retirement are decided by frozen same-save A/B controlled experiments on held-out saves: at least three independent saves improved with zero regressions promotes a lesson to active, while two or more independent saves regressed retire it and record counter-examples. Users can lock, disable, roll back along version lineage or trigger GEPA candidate evolution. [Blind review](./xiaowen/server/src/learning/autoGate.ts) · [Controlled experiments](./xiaowen/server/src/learning/experimentProtocol.ts) · [Learning guide](./docs/xiaowen-learning.md)
 
 [![Lesson counts and the conditions and outcomes of a builder lesson](./assets/readme/gallery/lessons.en.webp)](./assets/readme/lessons.png)
 
@@ -96,10 +96,10 @@ The platform combines **rules, live state and evidence**. For a Campus, the ency
 | --- | --- |
 | [Code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json) | **1,488** distinct codes in the repository. **144** unit names with categories and **1,344** other codes mapped to Chinese names. |
 | [Knowledge extractor](./civ6_advisor/knowledge) | Imports rules and translations from your game’s SQLite databases and XML files. The console groups these and the project’s guides into **11 topics**. |
-| [Game probe](./civ6_advisor/actions/inspect.lua) | Cities, production, research, civics, policies, governments, trade, economy, diplomacy, city-states, governors, Great People, religion, eras, available unit actions, builder tasks and turn blockers. |
-| [Map probe](./civ6_advisor/actions/map.lua) | Hex coordinates, exploration, visibility, terrain, rivers, borders, resources, improvements, cities and visible units. |
-| [9 tools](./civ6_advisor/mcp/tools.py) and [50 actions](./civ6_advisor/actions/catalog.py) | Snapshots, event polling, live inspection and action calls. Action families cover **25** unit, **18** player, **4** diplomacy and **3** city actions. |
-| Match records | Connect a live match to record resources, actions, timing, token usage and selected strategies in PostgreSQL. Review individual turns or compare repeated runs from a save. |
+| [Game probe](./civ6_advisor/actions/inspect.lua) | Cities (housing, amenities, power, siege, loyalty, tile purchase/swap, citizen locking), production queues, research, civics, policies, governments, trade yields and duration, economy, diplomacy, city-states, governors, Great People, religion, eras, available unit actions, builder tasks and turn blockers. |
+| [Map probe](./civ6_advisor/actions/map.lua) & [spatial tools](./xiaowen/server/src/domain/spatialTools.ts) | Hex coordinates, exploration frontiers, visibility, terrain, rivers, natural wonders, borders, resources, improvements, cities and visible units, plus on-demand pathfinding, region inspection, tile search and city-site preview tools. |
+| [9 tools](./civ6_advisor/mcp/tools.py) and [54 actions](./civ6_advisor/actions/catalog.py) | Snapshots, event polling, live inspection and action calls. Action families cover **26** unit, **18** player, **4** diplomacy and **6** city actions. |
+| Match records | Connect a live match to record resources, actions, timing, token usage, adaptive budget/truncation diagnostics and cited strategies in PostgreSQL. Review individual turns or compare repeated runs from a save. |
 
 [![Eleven knowledge categories in the console, including civics, units, wonders and resources](./assets/readme/gallery/knowledge.en.webp)](./assets/readme/knowledge.png)
 
@@ -111,7 +111,7 @@ The screenshot shows a sample import. Installed content and available caches det
 
 [![Three Qwen4 runs with empire scores through T51 and a comparison of runs 1 and 3](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
 
-- **Inspect a turn.** Review execution reliability, tactical losses, economic efficiency and long-term pacing alongside the plan and action history.
+- **Inspect a turn.** Review six decision dimensions (execution, tactical safety, economy, city management, opportunity cost and strategic pacing) alongside the plan, action history and per-turn budget/truncation diagnostics.
 - **Check trends.** At standard speed, the agent reviews progress every 15 turns. Switch the chart to science, culture, city count or production.
 - **Reuse lessons.** Candidate lessons can pass offline blind evaluation and inform future plans. Runs share a global library, so record active strategies and lessons when comparing models. See [learning and evaluation](./docs/xiaowen-learning.md).
 
@@ -140,7 +140,7 @@ The screenshot shows a sample import. Installed content and available caches det
 
 We used the last plan revision for each turn and divided its reported completion tokens (including reasoning) by its recorded model request time. This includes prompt processing, strategy selection and retries when applicable. Game execution and settlement are timed separately.
 
-**How much context did the model use?** The final call in each plan used a median of **16,014 tokens** and a maximum of **32,501**, counting input and output together. Deep mode can request up to 65,536 output tokens plus space for the prompt.
+**How much context did the model use?** The final call in each plan used a median of **16,014 tokens** and a maximum of **32,501**, counting input and output together. Planning defaults to `adaptive` thinking intensity with bidirectional reasoning budgets and at least 16K output headroom; deep mode can request up to 65,536 output tokens plus space for the prompt.
 
 ## Quick start
 
