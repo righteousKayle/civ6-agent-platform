@@ -50,21 +50,25 @@ To follow a lesson, open “复盘与学习 → 全局经验库” in the consol
 
 ## A live turn
 
-### Live match: Mount Roraima, three cities and two-phase verification
+### Turn 51: Live game, Xiaowen Web console, 2D map and two-phase verification
 
-The screenshots below all come from the same live Qin Shi Huang match played autonomously by Xiaowen. By **turn 51**, China had expanded to three cities — **Xi’an**, **Jiaodong** and **Longxi** — wrapping around **Mount Roraima** with Campus construction underway.
+All four views below come from the **exact same turn (T51)** of a live Qin Shi Huang match played autonomously by Xiaowen. China has expanded to three cities — **Xi’an**, **Jiaodong** and **Longxi** — wrapping around **Mount Roraima** with three Campuses placed.
 
 [![Live Civilization VI match on turn 51 showing Xi’an, Jiaodong, Longxi and Mount Roraima](./assets/readme/gallery/ingame.en.webp)](./assets/readme/ingame.png)
 
-Earlier in the same match on **turn 26**, the console’s strategic map showed **188 explored tiles** (**56 visible**), framing **Mount Roraima**, **Xi’an** and newly founded **Jiaodong** at `(40,19)`. Selecting the warrior at `(43,22)` shows its frontier-exploration move (spatial pathfinding found the village at `(34,13)` took 12 turns around obstacles, so it pushed into nearby fog instead) alongside Jiaodong’s tile purchase at `(42,20)`.
+In the **Xiaowen Web console** for the same turn, the workspace combines the live status bar (`auto` mode), embedded strategic map, persistent **long-term strategic plan** (`v4`, tracking `3/3` cities and `3/2` Campus milestones) and **10-turn commitments** in one view.
 
-[![Mount Roraima, Xi’an and Jiaodong on turn 26 with the warrior at (43,22) and the tile purchase at (42,20)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
+[![Xiaowen Web console on turn 51 showing the sidebar, live status bar, strategic map, long-term strategic plan and 10-turn commitments](./assets/readme/gallery/console.en.webp)](./assets/readme/console.png)
 
-Across **two same-turn phases**, Xiaowen executed **six steps, all six confirmed**: founding **Jiaodong** next to Mount Roraima (`cities 1 → 2`), appending a Settler to Xi’an’s production queue without interrupting its current Builder (`set_production` with `append`), and advancing the warrior to `(43,22)` in phase 1; then refreshing live state in phase 2 to start a Scout in Jiaodong, purchase the high-yield Stone/Science/Culture/Faith tile at `(42,20)` (`purchase_plot`) and end `T26 → T27`. Each card records the rationale and readback evidence from the game.
+Expanding the 2D strategic map mirrors the in-game view tile for tile (**223 explored tiles**, **103 currently visible**), highlighting all three cities, three Campus districts (`学`), Mount Roraima’s four wonder tiles and the builder at `(38,15)` with its planned move toward the cattle tile `(39,15)`.
 
-[![Six verified actions across two same-turn phases: founding Jiaodong, appending a Settler to Xi’an’s queue, frontier movement, Scout production, tile purchase and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
+[![Turn 51 strategic map showing Xi’an, Jiaodong, Longxi, three Campuses, Mount Roraima and the builder at (38,15)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
 
-For Jiaodong’s tile purchase and Scout, `inspect_game` refreshes legal production and buyable plots immediately after phase 1 founds the city. The agent calls `execute_game_action` with `check_only` before submitting `set_production` and `purchase_plot`, and readback confirms both `UNIT_SCOUT` started and plot `(42,20)` was purchased.
+Across **two same-turn phases**, Xiaowen executed **five steps, all five confirmed**: advancing the builder toward `(39,15)` and sending a diplomatic delegation (`25` gold) to Germany in phase 1, then refreshing live state in phase 2 to redirect the western scout to `(32,12)`, keep the southern scout on its existing path (`skip_unit`) without oscillating, and advance `T51 → T52`.
+
+[![Five verified actions across two same-turn phases on turn 51: builder move, German delegation, scout frontier move, route hold and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
+
+For the German delegation, `inspect_game` checks diplomacy options and treasury (`25` gold), `execute_game_action` runs `check_only` before submitting `open_diplomacy` (`DIPLOMATIC_DELEGATION`), and readback confirms the interaction succeeded before phase 2 finishes the remaining unit moves.
 
 <details>
 <summary><strong>Why did two actions remain unverified in a ten-step, two-phase turn?</strong></summary>
@@ -243,4 +247,4 @@ Join the QQ group **文明6 AI平台交流** (Group ID: `1001204179`) to discuss
   <img src="./assets/readme/qq-group.jpg" alt="QQ Group: 文明6 AI平台交流 (ID: 1001204179)" width="260">
 </p>
 
-Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The nine screenshots show live Civilization VI gameplay and recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
+Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The ten screenshots show live Civilization VI gameplay and recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
