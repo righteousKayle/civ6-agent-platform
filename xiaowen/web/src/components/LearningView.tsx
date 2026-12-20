@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
-import { AlertTriangle, FlaskConical, Globe, Swords } from 'lucide-react'
+import { FlaskConical, Globe, Swords } from 'lucide-react'
 import { request } from '../api'
 import type { MatchSummary } from '../types'
 import { ExperimentsPanel } from './learning/ExperimentsPanel'
@@ -56,7 +56,6 @@ export function LearningView({
   const [globalLoading, setGlobalLoading] = useState(false)
   const [globalError, setGlobalError] = useState('')
   const [highlightedLessonId, setHighlightedLessonId] = useState('')
-  const [showTruncations, setShowTruncations] = useState(false)
 
   // Experiments view state
   const [selectedGroup, setSelectedGroup] = useState('')
@@ -295,74 +294,9 @@ export function LearningView({
             </span>
           </div>
           <div className="flex flex-wrap items-center gap-3">
-            {globalData?.truncations && (
-              <button
-                type="button"
-                onClick={() => setShowTruncations((v) => !v)}
-                className={
-                  'inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-mono text-[11px] transition-colors ' +
-                  (globalData.truncations.last7d > 0
-                    ? 'border-amber/50 bg-[rgba(255,181,71,0.12)] text-amber hover:border-amber'
-                    : 'border-line-strong bg-raised text-muted hover:text-text')
-                }
-              >
-                {globalData.truncations.last7d > 0 && <AlertTriangle className="h-3 w-3" />}
-                近 7 天截断 {globalData.truncations.last7d} 次 · 预算触达 {globalData.truncations.budgetHits7d ?? 0} 次
-                {globalData.truncations.total > 0 ? `（累计 ${globalData.truncations.total}）` : ''}
-              </button>
-            )}
             {worker.lastSummary && <span>最近巡检：{worker.lastSummary}</span>}
             {worker.lastError && <span className="text-amber">异常：{worker.lastError}</span>}
           </div>
-        </div>
-      )}
-
-      {/* Expandable LLM Truncation Audit Drawer */}
-      {showTruncations && globalData?.truncations && (
-        <div className="shrink-0 rounded-xl border border-amber/35 bg-panel p-3.5 text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 font-medium text-text">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber" />
-              <span>模型输出与推理预算审计（近 24h：{globalData.truncations.last24h} · 近 7 天：{globalData.truncations.last7d} · 累计：{globalData.truncations.total}）</span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowTruncations(false)}
-              className="text-[11px] text-muted hover:text-text"
-            >
-              收起
-            </button>
-          </div>
-          {globalData.truncations.recent.length === 0 ? (
-            <p className="mt-2 text-muted">暂无输出截断或推理预算触达记录。</p>
-          ) : (
-            <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto pr-1 font-mono text-[11px]">
-              {globalData.truncations.recent.map((ev) => (
-                <div
-                  key={ev.id}
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-ink/70 px-2.5 py-1.5"
-                >
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded bg-[rgba(255,181,71,0.16)] px-1.5 py-0.5 text-amber">
-                      {ev.call_site} · {ev.event_kind === 'reasoning_budget' ? '预算触达' : ev.event_kind === 'runaway_output' ? '复读熔断' : ev.event_kind === 'incomplete_stream' ? '流异常' : '输出截断'}
-                    </span>
-                    <span className="text-text">{ev.model || ev.provider}</span>
-                    {ev.match_id && (
-                      <span className="text-muted">
-                        {ev.match_id}
-                        {ev.turn_number != null ? ` T${ev.turn_number}` : ''}
-                      </span>
-                    )}
-                    <span className="text-faint">
-                      max={ev.max_tokens} · comp={ev.completion_tokens ?? '?'} · reason={ev.reasoning_tokens ?? '?'} · finish={ev.finish_reason || 'length'}
-                    </span>
-                    {ev.detail && <span className="font-sans text-muted">{ev.detail}</span>}
-                  </div>
-                  <span className="text-faint">{new Date(ev.created_at).toLocaleString()}</span>
-                </div>
-              ))}
-            </div>
-          )}
         </div>
       )}
 

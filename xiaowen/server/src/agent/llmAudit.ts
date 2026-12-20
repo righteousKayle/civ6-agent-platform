@@ -48,6 +48,13 @@ export interface LlmTruncationSummary {
   recent: LlmTruncationRecord[]
 }
 
+export interface MatchLlmTruncationSummary {
+  matchId: string
+  total: number
+  budgetHits: number
+  recent: LlmTruncationRecord[]
+}
+
 /**
  * Pure detector for output truncation across OpenAI-compatible & local reasoning backends.
  */
@@ -148,6 +155,33 @@ export async function getLlmTruncationSummary(limit = 20): Promise<LlmTruncation
     last7d: Number(counts?.last_7d ?? 0),
     total: Number(counts?.total ?? 0),
     budgetHits7d: Number(counts?.budget_hits_7d ?? 0),
+    recent,
+  }
+}
+
+export async function getMatchLlmTruncationSummary(
+  matchId: string,
+  limit = 100,
+): Promise<MatchLlmTruncationSummary> {
+  const counts = await queryOne<{ total: string; budget_hits: string }>(
+    `SELECT
+       COUNT(*) FILTER (WHERE event_kind <> 'reasoning_budget') AS total,
+       COUNT(*) FILTER (WHERE event_kind = 'reasoning_budget') AS budget_hits
+     FROM llm_truncation_events
+     WHERE match_id = $1`,
+    [matchId],
+  )
+  const recent = await queryAll<LlmTruncationRecord>(
+    `SELECT * FROM llm_truncation_events
+     WHERE match_id = $1
+     ORDER BY created_at DESC, id DESC
+     LIMIT $2`,
+    [matchId, Math.max(1, Math.min(200, limit))],
+  )
+  return {
+    matchId,
+    total: Number(counts?.total ?? 0),
+    budgetHits: Number(counts?.budget_hits ?? 0),
     recent,
   }
 }

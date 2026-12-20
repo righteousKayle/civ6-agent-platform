@@ -1,6 +1,7 @@
 import type {
   AgentRuntimeStatus,
   MatchConfig,
+  MatchLlmTruncationSummary,
   MatchSummary,
   MatchTurn,
   OverviewResponse,
@@ -121,7 +122,12 @@ export const api = {
     ),
 
   getMatchDetail: (matchId: string) =>
-    request<{ match: MatchSummary; config: MatchConfig; turns: MatchTurn[] }>(`/api/matches/${encodeURIComponent(matchId)}`),
+    request<{
+      match: MatchSummary
+      config: MatchConfig
+      turns: MatchTurn[]
+      truncations?: MatchLlmTruncationSummary
+    }>(`/api/matches/${encodeURIComponent(matchId)}`),
 
   updateMatchConfig: (matchId: string, config: Partial<MatchConfig>) =>
     request<{ config: MatchConfig; agent_status?: AgentRuntimeStatus }>(

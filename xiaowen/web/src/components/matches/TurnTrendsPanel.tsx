@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Cpu, TrendingUp } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, Cpu, TrendingUp } from 'lucide-react'
 import { formatDurationMs, formatTokenCount } from '../../lib/chart'
-import type { MatchTurn, TurnContextUsage } from '../../types'
+import type { MatchLlmTruncationSummary, MatchTurn, TurnContextUsage } from '../../types'
 import { TrendChart, type TrendDatum, type TrendSeries } from '../TrendChart'
 
 type TrendTab = 'game' | 'agent'
 
 interface TurnTrendsPanelProps {
   turns: MatchTurn[]
+  truncations?: MatchLlmTruncationSummary
   onSelectTurn: (turnNumber: number) => void
 }
 
@@ -87,6 +88,14 @@ function getApiCalls(turn: MatchTurn): number {
   return getUsage(turn)?.calls ?? 0
 }
 
+function getTurnTruncations(turn: MatchTurn): number {
+  return Math.max(0, turn.truncation_count ?? 0)
+}
+
+function getTurnBudgetHits(turn: MatchTurn): number {
+  return Math.max(0, turn.budget_hit_count ?? 0)
+}
+
 function getTokenSpeed(turn: MatchTurn): { value: number; isOutput: boolean } {
   const usage = getUsage(turn)
   const sec = (turn.thinking_duration_ms ?? 0) / 1000
@@ -107,9 +116,11 @@ function formatAvgCount(val: number): string {
   return Number.isInteger(val) ? String(val) : val.toFixed(1)
 }
 
-export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
+export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrendsPanelProps) {
   const [activeTab, setActiveTab] = useState<TrendTab>('game')
   const [focusedKeys, setFocusedKeys] = useState<string[]>([])
+  const [showAuditEvents, setShowAuditEvents] = useState(false)
+  const [showPerTurnWhenZero, setShowPerTurnWhenZero] = useState(false)
 
   const ascTurns = useMemo(
     () => [...turns].sort((a, b) => a.turn_number - b.turn_number),
@@ -185,6 +196,14 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
     () => ascTurns.some((t) => getApiCalls(t) > 0),
     [ascTurns]
   )
+  const hasTruncations = useMemo(
+    () => ascTurns.some((t) => getTurnTruncations(t) > 0),
+    [ascTurns]
+  )
+  const hasBudgetHits = useMemo(
+    () => ascTurns.some((t) => getTurnBudgetHits(t) > 0),
+    [ascTurns]
+  )
 
   const gameData: TrendDatum[] = useMemo(
     () =>
@@ -230,6 +249,8 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
             lesson_loaded: t.lesson_loaded_count ?? 0,
             lesson_applied: t.lesson_applied_count ?? 0,
             knowledge_loaded: t.knowledge_loaded_count ?? 0,
+            truncations: getTurnTruncations(t),
+            budget_hits: getTurnBudgetHits(t),
           },
           meta: {
             note: t.summary,
@@ -412,8 +433,42 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
             },
           ]
         : []),
+      ...(hasTruncations
+        ? [
+            {
+              key: 'truncations',
+              label: '输出截断',
+              color: '#F87171',
+              axis: 'right' as const,
+              kind: 'bar' as const,
+              unit: ' 次',
+            },
+          ]
+        : []),
+      ...(hasBudgetHits
+        ? [
+            {
+              key: 'budget_hits',
+              label: '预算触达',
+              color: '#FACC15',
+              axis: 'right' as const,
+              kind: 'bar' as const,
+              unit: ' 次',
+            },
+          ]
+        : []),
     ],
-    [hasTurnTotalDuration, hasApiCalls, hasTokenSpeed, hasOutputSpeed, hasContextTokens, hasAppliedLessons, hasKnowledge]
+    [
+      hasTurnTotalDuration,
+      hasApiCalls,
+      hasTokenSpeed,
+      hasOutputSpeed,
+      hasContextTokens,
+      hasAppliedLessons,
+      hasKnowledge,
+      hasTruncations,
+      hasBudgetHits,
+    ]
   )
 
   // Game summary KPIs
@@ -505,6 +560,21 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
   const totalTokens = slicedTurns.reduce((sum, t) => sum + getTotalTokens(t), 0)
   const latestTokenTurn = [...slicedTurns].reverse().find((t) => getPeakTokens(t) > 0)
   const latestPeakTokens = latestTokenTurn ? getPeakTokens(latestTokenTurn) : 0
+
+  const sliceTruncations = slicedTurns.reduce((sum, t) => sum + getTurnTruncations(t), 0)
+  const sliceBudgetHits = slicedTurns.reduce((sum, t) => sum + getTurnBudgetHits(t), 0)
+  const affectedTurnCount = slicedTurns.filter(
+    (t) => getTurnTruncations(t) > 0 || getTurnBudgetHits(t) > 0
+  ).length
+  const matchTotalTruncations =
+    truncations?.total ?? ascTurns.reduce((sum, t) => sum + getTurnTruncations(t), 0)
+  const matchTotalBudgetHits =
+    truncations?.budgetHits ?? ascTurns.reduce((sum, t) => sum + getTurnBudgetHits(t), 0)
+  const hasAnyAuditIssue = matchTotalTruncations > 0 || matchTotalBudgetHits > 0
+  const showMatchTotalSuffix =
+    matchTotalTruncations !== sliceTruncations || matchTotalBudgetHits !== sliceBudgetHits
+  const auditEvents = truncations?.recent ?? []
+  const unassignedCount = auditEvents.filter((ev) => ev.turn_number == null).length
 
   const isAnyFocused = (keys: string[]) => keys.some((k) => focusedKeys.includes(k))
 
@@ -675,6 +745,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           }}
         />
       ) : (
+        <div className="space-y-3">
         <TrendChart
           key="agent"
           borderless
@@ -685,11 +756,12 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
           onRangeChange={(s, e) => setRange([s, e])}
           showRangeBrush
           leftAxisLabel="左轴 · 耗时 s / 速度 tok/s / 上下文 k"
-          rightAxisLabel="右轴 · 调用次数 / 策略 / 经验条数"
+          rightAxisLabel="右轴 · 调用次数 / 策略 / 经验 / 截断与预算"
           height={272}
           focusedKeys={focusedKeys}
           onFocusKeysChange={setFocusedKeys}
           statsStrip={
+            <div className="space-y-2.5">
             <div className="grid grid-cols-2 gap-2.5 md:grid-cols-3 lg:grid-cols-6">
               <StatCell
                 label="回合总耗时"
@@ -771,6 +843,177 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
                 onMouseLeave={hasContextTokens ? () => setFocusedKeys([]) : undefined}
               />
             </div>
+
+            {/* Per-match Truncation & Reasoning Budget Audit Bar */}
+            <div
+              className={`rounded-[12px] border px-3 py-2 text-xs transition-colors ${
+                sliceTruncations > 0
+                  ? 'border-red-400/35 bg-red-400/[0.06]'
+                  : sliceBudgetHits > 0
+                    ? 'border-amber/35 bg-[rgba(255,181,71,0.06)]'
+                    : 'border-line/90 bg-ink/55'
+              }`}
+              onMouseEnter={
+                hasTruncations || hasBudgetHits
+                  ? () =>
+                      setFocusedKeys([
+                        ...(hasTruncations ? ['truncations'] : []),
+                        ...(hasBudgetHits ? ['budget_hits'] : []),
+                      ])
+                  : undefined
+              }
+              onMouseLeave={hasTruncations || hasBudgetHits ? () => setFocusedKeys([]) : undefined}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setShowAuditEvents((v) => !v)}
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
+                      sliceTruncations > 0
+                        ? 'border-red-400/50 bg-red-400/15 text-red-300 hover:border-red-300'
+                        : sliceBudgetHits > 0
+                          ? 'border-amber/50 bg-[rgba(255,181,71,0.12)] text-amber hover:border-amber'
+                          : 'border-line-strong bg-raised text-muted hover:text-text'
+                    }`}
+                  >
+                    {(sliceTruncations > 0 || sliceBudgetHits > 0) && (
+                      <AlertTriangle className="h-3 w-3 shrink-0" />
+                    )}
+                    截断 {sliceTruncations} 次 · 预算触达 {sliceBudgetHits} 次
+                    {showMatchTotalSuffix
+                      ? `（本局累计 ${matchTotalTruncations} / ${matchTotalBudgetHits}）`
+                      : ''}
+                  </button>
+                  <span className="text-[11px] text-muted">
+                    {affectedTurnCount > 0
+                      ? `涉及 ${affectedTurnCount} / ${slicedTurns.length} 个回合`
+                      : '当前区间无截断或预算触达记录'}
+                    {unassignedCount > 0 ? ` · 含 ${unassignedCount} 条未归属回合事件` : ''}
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {!hasAnyAuditIssue && (
+                    <button
+                      type="button"
+                      onClick={() => setShowPerTurnWhenZero((v) => !v)}
+                      className="text-[11px] text-muted hover:text-text"
+                    >
+                      {showPerTurnWhenZero ? '收起逐 T' : '展开逐 T'}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowAuditEvents((v) => !v)}
+                    className="inline-flex items-center gap-1 text-[11px] text-muted hover:text-text"
+                  >
+                    {showAuditEvents ? (
+                      <>
+                        收起事件明细
+                        <ChevronUp className="h-3 w-3" />
+                      </>
+                    ) : (
+                      <>
+                        {auditEvents.length > 0 ? `事件明细 (${auditEvents.length})` : '事件明细'}
+                        <ChevronDown className="h-3 w-3" />
+                      </>
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {(hasAnyAuditIssue || showPerTurnWhenZero) && (
+                <div className="mt-2.5 border-t border-line/70 pt-2">
+                  <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-faint">
+                    <span>逐回合明细（每一 T · 截断 / 预算触达，点击跳转）</span>
+                    <span className="font-mono">红=截断 · 黄=预算触达 · 灰=0/0</span>
+                  </div>
+                  <div className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto pr-1">
+                    {slicedTurns.map((t) => {
+                      const tr = getTurnTruncations(t)
+                      const bg = getTurnBudgetHits(t)
+                      return (
+                        <button
+                          key={t.turn_number}
+                          type="button"
+                          onClick={() => onSelectTurn(t.turn_number)}
+                          title={`T${t.turn_number}：输出截断 ${tr} 次 · 预算触达 ${bg} 次（点击查看详情）`}
+                          className={`inline-flex items-center gap-1 rounded-[7px] border px-2 py-0.5 font-mono text-[10.5px] num transition-colors ${
+                            tr > 0
+                              ? 'border-red-400/50 bg-red-400/15 text-red-300 hover:border-red-300'
+                              : bg > 0
+                                ? 'border-amber/45 bg-[rgba(255,181,71,0.12)] text-amber hover:border-amber'
+                                : 'border-line/80 bg-ink/70 text-faint hover:border-line-strong hover:text-text'
+                          }`}
+                        >
+                          <span>T{t.turn_number}</span>
+                          <span className={tr > 0 || bg > 0 ? 'opacity-90' : 'opacity-65'}>
+                            {tr}/{bg}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                </div>
+              )}
+
+              {showAuditEvents && (
+                <div className="mt-2.5 border-t border-line/70 pt-2">
+                  {auditEvents.length === 0 ? (
+                    <p className="text-[11px] text-muted">本局暂无输出截断或推理预算触达事件明细。</p>
+                  ) : (
+                    <div className="max-h-52 space-y-1.5 overflow-y-auto pr-1 font-mono text-[11px]">
+                      {auditEvents.map((ev) => {
+                        const isBudget = ev.event_kind === 'reasoning_budget'
+                        const kindLabel = isBudget
+                          ? '预算触达'
+                          : ev.event_kind === 'runaway_output'
+                            ? '复读熔断'
+                            : ev.event_kind === 'incomplete_stream'
+                              ? '流异常'
+                              : '输出截断'
+                        return (
+                          <div
+                            key={ev.id}
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-ink/70 px-2.5 py-1.5"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span
+                                className={`rounded px-1.5 py-0.5 ${
+                                  isBudget
+                                    ? 'bg-[rgba(255,181,71,0.16)] text-amber'
+                                    : 'bg-red-400/15 text-red-300'
+                                }`}
+                              >
+                                {ev.call_site} · {kindLabel}
+                              </span>
+                              <span className="text-text">{ev.model || ev.provider}</span>
+                              {ev.turn_number != null && (
+                                <button
+                                  type="button"
+                                  onClick={() => onSelectTurn(ev.turn_number!)}
+                                  className="rounded border border-line-strong px-1.5 py-0.5 text-lime hover:border-lime"
+                                >
+                                  T{ev.turn_number}
+                                </button>
+                              )}
+                              <span className="text-faint">
+                                max={ev.max_tokens} · comp={ev.completion_tokens ?? '?'} · reason={ev.reasoning_tokens ?? '?'} · finish={ev.finish_reason || 'length'}
+                              </span>
+                              {ev.detail && <span className="font-sans text-muted">{ev.detail}</span>}
+                            </div>
+                            <span className="text-faint">
+                              {new Date(ev.created_at).toLocaleString()}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+            </div>
           }
           onSelectIndex={(idx) => {
             const turn = ascTurns[idx]
@@ -787,6 +1030,8 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
             const appliedCount = turn.lesson_applied_count ?? 0
             const wikiCount = turn.knowledge_loaded_count ?? 0
             const revCount = turn.plan_revision_count ?? 0
+            const truncCount = getTurnTruncations(turn)
+            const budgetCount = getTurnBudgetHits(turn)
             const hasDetails =
               Boolean(usage?.total_tokens) ||
               speed.value > 0 ||
@@ -794,7 +1039,9 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
               candCount > 0 ||
               lessonCount > 0 ||
               wikiCount > 0 ||
-              revCount > 1
+              revCount > 1 ||
+              truncCount > 0 ||
+              budgetCount > 0
 
             return (
               <div className="mt-2 border-t border-line/80 pt-1.5">
@@ -840,6 +1087,14 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
                         <span>{usage.calls} 次</span>
                       </div>
                     ) : null}
+                    {(truncCount > 0 || budgetCount > 0) && (
+                      <div className="flex justify-between gap-2">
+                        <span className="text-faint">截断 / 预算触达</span>
+                        <span className={truncCount > 0 ? 'text-red-300' : 'text-amber'}>
+                          截断 {truncCount} · 预算 {budgetCount}
+                        </span>
+                      </div>
+                    )}
                   </div>
                 )}
                 {turn.summary && (
@@ -854,6 +1109,7 @@ export function TurnTrendsPanel({ turns, onSelectTurn }: TurnTrendsPanelProps) {
             )
           }}
         />
+        </div>
       )}
     </section>
   )

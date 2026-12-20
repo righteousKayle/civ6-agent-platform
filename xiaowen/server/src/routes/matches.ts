@@ -23,6 +23,7 @@ import { frames } from '../learning/review.js'
 import { parsePlanUpdates, reconcileCommitments } from '../learning/monitoring.js'
 import { defender } from '../learning/policy.js'
 import { executeVerifiedAction } from '../execution/executor.js'
+import { getMatchLlmTruncationSummary } from '../agent/llmAudit.js'
 import { mergeTurnContextUsage, type TurnContextUsage } from '../agent/llmClient.js'
 import { invokeLocalModelForQuestion } from '../agent/turnAdvisor.js'
 import { DEFAULT_THINKING_INTENSITY } from '../agent/planningEffort.js'
@@ -1233,6 +1234,16 @@ export async function handleMatchesRoutes(
     ) dp_agg ON true
   `
 
+  const TURN_TRUNCATION_AGG_JOIN_SQL = `
+    LEFT JOIN LATERAL (
+      SELECT
+        COUNT(*) FILTER (WHERE event_kind <> 'reasoning_budget')::int AS truncation_count,
+        COUNT(*) FILTER (WHERE event_kind = 'reasoning_budget')::int AS budget_hit_count
+      FROM llm_truncation_events lte
+      WHERE lte.match_id = match_turns.match_id AND lte.turn_number = match_turns.turn_number
+    ) trunc_agg ON true
+  `
+
   const LEGACY_STRATEGIC_REFRESH_MS_SQL = `
     CASE
       WHEN NOT COALESCE(dp_agg.has_explicit_strategic_dur, false)
@@ -1356,6 +1367,8 @@ export async function handleMatchesRoutes(
      ORDER BY sp.turn_number DESC, sp.version DESC
      LIMIT 1) AS strategic_grand_thesis,
     COALESCE(dp_agg.plan_revision_count, 0) AS plan_revision_count,
+    COALESCE(trunc_agg.truncation_count, 0)::int AS truncation_count,
+    COALESCE(trunc_agg.budget_hit_count, 0)::int AS budget_hit_count,
     CASE
       WHEN COALESCE(dp_agg.sum_thinking_duration_ms, 0) > 0
         OR COALESCE(match_turns.thinking_duration_ms, 0) > 0
@@ -1415,6 +1428,7 @@ export async function handleMatchesRoutes(
          ${TURN_AGENT_METRICS_SQL}
        FROM match_turns
        ${TURN_PLAN_AGG_JOIN_SQL}
+       ${TURN_TRUNCATION_AGG_JOIN_SQL}
        WHERE match_turns.match_id = $1 AND match_turns.turn_number = $2`,
       [matchId, turnNumber]
     )
@@ -1448,6 +1462,7 @@ export async function handleMatchesRoutes(
          match_turns.created_at
        FROM match_turns
        ${TURN_PLAN_AGG_JOIN_SQL}
+       ${TURN_TRUNCATION_AGG_JOIN_SQL}
        WHERE match_turns.match_id = $1
        ORDER BY match_turns.turn_number DESC`,
       [matchId]
@@ -1785,25 +1800,29 @@ export async function handleMatchesRoutes(
         sendError(res, 404, '未找到对局')
         return true
       }
-      const config = await queryOne(`SELECT * FROM match_configs WHERE match_id = $1`, [matchId])
-      const turns = await queryAll(
-        `SELECT
-           match_turns.id, match_turns.match_id, match_turns.turn_number, match_turns.status,
-           match_turns.summary, match_turns.action_mode_used, match_turns.unit_action_count,
-           match_turns.hostile_alert_level, match_turns.resources_json,
-           jsonb_array_length(match_turns.units_json) AS unit_count,
-           jsonb_array_length(match_turns.cities_json) AS city_count,
-           match_turns.unit_final_actions_json,
-           ${TURN_AGGREGATED_USAGE_SQL},
-           ${TURN_AGENT_METRICS_SQL},
-           match_turns.created_at
-         FROM match_turns
-         ${TURN_PLAN_AGG_JOIN_SQL}
-         WHERE match_turns.match_id = $1
-         ORDER BY match_turns.turn_number DESC`,
-        [matchId]
-      )
-      sendJson(res, 200, { match, config, turns })
+      const [config, turns, truncations] = await Promise.all([
+        queryOne(`SELECT * FROM match_configs WHERE match_id = $1`, [matchId]),
+        queryAll(
+          `SELECT
+             match_turns.id, match_turns.match_id, match_turns.turn_number, match_turns.status,
+             match_turns.summary, match_turns.action_mode_used, match_turns.unit_action_count,
+             match_turns.hostile_alert_level, match_turns.resources_json,
+             jsonb_array_length(match_turns.units_json) AS unit_count,
+             jsonb_array_length(match_turns.cities_json) AS city_count,
+             match_turns.unit_final_actions_json,
+             ${TURN_AGGREGATED_USAGE_SQL},
+             ${TURN_AGENT_METRICS_SQL},
+             match_turns.created_at
+           FROM match_turns
+           ${TURN_PLAN_AGG_JOIN_SQL}
+           ${TURN_TRUNCATION_AGG_JOIN_SQL}
+           WHERE match_turns.match_id = $1
+           ORDER BY match_turns.turn_number DESC`,
+          [matchId]
+        ),
+        getMatchLlmTruncationSummary(matchId, 100),
+      ])
+      sendJson(res, 200, { match, config, turns, truncations })
       return true
     }
   }

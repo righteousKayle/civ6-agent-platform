@@ -469,6 +469,34 @@ export interface StrategicMapSnapshot {
   }>
 }
 
+export interface LlmTruncationEvent {
+  event_kind?: string
+  id: number
+  call_site: string
+  provider: string
+  model: string
+  match_id: string | null
+  turn_number: number | null
+  max_tokens: number
+  reasoning_effort: string
+  reasoning_budget_tokens: number | null
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  reasoning_tokens: number | null
+  content_length: number
+  finish_reason: string
+  parse_failed: boolean
+  detail: string
+  created_at: string
+}
+
+export interface MatchLlmTruncationSummary {
+  matchId: string
+  total: number
+  budgetHits: number
+  recent: LlmTruncationEvent[]
+}
+
 export interface TurnContextUsage {
   prompt_tokens: number
   completion_tokens: number
@@ -494,6 +522,8 @@ export interface MatchTurn {
   thinking_duration_ms: number
   turn_total_duration_ms?: number
   plan_revision_count?: number
+  truncation_count?: number
+  budget_hit_count?: number
   unit_action_count: number
   hostile_alert_level: string
   resources_json: TurnResources

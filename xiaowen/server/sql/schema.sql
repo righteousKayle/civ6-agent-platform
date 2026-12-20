@@ -441,3 +441,4 @@ CREATE TABLE IF NOT EXISTS llm_truncation_events (
 ALTER TABLE llm_truncation_events ADD COLUMN IF NOT EXISTS event_kind TEXT NOT NULL DEFAULT 'output';
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_created ON llm_truncation_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_site ON llm_truncation_events(call_site, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_match ON llm_truncation_events(match_id, turn_number, created_at DESC);

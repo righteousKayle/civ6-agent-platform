@@ -270,26 +270,8 @@ export type ExperimentComparison = {
   } | null
 }
 
-export type LlmTruncationEvent = {
-  event_kind?: string
-  id: number
-  call_site: string
-  provider: string
-  model: string
-  match_id: string | null
-  turn_number: number | null
-  max_tokens: number
-  reasoning_effort: string
-  reasoning_budget_tokens: number | null
-  prompt_tokens: number | null
-  completion_tokens: number | null
-  reasoning_tokens: number | null
-  content_length: number
-  finish_reason: string
-  parse_failed: boolean
-  detail: string
-  created_at: string
-}
+import type { LlmTruncationEvent } from '../../types'
+export type { LlmTruncationEvent }
 
 export type GlobalLearningPayload = {
   evidence?:LessonEvidence[]

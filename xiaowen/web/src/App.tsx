@@ -14,6 +14,7 @@ import type {
   DisplaySettings,
   LiveStreamSnapshot,
   MatchConfig,
+  MatchLlmTruncationSummary,
   MatchSummary,
   MatchTurn,
   NavSection,
@@ -33,6 +34,7 @@ export default function App() {
     match: MatchSummary
     config: MatchConfig
     turns: MatchTurn[]
+    truncations?: MatchLlmTruncationSummary
   } | null>(null)
   const [selectedTurn, setSelectedTurn] = useState<{
     turn: MatchTurn
@@ -473,6 +475,7 @@ export default function App() {
           match={matchDetail.match}
           config={matchDetail.config}
           turns={matchDetail.turns}
+          truncations={matchDetail.truncations}
           strategies={strategies}
           modelPreset={overview?.model_preset}
           selectedTurn={selectedTurn?.turn ?? null}

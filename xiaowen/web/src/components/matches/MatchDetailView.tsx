@@ -1,7 +1,15 @@
 import { useState } from 'react'
 import { ArrowLeft, Brain, Compass, ListOrdered, RefreshCw, Settings2, Trash2 } from 'lucide-react'
 import { RULESET_LABEL } from '../../content'
-import type { AgentRuntimeStatus, LiveStreamSnapshot, MatchConfig, MatchSummary, MatchTurn, StrategyItem } from '../../types'
+import type {
+  AgentRuntimeStatus,
+  LiveStreamSnapshot,
+  MatchConfig,
+  MatchLlmTruncationSummary,
+  MatchSummary,
+  MatchTurn,
+  StrategyItem,
+} from '../../types'
 import { SegmentedControl } from '../SegmentedControl'
 import { AgentStatusBanner } from './AgentStatusBanner'
 import { MatchConfigTab } from './MatchConfigTab'
@@ -13,6 +21,7 @@ interface MatchDetailViewProps {
   match: MatchSummary
   config: MatchConfig
   turns: MatchTurn[]
+  truncations?: MatchLlmTruncationSummary
   strategies: StrategyItem[]
   modelPreset?: string
   selectedTurn: MatchTurn | null
@@ -44,6 +53,7 @@ export function MatchDetailView({
   match,
   config,
   turns,
+  truncations,
   strategies,
   modelPreset,
   selectedTurn,
@@ -241,7 +251,12 @@ export function MatchDetailView({
         </div>
       ) : (
         <div className="md:flex-1 md:min-h-0 md:flex md:flex-col md:overflow-hidden">
-          <TurnListTab turns={turns} compactRows={compactRows} onSelectTurn={onSelectTurn} />
+          <TurnListTab
+            turns={turns}
+            truncations={truncations}
+            compactRows={compactRows}
+            onSelectTurn={onSelectTurn}
+          />
         </div>
       )}
     </div>

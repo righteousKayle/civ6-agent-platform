@@ -2,17 +2,18 @@ import { useEffect, useMemo, useState } from 'react'
 import { ArrowDownUp, ChevronDown, ChevronRight, ChevronUp, Compass, ShieldAlert, Sparkles } from 'lucide-react'
 import { ACTION_MODE_LABEL, TURN_STATUS_LABEL } from '../../content'
 import { formatContextPct, formatDurationMs, formatTokenCount } from '../../lib/chart'
-import type { MatchTurn, TurnContextUsage } from '../../types'
+import type { MatchLlmTruncationSummary, MatchTurn, TurnContextUsage } from '../../types'
 import { Pagination } from '../Pagination'
 import { TurnTrendsPanel } from './TurnTrendsPanel'
 
 interface TurnListTabProps {
   turns: MatchTurn[]
+  truncations?: MatchLlmTruncationSummary
   compactRows: boolean
   onSelectTurn: (turnNumber: number) => void
 }
 
-export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabProps) {
+export function TurnListTab({ turns, truncations, compactRows, onSelectTurn }: TurnListTabProps) {
   const [trendsCollapsed, setTrendsCollapsed] = useState(false)
   const [sortOrder, setSortOrder] = useState<'desc' | 'asc'>('desc')
   const [onlyAlert, setOnlyAlert] = useState(false)
@@ -78,7 +79,13 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
               )}
             </button>
           </div>
-          {!trendsCollapsed && <TurnTrendsPanel turns={turns} onSelectTurn={onSelectTurn} />}
+          {!trendsCollapsed && (
+            <TurnTrendsPanel
+              turns={turns}
+              truncations={truncations}
+              onSelectTurn={onSelectTurn}
+            />
+          )}
         </div>
       )}
 
@@ -212,34 +219,49 @@ export function TurnListTab({ turns, compactRows, onSelectTurn }: TurnListTabPro
                       </span>
                       {(() => {
                         const usage = t.context_usage_json as Partial<TurnContextUsage> | undefined
-                        if (!usage || !usage.total_tokens || usage.total_tokens <= 0) return null
-                        const peak = usage.last_total_tokens || usage.total_tokens
-                        const pct = usage.context_window ? formatContextPct(peak, usage.context_window) : ''
-                        const title = [
-                          `模型上下文用量（${usage.calls || 1} 次调用）`,
-                          `输入 ${usage.prompt_tokens?.toLocaleString() ?? 0} tokens${usage.cached_tokens ? `（缓存命中 ${usage.cached_tokens.toLocaleString()}）` : ''}`,
-                          `输出 ${usage.completion_tokens?.toLocaleString() ?? 0} tokens${usage.reasoning_tokens ? `（推理 ${usage.reasoning_tokens.toLocaleString()}）` : ''}`,
-                          usage.context_window
-                            ? `单次峰值 ${peak.toLocaleString()} / ${usage.context_window.toLocaleString()}${pct ? ` (${pct})` : ''}`
-                            : `累计 ${usage.total_tokens.toLocaleString()} tokens`,
-                        ].join('\n')
+                        const truncCount = t.truncation_count ?? usage?.truncated_calls ?? 0
+                        const budgetHitCount = t.budget_hit_count ?? 0
+                        const hasUsage = Boolean(usage && usage.total_tokens && usage.total_tokens > 0)
+                        if (!hasUsage && truncCount <= 0 && budgetHitCount <= 0) return null
+                        const peak = hasUsage ? (usage!.last_total_tokens || usage!.total_tokens || 0) : 0
+                        const pct = hasUsage && usage!.context_window ? formatContextPct(peak, usage!.context_window) : ''
+                        const title = hasUsage
+                          ? [
+                              `模型上下文用量（${usage!.calls || 1} 次调用）`,
+                              `输入 ${usage!.prompt_tokens?.toLocaleString() ?? 0} tokens${usage!.cached_tokens ? `（缓存命中 ${usage!.cached_tokens.toLocaleString()}）` : ''}`,
+                              `输出 ${usage!.completion_tokens?.toLocaleString() ?? 0} tokens${usage!.reasoning_tokens ? `（推理 ${usage!.reasoning_tokens.toLocaleString()}）` : ''}`,
+                              usage!.context_window
+                                ? `单次峰值 ${peak.toLocaleString()} / ${usage!.context_window.toLocaleString()}${pct ? ` (${pct})` : ''}`
+                                : `累计 ${usage!.total_tokens?.toLocaleString() ?? 0} tokens`,
+                            ].join('\n')
+                          : ''
                         return (
                           <>
-                            <span
-                              title={title}
-                              className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-muted num"
-                            >
-                              上下文 {formatTokenCount(peak)}
-                              {usage.context_window ? `/${formatTokenCount(usage.context_window)}` : ''}
-                              {pct ? ` (${pct})` : ''}
-                            </span>
-                            {usage.truncated_calls && usage.truncated_calls > 0 ? (
+                            {hasUsage && (
                               <span
-                                title={`本回合存在 ${usage.truncated_calls} 次模型输出触达 max_tokens 截断（finish=${usage.last_finish_reason || 'length'}）`}
-                                className="inline-flex items-center gap-1 rounded-full border border-amber/50 bg-[rgba(255,181,71,0.14)] px-2 py-0.5 font-mono text-[11px] font-medium text-amber"
+                                title={title}
+                                className="rounded-full border border-line bg-ink px-2.5 py-0.5 font-mono text-muted num"
+                              >
+                                上下文 {formatTokenCount(peak)}
+                                {usage!.context_window ? `/${formatTokenCount(usage!.context_window)}` : ''}
+                                {pct ? ` (${pct})` : ''}
+                              </span>
+                            )}
+                            {truncCount > 0 ? (
+                              <span
+                                title={`本回合存在 ${truncCount} 次模型输出截断/异常（finish=${usage?.last_finish_reason || 'length'}）`}
+                                className="inline-flex items-center gap-1 rounded-full border border-red-400/50 bg-red-400/15 px-2 py-0.5 font-mono text-[11px] font-medium text-red-300"
                               >
                                 <ShieldAlert className="h-3 w-3" />
-                                截断 ×{usage.truncated_calls}
+                                截断 ×{truncCount}
+                              </span>
+                            ) : null}
+                            {budgetHitCount > 0 ? (
+                              <span
+                                title={`本回合存在 ${budgetHitCount} 次推理触达预算`}
+                                className="inline-flex items-center gap-1 rounded-full border border-amber/50 bg-[rgba(255,181,71,0.14)] px-2 py-0.5 font-mono text-[11px] font-medium text-amber"
+                              >
+                                预算 ×{budgetHitCount}
                               </span>
                             ) : null}
                           </>
