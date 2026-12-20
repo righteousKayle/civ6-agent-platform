@@ -124,7 +124,32 @@ export interface LiveInspectResult {
   ready_unit?: number | null
   ready_unit_actions?: string[]
   unit_actions?: Record<string, string[]>
-  settler_sites?: Array<{ unit_id: number; x: number; y: number; distance: number; score: number; fresh_water: boolean }>
+  settler_sites?: Array<{
+    unit_id: number
+    x: number
+    y: number
+    distance: number
+    score: number
+    fresh_water: boolean
+    coastal?: boolean
+    plains_hill?: boolean
+    ring1_food?: number
+    ring1_prod?: number
+    natural_wonder_tiles?: number
+    adjacency_tiles?: number
+    chop_tiles?: number
+    luxuries?: string[]
+    strategics?: string[]
+    bonuses?: string[]
+    natural_wonders?: string[]
+  }>
+  revealed_map_resources?: Array<{
+    x: number
+    y: number
+    kind: 'LUXURY' | 'STRATEGIC' | string
+    code: string
+    owner: number
+  }>
   combat_observed?: boolean
   combat_error?: string
   visible_hostiles?: Array<{

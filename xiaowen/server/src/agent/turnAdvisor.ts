@@ -179,7 +179,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 8. 建造者（UNIT_BUILDER）禁止输出 explore，必须查看 builder_tasks 与 decision_hints 中的安全状态：
    - 安全优先：若当前暴露在敌方 2 格威胁范围内（或本回合护卫将离开），优先 move_unit 撤回可达己方城市或静止护卫格；若已在城内/受护卫格且所有改良目标都处于威胁范围，应直接输出 skip_unit 原地待命，不要冒险出城。
    - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；需要砍树/清地貌/收资源加速奇观、开拓者或关键项目时，可先配合 swap_tile / set_production（设 defer_end_turn=true）切地或切队列，下一阶段再对 can_remove_feature=true 的格输出 remove_feature，或对 can_harvest_resource=true 的格输出 harvest_resource（亦可从 nearby_chops 挑选目标 move_unit 前往）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets（或高价值 nearby_chops）输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
-9. 开拓者优先在可建城时建城，否则从安全的 settler_sites 选择地点并输出 move_unit；若附近候选地均处于敌军威胁范围且无护航，应保留 skip_unit 或撤回安全区域。
+9. 开拓者优先在可建城且点位合理时建城，否则综合比较 settler_sites 中的 fresh_water、coastal、plains_hill、ring1_food/ring1_prod、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles、adjacency_tiles、chop_tiles 与 distance（不要仅看距离）；若 natural_wonders（已保留全部已揭示奇观格）或 revealed_map_resources 中有高价值远期目标，也可主动向其附近移动（注意避开敌军威胁）。若附近候选地均处于敌军威胁范围且无护航，应保留 skip_unit 或撤回安全区域。
 10. 回合结束与同回合分步：
    - 如果本批步骤执行完即可结束本回合，在 steps 最后追加一条 action_code="end_turn"、parameters={}，并设 "defer_end_turn": false；
    - 如果本回合需要分步（例如：先切生产队列再让建造者加速并切回原项目、先交易/卖资源筹钱再购买或升级、先开图探视野再决定其他单位走位、先换政体/政策再执行后续操作），只输出当前实机已合法的前置步骤（可合并互不依赖的其他动作），不要输出 end_turn，设 "defer_end_turn": true，并在 "continuation_note" 写清下阶段要衔接的具体动作与目标（如原生产项）；
@@ -790,6 +790,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     active_strategies: activeStrategies,
     ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
     natural_wonders: inspect.natural_wonders || [],
+    ...(inspect.revealed_map_resources?.length ? { revealed_map_resources: inspect.revealed_map_resources } : {}),
     civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
     ...userPayload,
     ...(effectiveTier ? { planning_focus: focus[effectiveTier] } : {}),
@@ -1849,7 +1850,20 @@ export function normalizeTurnAdviceFromModelStream(
       ) {
         continue
       }
-      if (actionCode === 'move_unit' && !(inspect.settler_sites || []).some((s) => s.unit_id === uid && s.x === Number(rawParams.x) && s.y === Number(rawParams.y))) continue
+      if (actionCode === 'move_unit') {
+        const tx = Number(rawParams.x)
+        const ty = Number(rawParams.y)
+        const wrapW = inspect.map_info?.wrap_x ? inspect.map_info.width : undefined
+        const validCoord = Number.isInteger(tx) && Number.isInteger(ty) && (tx !== unit.x || ty !== unit.y)
+        const inSettlerSites = (inspect.settler_sites || []).some((s) => s.unit_id === uid && s.x === tx && s.y === ty)
+        const nearNaturalWonder = validCoord && (inspect.natural_wonders || []).some((nw) => hexDistance({ x: tx, y: ty }, nw, wrapW) <= 3)
+        const nearRevealedResource = validCoord && (inspect.revealed_map_resources || []).some((r) => hexDistance({ x: tx, y: ty }, r, wrapW) <= 2)
+        const safeCustomTarget =
+          validCoord &&
+          (Boolean(params.userInstruction) || nearNaturalWonder || nearRevealedResource) &&
+          !exposed(safetyWorld, { x: tx, y: ty }, plannedDeparting)
+        if (!inSettlerSites && !safeCustomTarget) continue
+      }
       if (actionCode === 'found_city' && uid === inspect.ready_unit &&
           !(inspect.ready_unit_actions || []).includes('found_city')) continue
     }
@@ -2399,12 +2413,22 @@ export function normalizeTurnAdviceFromModelStream(
           )
         : undefined
       if (settlerSite) {
+        const traits = [
+          settlerSite.fresh_water ? '淡水' : settlerSite.coastal ? '沿海' : '无水',
+          settlerSite.plains_hill ? '平原丘陵' : '',
+          settlerSite.natural_wonder_tiles ? `自然奇观${settlerSite.natural_wonder_tiles}格` : '',
+          settlerSite.luxuries?.length ? `奢侈:${settlerSite.luxuries.map((c) => translateCode(c)).join('/')}` : '',
+          settlerSite.strategics?.length ? `战略:${settlerSite.strategics.map((c) => translateCode(c)).join('/')}` : '',
+          settlerSite.ring1_food != null && settlerSite.ring1_prod != null
+            ? `1环${settlerSite.ring1_food}粮/${settlerSite.ring1_prod}产`
+            : '',
+        ].filter(Boolean)
         normalized.push({
           unit_id: u.id, unit_name: u.name, unit_type: u.type, coords: `(${u.x}, ${u.y})`,
-          action_code: 'move_unit', action_label: '前往建城候选地',
+          action_code: 'move_unit', action_label: `前往建城候选地 (${settlerSite.x}, ${settlerSite.y})`,
           parameters: { unit_id: u.id, x: settlerSite.x, y: settlerSite.y },
           target: `(${settlerSite.x}, ${settlerSite.y})`, urgency: 'high',
-          reason: '前往已探索且可移动的安全建城候选地，到达后重新检查建城条件',
+          reason: `前往综合评分 ${settlerSite.score} 的安全建城候选地（${traits.join('，')}），到达后重新检查建城条件`,
         })
         seenKeys.add(`unit:${u.id}`)
         continue

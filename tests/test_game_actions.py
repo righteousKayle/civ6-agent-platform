@@ -690,3 +690,59 @@ assert(lastOp == 21 and next(lastOpParams) == nil)
         self.assertEqual(rc, 0, "Lua script failed to compile")
         rc = lua.lua_pcallk(state, 0, 0, 0, 0, None)
         self.assertEqual(rc, 0, "Lua handler assertions failed")
+
+    def test_inspect_parses_enriched_settler_sites_and_revealed_resources(self):
+        core = [
+            "true", "NONE", "false", "false", "TECH_MINING", "CIVIC_CODE_OF_LAWS",
+            "", "", "262144,UNIT_SETTLER,10,12,2,0,-1", "65536,10,10,3,0,-",
+            "", "", "262144", "", "", "skip_unit",
+            "observed", "", "",
+        ]
+        extra = [""] * 40
+        extra[7] = "~~FEATURE_RORIMA:15:14,FEATURE_RORIMA:16:14"
+        extra[12] = "262144,14,13,4,68,true;262144,11,15,3,26,false"
+        extra[15] = "0"
+        extra[38] = "262144~14~13~0~1~12~9~2~1~3~RESOURCE_SILK,RESOURCE_COFFEE~RESOURCE_IRON~RESOURCE_WHEAT~FEATURE_RORIMA;262144~11~15~1~0~8~6~0~0~1~~~~"
+        extra[39] = "15~13~LUXURY~RESOURCE_SILK~-1;18~12~STRATEGIC~RESOURCE_HORSES~-1"
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        self.assertEqual(len(inspected["natural_wonders"]), 2)
+        self.assertEqual(inspected["natural_wonders"][1], {"feature": "FEATURE_RORIMA", "x": 16, "y": 14})
+
+        s0 = inspected["settler_sites"][0]
+        self.assertEqual(s0["score"], 68)
+        self.assertTrue(s0["fresh_water"])
+        self.assertFalse(s0["coastal"])
+        self.assertTrue(s0["plains_hill"])
+        self.assertEqual(s0["ring1_food"], 12)
+        self.assertEqual(s0["ring1_prod"], 9)
+        self.assertEqual(s0["natural_wonder_tiles"], 2)
+        self.assertEqual(s0["adjacency_tiles"], 1)
+        self.assertEqual(s0["chop_tiles"], 3)
+        self.assertEqual(s0["luxuries"], ["RESOURCE_SILK", "RESOURCE_COFFEE"])
+        self.assertEqual(s0["strategics"], ["RESOURCE_IRON"])
+        self.assertEqual(s0["bonuses"], ["RESOURCE_WHEAT"])
+        self.assertEqual(s0["natural_wonders"], ["FEATURE_RORIMA"])
+
+        self.assertEqual(
+            inspected["revealed_map_resources"],
+            [
+                {"x": 15, "y": 13, "kind": "LUXURY", "code": "RESOURCE_SILK", "owner": -1},
+                {"x": 18, "y": 12, "kind": "STRATEGIC", "code": "RESOURCE_HORSES", "owner": -1},
+            ],
+        )
+
+    def test_inspect_lua_syntax_valid(self):
+        library = ctypes.util.find_library('lua5.3')
+        if not library:
+            self.skipTest('Lua 5.3 runtime unavailable')
+        lua = ctypes.CDLL(library)
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.luaL_loadstring.restype = ctypes.c_int
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        self.addCleanup(lua.lua_close, state)
+        source = Path('civ6_advisor/actions/inspect.lua').read_text(encoding='utf-8')
+        self.assertEqual(lua.luaL_loadstring(state, source.encode('utf-8')), 0, "inspect.lua failed to compile")

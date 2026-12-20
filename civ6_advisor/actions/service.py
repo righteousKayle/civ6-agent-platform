@@ -779,6 +779,38 @@ class ActionService:
                         })
             if builder_chops:
                 result["builder_chops"] = builder_chops
+        if len(extra) >= 39 and extra[38]:
+            site_index = {(s["unit_id"], s["x"], s["y"]): s for s in result["settler_sites"]}
+            for row in filter(None, extra[38].split(";")):
+                sp = row.split("~", 13)
+                if len(sp) >= 14 and sp[0].isdigit():
+                    key = (int(sp[0]), int(sp[1]), int(sp[2]))
+                    if key in site_index:
+                        site_index[key].update({
+                            "coastal": sp[3] == "1",
+                            "plains_hill": sp[4] == "1",
+                            "ring1_food": int(float(sp[5])) if sp[5] else 0,
+                            "ring1_prod": int(float(sp[6])) if sp[6] else 0,
+                            "natural_wonder_tiles": int(float(sp[7])) if sp[7] else 0,
+                            "adjacency_tiles": int(float(sp[8])) if sp[8] else 0,
+                            "chop_tiles": int(float(sp[9])) if sp[9] else 0,
+                            "luxuries": [x for x in sp[10].split(",") if x],
+                            "strategics": [x for x in sp[11].split(",") if x],
+                            "bonuses": [x for x in sp[12].split(",") if x],
+                            "natural_wonders": [x for x in sp[13].split(",") if x],
+                        })
+        result["revealed_map_resources"] = []
+        if len(extra) >= 40 and extra[39]:
+            for row in filter(None, extra[39].split(";")):
+                rp = row.split("~", 4)
+                if len(rp) >= 5:
+                    result["revealed_map_resources"].append({
+                        "x": int(rp[0]),
+                        "y": int(rp[1]),
+                        "kind": rp[2],
+                        "code": rp[3],
+                        "owner": int(rp[4]),
+                    })
         return result
 
     def inspect_map(self, game):

@@ -1087,3 +1087,68 @@ test('city tile management, builder chop/harvest, and queue append normalize and
     'confirmed',
   )
 })
+
+test('settler allows safe moves toward revealed natural wonders and resources beyond candidate list', () => {
+  const inspect = makeRichInspect()
+  inspect.blocker = 'NO_ENDTURN_BLOCKING'
+  inspect.dialogue = undefined
+  inspect.map_info = { width: 60, height: 40, wrap_x: true }
+  inspect.units = {
+    '262144': { x: 10, y: 12, moves: 2, damage: 0, activity: -1, type: 'UNIT_SETTLER' },
+  }
+  inspect.unit_actions = { '262144': ['skip_unit'] }
+  inspect.natural_wonders = [
+    { feature: 'FEATURE_RORIMA', x: 24, y: 12 },
+    { feature: 'FEATURE_RORIMA', x: 25, y: 12 },
+  ]
+  inspect.revealed_map_resources = [
+    { x: 18, y: 18, kind: 'LUXURY', code: 'RESOURCE_SILK', owner: -1 },
+  ]
+  inspect.settler_sites = [
+    {
+      unit_id: 262144, x: 12, y: 12, distance: 2, score: 42, fresh_water: true,
+      coastal: false, plains_hill: true, ring1_food: 11, ring1_prod: 8,
+      natural_wonder_tiles: 0, luxuries: ['RESOURCE_COFFEE'],
+    },
+  ]
+  inspect.visible_hostiles = []
+
+  const units = [{ id: 262144, name: '开拓者', type: '开拓者', raw_type: 'UNIT_SETTLER', x: 10, y: 12, mp: 2, hp: 100 }]
+  const baseParams = {
+    inspect, units, cities: [], strategies: [],
+    config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
+  }
+
+  // Move near a far natural wonder is accepted
+  const toWonder = normalizeTurnAdviceFromModelStream(baseParams, {
+    content: JSON.stringify({
+      steps: [{ action_code: 'move_unit', parameters: { unit_id: 262144, x: 22, y: 12 } }],
+    }),
+    reasoning: '',
+    elapsed_ms: 0,
+  })
+  assert.equal(toWonder.unit_final_actions.find((s) => s.unit_id === 262144)?.parameters.x, 22)
+
+  // Move near a far revealed luxury resource is accepted
+  const toRes = normalizeTurnAdviceFromModelStream(baseParams, {
+    content: JSON.stringify({
+      steps: [{ action_code: 'move_unit', parameters: { unit_id: 262144, x: 18, y: 17 } }],
+    }),
+    reasoning: '',
+    elapsed_ms: 0,
+  })
+  assert.equal(toRes.unit_final_actions.find((s) => s.unit_id === 262144)?.parameters.x, 18)
+
+  // Arbitrary ungrounded tile falls back to the enriched settler_site with descriptive traits
+  const fallback = normalizeTurnAdviceFromModelStream(baseParams, {
+    content: JSON.stringify({
+      steps: [{ action_code: 'move_unit', parameters: { unit_id: 262144, x: 40, y: 30 } }],
+    }),
+    reasoning: '',
+    elapsed_ms: 0,
+  })
+  const fallbackSettler = fallback.unit_final_actions.find((s) => s.unit_id === 262144)
+  assert.equal(fallbackSettler?.parameters.x, 12)
+  assert.match(fallbackSettler?.reason || '', /平原丘陵/)
+  assert.match(fallbackSettler?.reason || '', /42/)
+})

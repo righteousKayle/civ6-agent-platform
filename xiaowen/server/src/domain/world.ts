@@ -70,6 +70,7 @@ export interface WorldState {
   researchDetails?: LiveInspectResult["research_details"]
   strategicContext?: LiveInspectResult["strategic_context"]
   settlerSites?: LiveInspectResult["settler_sites"]
+  revealedMapResources?: LiveInspectResult['revealed_map_resources']
   purchaseOptions?: LiveInspectResult['purchase_options']
   terminal?: TerminalResult
   techCount?: number
@@ -307,6 +308,7 @@ export function buildWorldStateFromBridge(
     researchDetails:inspect.research_details,
     strategicContext:inspect.strategic_context,
     settlerSites:inspect.settler_sites,
+    revealedMapResources: Array.isArray(inspect.revealed_map_resources) ? [...inspect.revealed_map_resources] : [],
     cityBuildings: inspect.city_buildings,
     victoryProgress: inspect.victory_progress,
     militaryStrength: inspect.military_strength,
@@ -480,6 +482,7 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     research_details:w.researchDetails,
     strategic_context:w.strategicContext,
     settler_sites:w.settlerSites,
+    revealed_map_resources: w.revealedMapResources,
     city_buildings: w.cityBuildings,
     available_policies: w.availablePolicies,
     available_governments: w.availableGovernments,

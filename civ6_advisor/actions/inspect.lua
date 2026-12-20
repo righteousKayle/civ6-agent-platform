@@ -960,11 +960,11 @@ local function inspect()
                     local fIdx = plot.GetFeatureType and plot:GetFeatureType() or -1
                     if fIdx >= 0 then
                         local fRow = GameInfo.Features[fIdx]
-                        if fRow and (fRow.NaturalWonder == true or fRow.NaturalWonder == 1) and not seenNW[fRow.FeatureType] then
+                        if fRow and (fRow.NaturalWonder == true or fRow.NaturalWonder == 1) and not seenNW[idx] then
                             local px, py = plot:GetX(), plot:GetY()
                             local okRev, rev = pcall(vis.IsRevealed, vis, px, py)
                             if okRev and rev then
-                                seenNW[fRow.FeatureType] = true
+                                seenNW[idx] = true
                                 table.insert(natWonderParts, table.concat({fRow.FeatureType, px, py}, ":"))
                             end
                         end
@@ -1573,63 +1573,332 @@ local function inspect()
 
     -- Candidate sites are heuristics from revealed terrain, not a promise that founding will succeed.
     local settlerSites = {}
+    local settlerDetailsRows = {}
+    local revealedResourceRows = {}
     local vis = PlayersVisibility and PlayersVisibility[me]
     if vis and Map.GetGridSize and Map.GetPlotDistance then
         local width, height = Map.GetGridSize()
-        for _, unit in player:GetUnits():Members() do
-            local row = GameInfo.Units[unit:GetType()]
-            if row and row.UnitType == "UNIT_SETTLER" then
-                local ux, uy = unit:GetX(), unit:GetY()
-                local sites = {}
-                for dy = -7, 7 do
-                    for dx = -7, 7 do
-                        local x, y = ux + dx, uy + dy
-                        if x >= 0 and x < width and y >= 0 and y < height and Map.GetPlotDistance(ux, uy, x, y) <= 7 then
-                            local okV, revealed = pcall(vis.IsRevealed, vis, x, y)
-                            local p = okV and revealed and Map.GetPlot(x, y) or nil
-                            if p and not p:IsWater() and not p:IsImpassable() and not p:IsMountain() then
-                                local owner = p:GetOwner()
-                                local valid = owner == -1 or owner == me
-                                for _, city in player:GetCities():Members() do
-                                    if Map.GetPlotDistance(x, y, city:GetX(), city:GetY()) < 4 then valid = false end
-                                end
-                                if valid then
-                                    for cy = math.max(0, y - 3), math.min(height - 1, y + 3) do
-                                        for cx = math.max(0, x - 3), math.min(width - 1, x + 3) do
-                                            if Map.GetPlotDistance(x, y, cx, cy) < 4 then
-                                                local seen, isRevealed = pcall(vis.IsRevealed, vis, cx, cy)
-                                                local cp = seen and isRevealed and Map.GetPlot(cx, cy) or nil
-                                                if cp and cp.IsCity and cp:IsCity() then valid = false end
+        local wrapX = false
+        if Map.IsWrapX then
+            local okWX, wx = pcall(Map.IsWrapX)
+            wrapX = okWX and wx == true
+        end
+        local function normX(x)
+            if wrapX then return x % width end
+            if x < 0 or x >= width then return nil end
+            return x
+        end
+        local playerResources = player.GetResources and player:GetResources() or nil
+        local function resourceOwnedCount(rIdx)
+            if not playerResources or not playerResources.GetResourceAmount then return 0 end
+            local okA, amt = pcall(playerResources.GetResourceAmount, playerResources, rIdx)
+            return (okA and type(amt) == "number") and amt or 0
+        end
+        local function resourceVisible(rIdx)
+            if not playerResources or not playerResources.IsResourceVisible then return true end
+            local okV, v = pcall(playerResources.IsResourceVisible, playerResources, rIdx)
+            return (not okV) or v == true
+        end
+        local yieldIdx = {
+            FOOD = GameInfo.Yields and GameInfo.Yields.YIELD_FOOD and GameInfo.Yields.YIELD_FOOD.Index or 0,
+            PROD = GameInfo.Yields and GameInfo.Yields.YIELD_PRODUCTION and GameInfo.Yields.YIELD_PRODUCTION.Index or 1,
+            GOLD = GameInfo.Yields and GameInfo.Yields.YIELD_GOLD and GameInfo.Yields.YIELD_GOLD.Index or 2,
+            SCI = GameInfo.Yields and GameInfo.Yields.YIELD_SCIENCE and GameInfo.Yields.YIELD_SCIENCE.Index or 3,
+            CUL = GameInfo.Yields and GameInfo.Yields.YIELD_CULTURE and GameInfo.Yields.YIELD_CULTURE.Index or 4,
+            FAITH = GameInfo.Yields and GameInfo.Yields.YIELD_FAITH and GameInfo.Yields.YIELD_FAITH.Index or 5,
+        }
+        local function plotYield(p, yIdx)
+            if not p or not p.GetYield then return 0 end
+            local okY, yv = pcall(p.GetYield, p, yIdx)
+            return (okY and type(yv) == "number") and yv or 0
+        end
+        local function sortedKeys(tbl, limit)
+            local keys = {}
+            for k in pairs(tbl) do table.insert(keys, k) end
+            table.sort(keys)
+            if limit and #keys > limit then
+                local out = {}
+                for i = 1, limit do out[i] = keys[i] end
+                return out
+            end
+            return keys
+        end
+        local function scoreCitySite(cx, cy, centerPlot, dist)
+            local water = centerPlot.IsFreshWater and centerPlot:IsFreshWater() or false
+            local coastal = centerPlot.IsCoastalLand and centerPlot:IsCoastalLand() or false
+            local score = water and 20 or (coastal and 10 or 0)
+
+            local cTerrIdx = centerPlot.GetTerrainType and centerPlot:GetTerrainType() or -1
+            local cTerrRow = (cTerrIdx >= 0 and GameInfo.Terrains) and GameInfo.Terrains[cTerrIdx] or nil
+            local cTerrType = cTerrRow and cTerrRow.TerrainType or ""
+            local isPlainsHill = (cTerrType == "TERRAIN_PLAINS_HILLS")
+            if isPlainsHill then
+                score = score + 6
+            elseif cTerrType:find("_HILLS") then
+                score = score + 2
+            end
+
+            local foodR1, prodR1 = 0, 0
+            local yieldScore = 0
+            local nwCount, nwRing3, adjCount, chopCount = 0, 0, 0, 0
+            local luxScore, stratScore, bonusScore = 0, 0, 0
+            local luxSet, stratSet, bonusSet, nwSet = {}, {}, {}, {}
+            local seen = {}
+
+            for ry = -3, 3 do
+                local ty = cy + ry
+                if ty >= 0 and ty < height then
+                    for rx = -3, 3 do
+                        local tx = normX(cx + rx)
+                        if tx ~= nil then
+                            local d = Map.GetPlotDistance(cx, cy, tx, ty)
+                            if d >= 1 and d <= 3 then
+                                local pIdx = ty * width + tx
+                                if not seen[pIdx] then
+                                    seen[pIdx] = true
+                                    local okRev, rev = pcall(vis.IsRevealed, vis, tx, ty)
+                                    local tp = okRev and rev and Map.GetPlot(tx, ty) or nil
+                                    if tp then
+                                        local tOwner = tp:GetOwner()
+                                        local fIdx = tp.GetFeatureType and tp:GetFeatureType() or -1
+                                        local fRow = (fIdx >= 0 and GameInfo.Features) and GameInfo.Features[fIdx] or nil
+                                        local fType = fRow and fRow.FeatureType or ""
+                                        local isNW = fRow and (fRow.NaturalWonder == true or fRow.NaturalWonder == 1)
+                                        if isNW then
+                                            nwSet[fType] = true
+                                            if d <= 2 then
+                                                nwCount = nwCount + 1
+                                            else
+                                                nwRing3 = nwRing3 + 1
                                             end
                                         end
-                                    end
-                                end
-                                for hostile in string.gmatch(hostiles or "", "[^;]+") do
-                                    local _, _, _, hx, hy = string.match(hostile, "^([^,]+),([^,]+),([^,]+),([^,]+),([^,]+)")
-                                    if hx and hy and Map.GetPlotDistance(x, y, tonumber(hx), tonumber(hy)) <= 2 then valid = false end
-                                end
-                                if valid and (x ~= ux or y ~= uy) then
-                                    local args = {[UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y}
-                                    local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, args)
-                                    if okMove and canMove then
-                                        local water = p.IsFreshWater and p:IsFreshWater() or false
-                                        local coastal = p.IsCoastalLand and p:IsCoastalLand() or false
-                                        local dist = Map.GetPlotDistance(ux, uy, x, y)
-                                        local score = (water and 20 or coastal and 10 or 0) - dist
-                                        table.insert(sites, {x=x, y=y, distance=dist, score=score, water=water})
+
+                                        if d <= 2 and (tOwner == -1 or tOwner == me) then
+                                            local yf = plotYield(tp, yieldIdx.FOOD)
+                                            local yp = plotYield(tp, yieldIdx.PROD)
+                                            local yg = plotYield(tp, yieldIdx.GOLD)
+                                            local ys = plotYield(tp, yieldIdx.SCI)
+                                            local yc = plotYield(tp, yieldIdx.CUL)
+                                            local yfa = plotYield(tp, yieldIdx.FAITH)
+                                            if d == 1 then
+                                                foodR1 = foodR1 + yf
+                                                prodR1 = prodR1 + yp
+                                                yieldScore = yieldScore + (yf + yp) * 1.5 + (yg + ys + yc + yfa) * 0.8
+                                            else
+                                                yieldScore = yieldScore + (yf + yp) * 0.6 + (yg + ys + yc + yfa) * 0.35
+                                            end
+
+                                            local isMtn = tp.IsMountain and tp:IsMountain() or false
+                                            if isMtn or fType == "FEATURE_GEOTHERMAL_FISSURE" or fType == "FEATURE_REEF" then
+                                                adjCount = adjCount + 1
+                                            end
+                                            if fType == "FEATURE_FOREST" or fType == "FEATURE_JUNGLE" then
+                                                chopCount = chopCount + 1
+                                            end
+
+                                            local rIdx = tp.GetResourceType and tp:GetResourceType() or -1
+                                            if rIdx >= 0 and GameInfo.Resources and resourceVisible(rIdx) then
+                                                local rRow = GameInfo.Resources[rIdx]
+                                                if rRow then
+                                                    local rClass = rRow.ResourceClassType or ""
+                                                    if rClass == "RESOURCECLASS_LUXURY" then
+                                                        luxSet[rRow.ResourceType] = true
+                                                        local owned = resourceOwnedCount(rIdx)
+                                                        luxScore = luxScore + (owned >= 1 and 5 or 8)
+                                                    elseif rClass == "RESOURCECLASS_STRATEGIC" then
+                                                        stratSet[rRow.ResourceType] = true
+                                                        stratScore = stratScore + 7
+                                                    elseif rClass == "RESOURCECLASS_BONUS" then
+                                                        bonusSet[rRow.ResourceType] = true
+                                                        bonusScore = bonusScore + 3
+                                                    end
+                                                end
+                                            end
+                                        end
                                     end
                                 end
                             end
                         end
                     end
                 end
-                table.sort(sites, function(a,b) if a.score ~= b.score then return a.score > b.score end if a.x ~= b.x then return a.x < b.x end return a.y < b.y end)
+            end
+
+            score = score
+                + math.min(24, luxScore)
+                + math.min(21, stratScore)
+                + math.min(12, bonusScore)
+                + math.min(36, nwCount * 12)
+                + math.min(8, nwRing3 * 4)
+                + math.min(10, adjCount * 2)
+                + math.min(6, chopCount)
+                + yieldScore * 0.5
+                - dist * 1.5
+            score = math.floor(score + 0.5)
+
+            return {
+                x = cx, y = cy, distance = dist, score = score,
+                water = water, coastal = coastal, plainsHill = isPlainsHill,
+                foodR1 = foodR1, prodR1 = prodR1,
+                nwCount = nwCount, adjCount = adjCount, chopCount = chopCount,
+                luxuries = sortedKeys(luxSet, 6),
+                strategics = sortedKeys(stratSet, 6),
+                bonuses = sortedKeys(bonusSet, 6),
+                nwTypes = sortedKeys(nwSet, 4),
+            }
+        end
+
+        local hostileCoords = {}
+        for hostile in string.gmatch(hostiles or "", "[^;]+") do
+            local _, _, _, hx, hy = string.match(hostile, "^([^,]+),([^,]+),([^,]+),([^,]+),([^,]+)")
+            if hx and hy then table.insert(hostileCoords, {x = tonumber(hx), y = tonumber(hy)}) end
+        end
+
+        local anchors = {}
+        for _, unit in player:GetUnits():Members() do
+            local row = GameInfo.Units[unit:GetType()]
+            if row and row.UnitType == "UNIT_SETTLER" then
+                local ux, uy = unit:GetX(), unit:GetY()
+                table.insert(anchors, {x = ux, y = uy})
+                local preCandidates = {}
+                local seenCell = {}
+                for dy = -10, 10 do
+                    local y = uy + dy
+                    if y >= 0 and y < height then
+                        for dx = -10, 10 do
+                            local x = normX(ux + dx)
+                            if x ~= nil then
+                                local dist = Map.GetPlotDistance(ux, uy, x, y)
+                                local cellKey = y * width + x
+                                if dist <= 10 and not seenCell[cellKey] and (x ~= ux or y ~= uy) then
+                                    seenCell[cellKey] = true
+                                    local okV, revealed = pcall(vis.IsRevealed, vis, x, y)
+                                    local p = okV and revealed and Map.GetPlot(x, y) or nil
+                                    if p and not p:IsWater() and not p:IsImpassable() and not p:IsMountain() then
+                                        local owner = p:GetOwner()
+                                        local valid = owner == -1 or owner == me
+                                        if valid then
+                                            for _, city in player:GetCities():Members() do
+                                                if Map.GetPlotDistance(x, y, city:GetX(), city:GetY()) < 4 then valid = false break end
+                                            end
+                                        end
+                                        if valid then
+                                            for cy = math.max(0, y - 3), math.min(height - 1, y + 3) do
+                                                for cx = -3, 3 do
+                                                    local tx = normX(x + cx)
+                                                    if tx ~= nil and Map.GetPlotDistance(x, y, tx, cy) < 4 then
+                                                        local seenR, isRev = pcall(vis.IsRevealed, vis, tx, cy)
+                                                        local cp = seenR and isRev and Map.GetPlot(tx, cy) or nil
+                                                        if cp and cp.IsCity and cp:IsCity() then valid = false break end
+                                                    end
+                                                end
+                                                if not valid then break end
+                                            end
+                                        end
+                                        if valid then
+                                            for _, h in ipairs(hostileCoords) do
+                                                if Map.GetPlotDistance(x, y, h.x, h.y) <= 2 then valid = false break end
+                                            end
+                                        end
+                                        if valid then
+                                            table.insert(preCandidates, scoreCitySite(x, y, p, dist))
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                table.sort(preCandidates, function(a, b)
+                    if a.score ~= b.score then return a.score > b.score end
+                    if a.distance ~= b.distance then return a.distance < b.distance end
+                    if a.x ~= b.x then return a.x < b.x end
+                    return a.y < b.y
+                end)
+                local sites = {}
+                local checked = 0
+                for i = 1, #preCandidates do
+                    if #sites >= 20 or checked >= 40 then break end
+                    checked = checked + 1
+                    local s = preCandidates[i]
+                    local mArgs = {[UnitOperationTypes.PARAM_X] = s.x, [UnitOperationTypes.PARAM_Y] = s.y}
+                    local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, mArgs)
+                    if okMove and canMove then
+                        table.insert(sites, s)
+                    end
+                end
                 for i = 1, #sites do
                     local s = sites[i]
                     table.insert(settlerSites, table.concat({unit:GetID(), s.x, s.y, s.distance, s.score, tostring(s.water)}, ","))
+                    table.insert(settlerDetailsRows, table.concat({
+                        unit:GetID(), s.x, s.y,
+                        s.coastal and "1" or "0",
+                        s.plainsHill and "1" or "0",
+                        math.floor(s.foodR1 + 0.5),
+                        math.floor(s.prodR1 + 0.5),
+                        s.nwCount, s.adjCount, s.chopCount,
+                        table.concat(s.luxuries, ","),
+                        table.concat(s.strategics, ","),
+                        table.concat(s.bonuses, ","),
+                        table.concat(s.nwTypes, ","),
+                    }, "~"))
                 end
             end
         end
+
+        if #anchors == 0 then
+            for _, city in player:GetCities():Members() do
+                table.insert(anchors, {x = city:GetX(), y = city:GetY()})
+                break
+            end
+        end
+
+        -- Extra[39]: Unclaimed/friendly revealed luxury & strategic resources for expansion direction
+        pcall(function()
+            if not Map.GetPlotCount or not GameInfo.Resources then return end
+            local count = Map.GetPlotCount()
+            local found = {}
+            for idx = 0, count - 1 do
+                local plot = Map.GetPlotByIndex(idx)
+                if plot then
+                    local owner = plot:GetOwner()
+                    if owner == -1 then
+                        local rIdx = plot.GetResourceType and plot:GetResourceType() or -1
+                        if rIdx >= 0 and resourceVisible(rIdx) then
+                            local rRow = GameInfo.Resources[rIdx]
+                            if rRow then
+                                local rClass = rRow.ResourceClassType or ""
+                                if rClass == "RESOURCECLASS_LUXURY" or rClass == "RESOURCECLASS_STRATEGIC" then
+                                    local px, py = plot:GetX(), plot:GetY()
+                                    local okRev, rev = pcall(vis.IsRevealed, vis, px, py)
+                                    if okRev and rev then
+                                        local minDist = 999
+                                        for _, a in ipairs(anchors) do
+                                            local d = Map.GetPlotDistance(a.x, a.y, px, py)
+                                            if d < minDist then minDist = d end
+                                        end
+                                        table.insert(found, {
+                                            x = px, y = py,
+                                            kind = rClass == "RESOURCECLASS_LUXURY" and "LUXURY" or "STRATEGIC",
+                                            code = rRow.ResourceType, owner = owner, dist = minDist,
+                                        })
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            table.sort(found, function(a, b)
+                if a.dist ~= b.dist then return a.dist < b.dist end
+                if a.kind ~= b.kind then return a.kind < b.kind end
+                if a.x ~= b.x then return a.x < b.x end
+                return a.y < b.y
+            end)
+            for i = 1, math.min(#found, 30) do
+                local r = found[i]
+                table.insert(revealedResourceRows, table.concat({r.x, r.y, r.kind, r.code, r.owner}, "~"))
+            end
+        end)
     end
 
     -- Extra[13]: Match metadata & enabled game modes
@@ -2555,7 +2824,8 @@ local function inspect()
         table.concat(activeDistrictSitesList, ";"), table.concat(victoryRows, ";"), militaryStrength, terminal, techCount, civicCount, table.concat(buildOptionRows, ";"), table.concat(researchDetails, ";"),
         table.concat(cityStatusRows, ";"), table.concat(strategicCtxParts, ","),
         religionExtrasStr, table.concat(spyTasksList, ";"), congressStr,
-        table.concat(cityTileMgmtRows, ";"), table.concat(builderExtraRows, ";")}, "|")
+        table.concat(cityTileMgmtRows, ";"), table.concat(builderExtraRows, ";"),
+        table.concat(settlerDetailsRows, ";"), table.concat(revealedResourceRows, ";")}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end
