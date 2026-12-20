@@ -68,11 +68,11 @@ export async function blindJudgePlans(args: {
   const optionB = swapped ? args.baseline : args.proposed
   const complete = args.completionFn ?? runCoachCompletion
 
-  const res = await complete({
+  const baseArgs = {
     messages: [
-      { role: 'system', content: BLIND_JUDGE_SYSTEM_PROMPT },
+      { role: 'system' as const, content: BLIND_JUDGE_SYSTEM_PROMPT },
       {
-        role: 'user',
+        role: 'user' as const,
         content: JSON.stringify({
           world_summary: args.worldSummary,
           observed_issues: args.deductions.slice(0, 6),
@@ -91,12 +91,26 @@ export async function blindJudgePlans(args: {
     ],
     maxTokens: 32768,
     temperature: 0.2,
-    reasoningEffort: 'high',
-    reasoningBudgetTokens: 8192,
+    reasoningEffort: 'high' as const,
+    reasoningBudgetTokens: 16384,
     callSite: 'blind_judge',
-  })
+  }
 
-  const parsed = extractJsonObject(res.content) as { winner?: unknown; reason?: unknown } | null
+  let res = await complete(baseArgs)
+  if (res.truncated) {
+    res = await complete({
+      ...baseArgs,
+      maxTokens: 65536,
+      reasoningBudgetTokens: 16384,
+      callSite: 'blind_judge_retry',
+      messages: [
+        ...baseArgs.messages,
+        { role: 'user', content: '上次输出未完整结束。请精简思考，直接返回合法 JSON：{"winner":"A"|"B"|"tie","reason":"..."}。' },
+      ],
+    })
+  }
+
+  const parsed = res.truncated ? null : (extractJsonObject(res.content) as { winner?: unknown; reason?: unknown } | null)
   const rawWinner = parsed?.winner === 'A' || parsed?.winner === 'B' || parsed?.winner === 'tie' ? parsed.winner : 'tie'
   const reason = typeof parsed?.reason === 'string' ? parsed.reason.trim().slice(0, 160) : '裁判未给出明确倾向'
 

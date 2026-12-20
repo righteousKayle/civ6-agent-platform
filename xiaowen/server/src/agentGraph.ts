@@ -238,6 +238,7 @@ export function createLiveCompletionReporter(
         finishReason: result.finish_reason,
         budgetReached: result.budget_reached,
         outputTruncated: result.truncated,
+        runawayOutput: result.runaway_output,
         incompleteStream: result.incomplete_stream,
         ...(/^(turn_advisor|strategic_plan)/.test(args.callSite || '') ? {
           parseFailed: !extractJsonObject(result.content),
@@ -1194,11 +1195,31 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     const preparedPlan = previousPrepared && (
       previousPrepared.turn_number === world.turn ? previousBatchVerified && previousPrepared.id === state.planId : previousPrepared.status === 'settled'
     ) ? previousPrepared.prepared : undefined
-    const recentModelRequests = adaptive && !protocol ? (await queryAll<{ requests: ModelRequestProfile[] }>(
-      `SELECT learning_json->'modelRequests' AS requests FROM decision_plans WHERE match_id=$1 AND session=$2
-        AND turn_number >= $3::int-8 ORDER BY turn_number DESC,revision DESC LIMIT 12`,
-      [matchId, world.session, world.turn],
-    )).flatMap(row => row.requests || []) : undefined
+    const recentModelRequests = adaptive && !protocol ? (await queryAll<{ request: ModelRequestProfile }>(
+      `WITH reqs AS (
+         SELECT
+           p.turn_number,
+           p.revision,
+           req.ord,
+           req.val,
+           ROW_NUMBER() OVER (
+             PARTITION BY COALESCE(req.val->>'adaptiveTier', '')
+             ORDER BY p.turn_number DESC, p.revision DESC, req.ord DESC
+           ) AS rn
+         FROM decision_plans p
+         CROSS JOIN LATERAL jsonb_array_elements(COALESCE(p.learning_json->'modelRequests', '[]'::jsonb))
+           WITH ORDINALITY AS req(val, ord)
+         WHERE p.match_id = $1
+           AND p.session = $2
+           AND COALESCE(req.val->>'adaptiveTier', '') <> ''
+           AND COALESCE(req.val->>'callSite', 'turn_advisor') = 'turn_advisor'
+       )
+       SELECT val AS request
+       FROM reqs
+       WHERE rn <= 6
+       ORDER BY turn_number DESC, revision DESC, ord DESC`,
+      [matchId, world.session],
+    )).map((row) => row.request) : undefined
     const result = await reviewedPlan(
       world,
       {

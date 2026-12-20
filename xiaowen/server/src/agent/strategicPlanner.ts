@@ -1160,41 +1160,47 @@ export async function generateStrategicPlan(args: {
     topP: 0.9,
     presencePenalty: 0.4,
     reasoningEffort: 'high',
-    reasoningBudgetTokens: compact
-      ? (args.triggerReason === 'initial' ? 12288 : 8192)
-      : 32768,
+    reasoningBudgetTokens: compact ? 16384 : 32768,
     priority: 'checkpoint',
     callSite: 'strategic_plan',
     matchId: args.matchId,
     turnNumber: world.turn,
   })
 
-  let doc = streamed.truncated || streamed.incomplete_stream ? null : parseStrategicPlanResponse(streamed.content, parseArgs)
+  let doc = streamed.truncated || streamed.incomplete_stream || streamed.runaway_output
+    ? null
+    : parseStrategicPlanResponse(streamed.content, parseArgs)
   let totalElapsedMs = streamed.elapsed_ms
   let totalUsage = usageToTurnContext(streamed.usage)
   let parseError: string | undefined
 
-  // Retry invalid JSON once, restoring the full budget after a compact attempt.
+  // Retry invalid JSON once, restoring the full budget after a compact attempt or adjusting penalty on runaway output.
   if (!doc) {
     const firstFinish = streamed.finish_reason || 'unknown'
     const firstLen = streamed.content.trim().length
-    console.warn(
-      `[strategic-plan] first attempt parse failed (finish_reason=${firstFinish}, content_len=${firstLen}, reasoning_len=${streamed.reasoning.length}), retrying structured output...`,
+    const runawayOrBloated = Boolean(
+      streamed.runaway_output || (streamed.truncated && firstLen > 16000 && !streamed.budget_reached),
     )
+    console.warn(
+      `[strategic-plan] first attempt parse failed (finish_reason=${firstFinish}, content_len=${firstLen}, reasoning_len=${streamed.reasoning.length}, runaway=${Boolean(streamed.runaway_output)}), retrying structured output...`,
+    )
+    const retryBudget = runawayOrBloated ? 16384 : compact ? 32768 : 16384
     const retry = await runCompletion({
       messages: [
         { role: 'system', content: STRATEGIC_PLAN_SYSTEM_PROMPT },
         {
           role: 'user',
-          content: `${userJson}\n\n注意：上一次生成未输出完整合法 JSON。请不要长篇思考，直接输出单个合法 JSON 对象（必须包含 phase_name、horizon_turns、grand_thesis、milestones、tech_focus、civic_focus、city_roles、diplomacy_stance、resource_reservations、revision_reason）。`,
+          content: runawayOrBloated
+            ? `${userJson}\n\n注意：上一次生成出现正文复读或异常膨胀已被中止。请严禁重复输出，直接返回单个精简合法 JSON 对象（必须包含 phase_name、horizon_turns、grand_thesis、milestones、tech_focus、civic_focus、city_roles、diplomacy_stance、resource_reservations、revision_reason）。`
+            : `${userJson}\n\n注意：上一次生成未输出完整合法 JSON。请不要长篇思考，直接输出单个合法 JSON 对象（必须包含 phase_name、horizon_turns、grand_thesis、milestones、tech_focus、civic_focus、city_roles、diplomacy_stance、resource_reservations、revision_reason）。`,
         },
       ],
-      maxTokens: compact ? 65536 : 16384,
-      temperature: 0.3,
+      maxTokens: 65536,
+      temperature: runawayOrBloated ? 0.25 : 0.3,
       topP: 0.9,
-      presencePenalty: 0.8,
-      reasoningEffort: compact ? 'high' : 'low',
-      reasoningBudgetTokens: compact ? 16384 : 8192,
+      presencePenalty: runawayOrBloated ? 1.2 : 0.8,
+      reasoningEffort: compact && !runawayOrBloated ? 'high' : 'low',
+      reasoningBudgetTokens: retryBudget,
       priority: 'checkpoint',
       callSite: 'strategic_plan_retry',
       matchId: args.matchId,
@@ -1211,11 +1217,16 @@ export async function generateStrategicPlan(args: {
         cached_tokens: totalUsage.cached_tokens + retryUsage.cached_tokens,
         reasoning_tokens: totalUsage.reasoning_tokens + retryUsage.reasoning_tokens,
         calls: totalUsage.calls + retryUsage.calls,
+        ...(totalUsage.truncated_calls || retryUsage.truncated_calls
+          ? { truncated_calls: (totalUsage.truncated_calls || 0) + (retryUsage.truncated_calls || 0) }
+          : {}),
       }
     } else {
       totalUsage = totalUsage || retryUsage
     }
-    doc = retry.truncated || retry.incomplete_stream ? null : parseStrategicPlanResponse(retry.content, parseArgs)
+    doc = retry.truncated || retry.incomplete_stream || retry.runaway_output
+      ? null
+      : parseStrategicPlanResponse(retry.content, parseArgs)
     if (!doc) {
       parseError = `两次生成均未解析出合法战略 JSON（首轮 finish=${firstFinish} len=${firstLen}，重试 finish=${retry.finish_reason || 'unknown'} len=${retry.content.trim().length}）`
       console.warn(`[strategic-plan] ${parseError}`)

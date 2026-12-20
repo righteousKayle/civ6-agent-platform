@@ -10,7 +10,13 @@ import {
 import type { buildTurnStrategicContext } from './strategicPlanner.js'
 import { cityHealth, compareHousingOptions, estimateEmpireAmenityDelta } from "../domain/cityHealth.js"
 import { allowsPreparedPlanning, buildPreparedPlan, preparedDecisionGuard, preparedFollowUpIsLegal, type PreparedTurnPlan } from './preparedPlan.js'
-import { isBoundedDialogue, turnPlanningEffort, type AdaptiveTier } from './planningEffort.js'
+import {
+  adjustAdaptiveReasoningBudget,
+  isBoundedDialogue,
+  turnPlanningEffort,
+  type AdaptiveBudgetHistoryItem,
+  type AdaptiveTier,
+} from './planningEffort.js'
 import { chooseTurnStrategies, inlineTurnStrategies, type StrategySelection } from './strategySelection.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
@@ -271,7 +277,7 @@ export interface TurnPlanningInput {
   forceFullReview?: boolean
   enablePreparedPlanning?: boolean
   preparedPlan?: PreparedTurnPlan
-  recentModelRequests?: Array<{ adaptiveTier?: AdaptiveTier; reasoningBudgetTokens?: number; budgetReached?: boolean }>
+  recentModelRequests?: AdaptiveBudgetHistoryItem[]
   riskFeedback?: string[]
   advisoryReview?: Pick<LocalModelTurnAdvice,
     'turn_summary' | 'unit_final_actions' | 'commitments' | 'plan_updates' |
@@ -676,13 +682,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     complex: actionableUnits.length >= 6 || idleProductionCityIds.length >= 3,
   })
 
-  const previousBudgetHit = tier ? params.recentModelRequests?.find(r => r.adaptiveTier === tier && r.budgetReached) : undefined
-  const limit = tier === 'quiet' ? 2048 : tier === 'routine' || tier === 'continuation' || tier === 'review' ? 8192 : 32768
-  const adjustedBudget = previousBudgetHit?.reasoningBudgetTokens
-    ? Math.max(baseProfile.reasoningBudgetTokens, Math.min(limit, previousBudgetHit.reasoningBudgetTokens * 2))
-    : baseProfile.reasoningBudgetTokens
-  const profile = { ...baseProfile, reasoningBudgetTokens: adjustedBudget,
-    maxTokens: adjustedBudget > baseProfile.reasoningBudgetTokens ? Math.max(baseProfile.maxTokens, adjustedBudget + 8192) : baseProfile.maxTokens }
+  const profile = adjustAdaptiveReasoningBudget(tier, baseProfile, params.recentModelRequests)
 
   const prepared = params.preparedPlan
   if (prepared && allowsPreparedPlanning(params) && inspect.turn <= prepared.untilTurn && inspect.turn >= prepared.fromTurn &&
@@ -809,10 +809,12 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
 
   const normalizeResponse = (response: Awaited<ReturnType<typeof streamLocalChatCompletion>>) => {
     const normalized = normalizeTurnAdviceFromModelStream(params, response)
-    if (response.truncated || response.incomplete_stream) {
+    if (response.truncated || response.incomplete_stream || response.runaway_output) {
       return { ...normalized, unit_final_actions: [], plan_updates: [], commitments: [], monitored_domains: [],
         prepared_plan: undefined, request_strategy_refresh: false, defer_end_turn: false, parse_failed: true,
-        parse_error: '模型输出未完整结束，停止提交本批动作并尝试生成完整计划' }
+        parse_error: response.runaway_output
+          ? '检测到模型正文异常复读/膨胀并已提前熔断，停止提交本批动作并重试'
+          : '模型输出未完整结束，停止提交本批动作并尝试生成完整计划' }
     }
     return normalized
   }
@@ -824,13 +826,13 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   // existing decision before considering a costly second strategic inference.
   const originalActions = structuredActionSignatures(streamed.content)
   if (advice.parse_failed && tier && !params.advisoryReview && !streamed.truncated && !streamed.incomplete_stream &&
-      streamed.finish_reason === 'stop' && originalActions && streamed.content.length <= 12000) {
+      !streamed.runaway_output && streamed.finish_reason === 'stop' && originalActions && streamed.content.length <= 12000) {
     const repair = await runCompletion({
       messages: [
         { role: 'system', content: '修复已有文明VI决策 JSON 的语法。仅修正括号、引号、逗号和转义，保持全部原始 action_code、parameters、顺序、理由和承诺，不增加、删除或改写决策。输出一个完整 JSON 对象。若内容缺失无法修复，输出 {}。' },
         { role: 'user', content: streamed.content },
       ],
-      maxTokens: 8192, reasoningEffort: 'low', reasoningBudgetTokens: 2048,
+      maxTokens: 24576, reasoningEffort: 'low', reasoningBudgetTokens: 4096,
       adaptiveTier: 'review', temperature: 0.2, topP: 0.9, callSite: 'turn_advisor_repair',
       matchId: params.matchId, turnNumber: inspect.turn, onDelta: params.onDelta,
     })
@@ -848,23 +850,30 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   }
   // Only replan when a complete valid action batch could not be recovered.
   if (advice.parse_failed && !params.advisoryReview) {
-    // A compact attempt that could not produce a plan falls back to full reasoning.
-    const escalate = Boolean(tier && (streamed.budget_reached || streamed.truncated))
-    // A malformed answer often needs formatting recovery, not a 49k-token rethink.
-    const retryBudget = Math.min(32768, Math.max(escalate ? profile.reasoningBudgetTokens * 2 : profile.reasoningBudgetTokens, 4096))
+    const runawayOrBloated = Boolean(
+      streamed.runaway_output || (streamed.truncated && streamed.content.trim().length > 16000 && !streamed.budget_reached),
+    )
+    // A compact attempt that could not produce a plan due to thinking budget/empty truncation escalates.
+    const escalate = Boolean(tier && !runawayOrBloated && (streamed.budget_reached || streamed.truncated))
+    // For runaway/bloated JSON output, keep thinking budget bounded and raise repetition penalty instead of doubling budget.
+    const retryBudget = runawayOrBloated
+      ? Math.min(profile.reasoningBudgetTokens, 16384)
+      : Math.min(49152, Math.max(escalate ? profile.reasoningBudgetTokens * 2 : profile.reasoningBudgetTokens, 8192))
     if (escalate && retryBudget >= 16384) effectiveTier = 'deep'
     const retryStreamed = await runCompletion({
       messages: [
         { role: 'system', content: systemPrompt + lookaheadPrompt },
         {
           role: 'user',
-          content: `${escalate ? buildUserContent('deep') : userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
+          content: runawayOrBloated
+            ? `${userContent}\n\n注意：上一次生成出现正文复读或异常膨胀已被中止。请严禁重复输出，保持思考简洁，直接输出单个合法精简 JSON 对象（含 thought_process、turn_summary、steps）。`
+            : `${escalate ? buildUserContent('deep') : userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
         },
       ],
-      maxTokens: Math.max(profile.maxTokens, retryBudget + 16384),
+      maxTokens: Math.min(65536, Math.max(profile.maxTokens, retryBudget + 16384)),
       reasoningEffort: profile.reasoningEffort, reasoningBudgetTokens: retryBudget,
       adaptiveTier: effectiveTier,
-      temperature: 0.8,
+      temperature: runawayOrBloated ? 0.7 : 0.8,
       topP: 0.95,
       topK: 20,
       presencePenalty: 1.2,
@@ -2590,7 +2599,7 @@ export async function invokeLocalModelForQuestion(params: {
     }))
 
   const runCompletion = params.completionFn || streamLocalChatCompletion
-  const streamed = await runCompletion({
+  let streamed = await runCompletion({
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: `当前回合局势上下文：\n${contextBlock}` },
@@ -2608,19 +2617,44 @@ export async function invokeLocalModelForQuestion(params: {
     turnNumber: params.turnNumber,
     onDelta: params.onDelta,
   })
+  let totalElapsedMs = streamed.elapsed_ms
+  let contextUsage = usageToTurnContext(streamed.usage)
 
-  const elapsed_ms = streamed.elapsed_ms
+  if (streamed.truncated || streamed.incomplete_stream || streamed.runaway_output) {
+    const retryStreamed = await runCompletion({
+      messages: [
+        { role: 'system', content: systemPrompt },
+        { role: 'user', content: `当前回合局势上下文：\n${contextBlock}` },
+        ...historyMsgs,
+        { role: 'user', content: `${params.question}\n\n注意：上一次回答未完整生成。请精简思考过程，直接给出清晰完整的中文回答。` },
+      ],
+      maxTokens: 65536,
+      temperature: 0.7,
+      topP: 0.95,
+      topK: 20,
+      presencePenalty: 1.0,
+      reasoningEffort: 'high',
+      reasoningBudgetTokens: 16384,
+      callSite: 'turn_qa_retry',
+      turnNumber: params.turnNumber,
+      onDelta: params.onDelta,
+    })
+    totalElapsedMs += retryStreamed.elapsed_ms
+    contextUsage = mergeTurnContextUsage(contextUsage, usageToTurnContext(retryStreamed.usage))
+    streamed = retryStreamed
+  }
+
+  const elapsed_ms = totalElapsedMs
   const rawContent = streamed.content
   const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/)
   const reasoning = (streamed.reasoning || thinkMatch?.[1] || '').trim()
   const cleanedContent = rawContent.replace(/<think>[\s\S]*?<\/think>/g, '').trim()
-  const answer = (streamed.truncated || streamed.incomplete_stream ? '【回答未完整生成】\n' : '') + (
+  const answer = (streamed.truncated || streamed.incomplete_stream || streamed.runaway_output ? '【回答未完整生成】\n' : '') + (
     cleanedContent ||
     (reasoning
       ? `（推理篇幅较长未单独输出正文，以下为小文分析要点）\n\n${reasoning.slice(-600)}`
       : '暂未生成回答，请重试。'))
 
-  const contextUsage = usageToTurnContext(streamed.usage)
   const knowledgeTitles = Array.from(
     new Set([
       ...(identityHit?.title ? [identityHit.title] : []),

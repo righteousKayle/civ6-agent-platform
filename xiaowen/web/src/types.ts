@@ -310,6 +310,7 @@ export interface ModelRequestProfile {
   finishReason?: string
   budgetReached?: boolean
   outputTruncated?: boolean
+  runawayOutput?: boolean
   incompleteStream?: boolean
   parseFailed?: boolean
 }

@@ -2,7 +2,7 @@ import { pool, queryAll, queryOne } from '../db.js'
 
 export interface LlmTruncationEventInput {
   callSite: string
-  eventKind?: 'output' | 'reasoning_budget' | 'incomplete_stream'
+  eventKind?: 'output' | 'reasoning_budget' | 'incomplete_stream' | 'runaway_output'
   provider?: 'local' | 'external_coach'
   model?: string
   matchId?: string | null

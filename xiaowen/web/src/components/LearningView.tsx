@@ -344,7 +344,7 @@ export function LearningView({
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded bg-[rgba(255,181,71,0.16)] px-1.5 py-0.5 text-amber">
-                      {ev.call_site} · {ev.event_kind === 'reasoning_budget' ? '预算触达' : ev.event_kind === 'incomplete_stream' ? '流异常' : '输出截断'}
+                      {ev.call_site} · {ev.event_kind === 'reasoning_budget' ? '预算触达' : ev.event_kind === 'runaway_output' ? '复读熔断' : ev.event_kind === 'incomplete_stream' ? '流异常' : '输出截断'}
                     </span>
                     <span className="text-text">{ev.model || ev.provider}</span>
                     {ev.match_id && (

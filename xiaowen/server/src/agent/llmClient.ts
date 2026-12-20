@@ -24,6 +24,114 @@ export interface StreamDeltaEvent {
 
 export type ReasoningEffort = 'off' | 'low' | 'high' | 'xhigh'
 
+export const MIN_OUTPUT_HEADROOM_TOKENS = 16384
+export const MAX_OUTPUT_TOKENS_CAP = 65536
+export const STRUCTURED_JSON_CALL_SITE_RE = /^(turn_advisor|strategic_plan|strategy_selection)/
+export const RUNAWAY_CONTENT_CHAR_THRESHOLD = 32768
+
+export function isStructuredJsonCallSite(callSite?: string): boolean {
+  return Boolean(callSite && STRUCTURED_JSON_CALL_SITE_RE.test(callSite))
+}
+
+/**
+ * Guarantees that whenever a positive reasoning budget is sent, maxTokens leaves
+ * at least MIN_OUTPUT_HEADROOM_TOKENS for the final answer (capped at 65536).
+ */
+export function normalizeTokenLimits(
+  maxTokens: number,
+  reasoningBudgetTokens?: number,
+): { maxTokens: number; reasoningBudgetTokens?: number } {
+  const cleanMax = Math.max(1, Math.round(maxTokens || 0))
+  const cleanBudget =
+    reasoningBudgetTokens !== undefined && Number.isFinite(reasoningBudgetTokens) && reasoningBudgetTokens > 0
+      ? Math.round(reasoningBudgetTokens)
+      : reasoningBudgetTokens
+  if (!cleanBudget || cleanBudget <= 0) {
+    return { maxTokens: cleanMax, reasoningBudgetTokens: cleanBudget }
+  }
+  const requiredMax = Math.min(MAX_OUTPUT_TOKENS_CAP, cleanBudget + MIN_OUTPUT_HEADROOM_TOKENS)
+  return {
+    maxTokens: Math.max(cleanMax, requiredMax),
+    reasoningBudgetTokens: cleanBudget,
+  }
+}
+
+/**
+ * Conservative streaming runaway guard for structured JSON calls only.
+ * Triggers only above 32,768 chars when the tail shows clear repetition loops
+ * or runaway unclosed output bloat.
+ */
+export function detectRunawayStructuredOutput(
+  content: string,
+  callSite?: string,
+): { runaway: boolean; reason?: string } {
+  if (!isStructuredJsonCallSite(callSite)) return { runaway: false }
+  if (content.length <= RUNAWAY_CONTENT_CHAR_THRESHOLD) return { runaway: false }
+
+  const tail = content.slice(-8192)
+  for (const size of [64, 128, 256, 512]) {
+    if (tail.length < size * 4) continue
+    const probe = tail.slice(-size).trim()
+    if (probe.length < 24) continue
+    let occurrences = 0
+    let idx = 0
+    while (true) {
+      const hit = tail.indexOf(probe, idx)
+      if (hit < 0) break
+      occurrences++
+      idx = hit + probe.length
+    }
+    if (occurrences >= 4) {
+      return {
+        runaway: true,
+        reason: `结构化 JSON 正文超过 ${RUNAWAY_CONTENT_CHAR_THRESHOLD} 字符且尾部检测到重复循环（${occurrences} 次相同片段）`,
+      }
+    }
+  }
+
+  const lineCounts = new Map<string, number>()
+  let nonEmptyLines = 0
+  const lines: string[] = []
+  for (const rawLine of tail.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (line.length < 16) continue
+    nonEmptyLines++
+    if (line.length >= 20) lines.push(line)
+    const count = (lineCounts.get(line) ?? 0) + 1
+    lineCounts.set(line, count)
+    if (count >= 6 && nonEmptyLines >= 8) {
+      return {
+        runaway: true,
+        reason: `结构化 JSON 正文超过 ${RUNAWAY_CONTENT_CHAR_THRESHOLD} 字符且尾部重复输出同一行（${count} 次）`,
+      }
+    }
+  }
+
+  if (lines.length >= 16) {
+    const prefixCounts = new Map<string, number>()
+    for (const line of lines) {
+      const prefix = line.slice(0, 24)
+      const count = (prefixCounts.get(prefix) ?? 0) + 1
+      prefixCounts.set(prefix, count)
+      if (count >= 12) {
+        return {
+          runaway: true,
+          reason: `结构化 JSON 正文超过 ${RUNAWAY_CONTENT_CHAR_THRESHOLD} 字符且尾部连续出现 ${count} 行相同前缀`,
+        }
+      }
+    }
+  }
+
+  if (content.length > 48000 && !extractJsonObject(content)) {
+    return {
+      runaway: true,
+      reason: '结构化 JSON 正文超过 48000 字符仍未闭合为合法 JSON',
+    }
+  }
+
+  return { runaway: false }
+}
+
 export interface ModelRequestProfile {
   callSite?: string
   maxTokens: number
@@ -40,6 +148,7 @@ export interface ModelRequestProfile {
   finishReason?: string
   budgetReached?: boolean
   outputTruncated?: boolean
+  runawayOutput?: boolean
   incompleteStream?: boolean
   parseFailed?: boolean
 }
@@ -49,12 +158,16 @@ export function describeModelRequest(
   params: ModelRequestProfile,
   sendExtendedParams = CONFIG.modelSendExtendedParams,
 ): ModelRequestProfile {
+  const hasBudget = sendExtendedParams && (params.reasoningBudgetTokens ?? 0) > 0
+  const limits = hasBudget
+    ? normalizeTokenLimits(params.maxTokens, params.reasoningBudgetTokens)
+    : { maxTokens: Math.max(1, Math.round(params.maxTokens || 0)), reasoningBudgetTokens: undefined }
   return {
     callSite: params.callSite,
-    maxTokens: params.maxTokens,
+    maxTokens: limits.maxTokens,
     reasoningEffort: params.reasoningEffort,
-    ...(sendExtendedParams && (params.reasoningBudgetTokens ?? 0) > 0
-      ? { reasoningBudgetTokens: params.reasoningBudgetTokens }
+    ...(hasBudget && limits.reasoningBudgetTokens !== undefined
+      ? { reasoningBudgetTokens: limits.reasoningBudgetTokens }
       : {}),
     thinkingIntensity: params.thinkingIntensity,
     adaptiveTier: params.adaptiveTier,
@@ -352,6 +465,7 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
   elapsed_ms: number
   finish_reason?: string
   truncated?: boolean
+  runaway_output?: boolean
   incomplete_stream?: boolean
   budget_reached?: boolean
   queue_wait_ms?: number
@@ -365,20 +479,20 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
     params.onRequestStart?.(queueWaitMs)
     const modelMetaPromise = fetchLocalModelContextMeta().catch(() => ({ contextWindow: 0, modelId: '' }))
     return new Promise((resolve, reject) => {
+    const requestProfile = describeModelRequest(params)
     const payload: Record<string, unknown> = {
       model: CONFIG.modelName,
       messages: params.messages,
       temperature: params.temperature ?? 0.95,
       top_p: params.topP ?? 0.95,
       presence_penalty: params.presencePenalty ?? 0.6,
-      max_tokens: params.maxTokens,
+      max_tokens: requestProfile.maxTokens,
       stream: true,
       stream_options: { include_usage: true },
     }
     if (CONFIG.modelSendExtendedParams) {
       payload.top_k = params.topK ?? 20
     }
-    const requestProfile = describeModelRequest(params)
     if (requestProfile.reasoningEffort) {
       payload.reasoning_effort = requestProfile.reasoningEffort
     }
@@ -398,6 +512,87 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
     let buffer = ''
     let sawDone = false
     let firstTokenMs: number | undefined
+    let settled = false
+    let lastRunawayCheckLen = 0
+    let runawayReason: string | undefined
+
+    const finishWithResult = (opts: {
+      truncated: boolean
+      incompleteStream: boolean
+      runawayOutput: boolean
+      budgetReached: boolean
+      finishReasonOverride?: string
+      detail?: string
+    }) => {
+      if (settled) return
+      settled = true
+      void modelMetaPromise.then((meta) => {
+        const resolvedModel = capturedUsage?.model || meta.modelId || reportedModel || CONFIG.modelName
+        const effectiveFinish = opts.finishReasonOverride || finishReason || (opts.incompleteStream ? 'incomplete_stream' : opts.runawayOutput ? 'runaway_guard' : undefined)
+        if (opts.truncated || opts.incompleteStream || opts.runawayOutput || opts.budgetReached) {
+          const eventKind = opts.runawayOutput
+            ? 'runaway_output'
+            : opts.incompleteStream
+              ? 'incomplete_stream'
+              : opts.truncated
+                ? 'output'
+                : 'reasoning_budget'
+          recordLlmTruncationEvent({
+            callSite: params.callSite || 'unknown_local_call',
+            eventKind,
+            provider: 'local',
+            model: resolvedModel,
+            matchId: params.matchId ?? null,
+            turnNumber: params.turnNumber ?? null,
+            maxTokens: requestProfile.maxTokens,
+            reasoningEffort: params.reasoningEffort || '',
+            reasoningBudgetTokens: requestProfile.reasoningBudgetTokens ?? null,
+            promptTokens: capturedUsage?.prompt_tokens ?? null,
+            completionTokens: capturedUsage?.completion_tokens ?? null,
+            reasoningTokens: capturedUsage?.reasoning_tokens ?? null,
+            contentLength: contentTotal.length,
+            finishReason: effectiveFinish || 'length',
+            parseFailed: opts.runawayOutput || contentTotal.trim().length === 0 || (isStructuredJsonCallSite(params.callSite) && !extractJsonObject(contentTotal)),
+            detail: opts.detail || (!opts.truncated && !opts.incompleteStream && !opts.runawayOutput
+              ? '推理达到预算，正文仍需独立核验'
+              : opts.incompleteStream
+                ? '流结束前缺少完成标记，需重新核对输出'
+                : contentTotal.trim().length === 0
+                  ? '输出在思考阶段即触达 max_tokens 上限，正文为空'
+                  : `输出触达 max_tokens (${requestProfile.maxTokens}) 发生截断`),
+          })
+        }
+        const finalUsage = capturedUsage
+          ? {
+              ...capturedUsage,
+              context_window: meta.contextWindow || capturedUsage.context_window || 0,
+              ...(resolvedModel ? { model: resolvedModel } : {}),
+              ...(opts.truncated || opts.incompleteStream || opts.runawayOutput ? { truncated: true } : {}),
+              ...(opts.budgetReached ? { budget_reached: true } : {}),
+              ...(effectiveFinish ? { finish_reason: effectiveFinish } : {}),
+            }
+          : undefined
+        resolve({
+          content: contentTotal,
+          reasoning: reasoningTotal,
+          elapsed_ms: Date.now() - started,
+          finish_reason: effectiveFinish,
+          truncated: opts.truncated || opts.incompleteStream || opts.runawayOutput,
+          runaway_output: opts.runawayOutput || undefined,
+          incomplete_stream: opts.incompleteStream,
+          budget_reached: opts.budgetReached,
+          queue_wait_ms: queueWaitMs,
+          first_token_ms: firstTokenMs,
+          ...(finalUsage ? { usage: finalUsage } : {}),
+        })
+      })
+    }
+
+    const rejectOnce = (err: Error) => {
+      if (settled) return
+      settled = true
+      reject(err)
+    }
 
     const headers: Record<string, string | number> = {
       'Content-Type': 'application/json',
@@ -422,13 +617,14 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
           const errChunks: Buffer[] = []
           res.on('data', (c) => errChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)))
           res.on('end', () => {
-            reject(new Error(`推理模型 HTTP ${res.statusCode}: ${Buffer.concat(errChunks).toString('utf-8').slice(0, 300)}`))
+            rejectOnce(new Error(`推理模型 HTTP ${res.statusCode}: ${Buffer.concat(errChunks).toString('utf-8').slice(0, 300)}`))
           })
           return
         }
 
         res.setEncoding('utf-8')
         res.on('data', (chunk: string) => {
+          if (settled) return
           buffer += chunk
           const lines = buffer.split(/\r?\n/)
           buffer = lines.pop() ?? ''
@@ -436,6 +632,7 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
         })
         function consumeLines(lines: string[]) {
           for (const rawLine of lines) {
+            if (settled) return
             const line = rawLine.trim()
             if (!line || line.startsWith(':')) continue
             if (!line.startsWith('data:')) continue
@@ -514,6 +711,32 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
                   contentTotal,
                   elapsedMs: Date.now() - started,
                 })
+                if (
+                  contentDelta &&
+                  contentTotal.length > RUNAWAY_CONTENT_CHAR_THRESHOLD &&
+                  contentTotal.length - lastRunawayCheckLen >= 1024
+                ) {
+                  lastRunawayCheckLen = contentTotal.length
+                  const runaway = detectRunawayStructuredOutput(contentTotal, params.callSite)
+                  if (runaway.runaway) {
+                    runawayReason = runaway.reason
+                    const budgetReached = reachedReasoningBudget(
+                      reasoningTotal,
+                      capturedUsage?.reasoning_tokens,
+                      requestProfile.reasoningBudgetTokens,
+                    )
+                    finishWithResult({
+                      truncated: true,
+                      incompleteStream: false,
+                      runawayOutput: true,
+                      budgetReached,
+                      finishReasonOverride: 'runaway_guard',
+                      detail: runawayReason,
+                    })
+                    req.destroy()
+                    return
+                  }
+                }
               }
             } catch {
               // ignore malformed partial SSE line
@@ -521,71 +744,39 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
           }
         }
 
-        res.on('error', reject)
-        res.on('aborted', () => reject(new Error('推理模型连接提前中断')))
+        res.on('error', (err) => rejectOnce(err instanceof Error ? err : new Error(String(err))))
+        res.on('aborted', () => {
+          if (!runawayReason) rejectOnce(new Error('推理模型连接提前中断'))
+        })
         res.on('end', () => {
+          if (settled) return
           if (buffer.trim()) consumeLines([buffer])
-          void modelMetaPromise.then((meta) => {
-            const resolvedModel = capturedUsage?.model || meta.modelId || reportedModel || CONFIG.modelName
-            const truncated = isLlmResponseTruncated({
-              finishReason,
-              completionTokens: capturedUsage?.completion_tokens ?? null,
-              maxTokens: params.maxTokens,
-            })
-            const incompleteStream = !finishReason && !sawDone
-            const budgetReached = reachedReasoningBudget(reasoningTotal, capturedUsage?.reasoning_tokens, requestProfile.reasoningBudgetTokens)
-            if (truncated || incompleteStream || budgetReached) {
-              recordLlmTruncationEvent({
-                callSite: params.callSite || 'unknown_local_call',
-                eventKind: incompleteStream ? 'incomplete_stream' : truncated ? 'output' : 'reasoning_budget',
-                provider: 'local',
-                model: resolvedModel,
-                matchId: params.matchId ?? null,
-                turnNumber: params.turnNumber ?? null,
-                maxTokens: params.maxTokens,
-                reasoningEffort: params.reasoningEffort || '',
-                reasoningBudgetTokens: params.reasoningBudgetTokens ?? null,
-                promptTokens: capturedUsage?.prompt_tokens ?? null,
-                completionTokens: capturedUsage?.completion_tokens ?? null,
-                reasoningTokens: capturedUsage?.reasoning_tokens ?? null,
-                contentLength: contentTotal.length,
-                finishReason: finishReason || (incompleteStream ? 'incomplete_stream' : 'length'),
-                parseFailed: contentTotal.trim().length === 0 || (/^(turn_advisor|strategic_plan)/.test(params.callSite || '') && !extractJsonObject(contentTotal)),
-                detail: !truncated && !incompleteStream ? '推理达到预算，正文仍需独立核验' : incompleteStream ? '流结束前缺少完成标记，需重新核对输出' :
-                  contentTotal.trim().length === 0
-                    ? '输出在思考阶段即触达 max_tokens 上限，正文为空'
-                    : `输出触达 max_tokens (${params.maxTokens}) 发生截断`,
-              })
-            }
-            const finalUsage = capturedUsage
-              ? {
-                  ...capturedUsage,
-                  context_window: meta.contextWindow || capturedUsage.context_window || 0,
-                  ...(resolvedModel ? { model: resolvedModel } : {}),
-                  ...(truncated || incompleteStream ? { truncated: true } : {}),
-                  ...(budgetReached ? { budget_reached: true } : {}),
-                  ...(finishReason ? { finish_reason: finishReason } : {}),
-                }
-              : undefined
-            resolve({
-              content: contentTotal,
-              reasoning: reasoningTotal,
-              elapsed_ms: Date.now() - started,
-              finish_reason: finishReason,
-              truncated: truncated || incompleteStream,
-              incomplete_stream: incompleteStream,
-              budget_reached: budgetReached,
-              queue_wait_ms: queueWaitMs,
-              first_token_ms: firstTokenMs,
-              ...(finalUsage ? { usage: finalUsage } : {}),
-            })
+          if (settled) return
+          const truncated = isLlmResponseTruncated({
+            finishReason,
+            completionTokens: capturedUsage?.completion_tokens ?? null,
+            maxTokens: requestProfile.maxTokens,
+          })
+          const incompleteStream = !finishReason && !sawDone
+          const budgetReached = reachedReasoningBudget(
+            reasoningTotal,
+            capturedUsage?.reasoning_tokens,
+            requestProfile.reasoningBudgetTokens,
+          )
+          finishWithResult({
+            truncated,
+            incompleteStream,
+            runawayOutput: false,
+            budgetReached,
           })
         })
       }
     )
 
     req.on('timeout', () => req.destroy(new Error(`推理模型流式请求超时 (${Math.round(CONFIG.modelTimeoutMs / 1000)}s)`)))
-    req.on('error', reject)
+    req.on('error', (err) => {
+      if (!runawayReason) rejectOnce(err instanceof Error ? err : new Error(String(err)))
+    })
     req.write(body)
     req.end()
   })

@@ -1,22 +1,128 @@
 import type { LiveInspectResult } from '../bridge/mcpClient.js'
+import { MAX_OUTPUT_TOKENS_CAP, MIN_OUTPUT_HEADROOM_TOKENS, normalizeTokenLimits } from './llmClient.js'
 import type { TurnPlanningInput } from './turnAdvisor.js'
 
 export type AdaptiveTier = 'quiet' | 'routine' | 'continuation' | 'review' | 'important' | 'deep'
 export const DEFAULT_THINKING_INTENSITY = 'adaptive'
-export const ADAPTIVE_POLICY_VERSION = 3
+export const ADAPTIVE_POLICY_VERSION = 4
+
+export interface AdaptiveBudgetHistoryItem {
+  callSite?: string
+  adaptiveTier?: AdaptiveTier
+  reasoningBudgetTokens?: number
+  reasoningTokens?: number
+  budgetReached?: boolean
+  outputTruncated?: boolean
+  runawayOutput?: boolean
+  incompleteStream?: boolean
+  parseFailed?: boolean
+}
+
+export const ADAPTIVE_BUDGET_LADDERS: Record<AdaptiveTier, readonly number[]> = {
+  quiet:        [4096, 8192, 16384],
+  routine:      [8192, 16384, 32768],
+  continuation: [8192, 16384, 32768],
+  review:       [8192, 16384, 32768],
+  important:    [12288, 24576, 32768, 49152],
+  deep:         [16384, 32768, 49152],
+}
+
+export const SCALE_UP_USAGE_RATIO = 0.85
+export const SCALE_DOWN_USAGE_RATIO = 0.6
+export const SCALE_DOWN_STREAK = 3
 
 const profiles = {
-  quiet:        { maxTokens: 8192,  reasoningEffort: 'low',   reasoningBudgetTokens: 1024 },
-  routine:      { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 4096 },
-  continuation: { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 3072 },
-  review:       { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 4096 },
-  important:    { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 8192 },
-  complex:      { maxTokens: 65536, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
-  adaptiveDeep: { maxTokens: 65536, reasoningEffort: 'xhigh', reasoningBudgetTokens: 16384 },
+  quiet:        { maxTokens: 24576, reasoningEffort: 'low',   reasoningBudgetTokens: 8192 },
+  routine:      { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
+  continuation: { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
+  review:       { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
+  important:    { maxTokens: 49152, reasoningEffort: 'high',  reasoningBudgetTokens: 24576 },
+  complex:      { maxTokens: 65536, reasoningEffort: 'high',  reasoningBudgetTokens: 32768 },
+  adaptiveDeep: { maxTokens: 65536, reasoningEffort: 'xhigh', reasoningBudgetTokens: 32768 },
   fast:         { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
   standard:     { maxTokens: 65536, reasoningEffort: 'high',  reasoningBudgetTokens: 32768 },
   deep:         { maxTokens: 65536, reasoningEffort: 'xhigh', reasoningBudgetTokens: 49152 },
 } as const
+
+function snapRungIndex(ladder: readonly number[], budget: number): number {
+  let idx = 0
+  for (let i = 0; i < ladder.length; i++) {
+    if (budget >= ladder[i]) idx = i
+  }
+  return idx
+}
+
+/**
+ * Bidirectional adaptive budget controller with fast scale-up and hysteretic scale-down.
+ * `recentModelRequests` must be ordered newest-first.
+ */
+export function adjustAdaptiveReasoningBudget<
+  T extends { maxTokens: number; reasoningEffort: 'off' | 'low' | 'high' | 'xhigh'; reasoningBudgetTokens: number },
+>(
+  tier: AdaptiveTier | undefined,
+  baseProfile: T,
+  recentModelRequests?: readonly AdaptiveBudgetHistoryItem[],
+): T {
+  if (!tier) {
+    const limits = normalizeTokenLimits(baseProfile.maxTokens, baseProfile.reasoningBudgetTokens)
+    return { ...baseProfile, maxTokens: limits.maxTokens, reasoningBudgetTokens: limits.reasoningBudgetTokens ?? baseProfile.reasoningBudgetTokens }
+  }
+  const ladder = ADAPTIVE_BUDGET_LADDERS[tier]
+  const history = (recentModelRequests || []).filter(
+    (r) => r.adaptiveTier === tier && (!r.callSite || r.callSite === 'turn_advisor'),
+  )
+  let adjustedBudget = baseProfile.reasoningBudgetTokens
+  if (history.length > 0) {
+    const latest = history[0]
+    const latestBudget =
+      typeof latest.reasoningBudgetTokens === 'number' && latest.reasoningBudgetTokens > 0
+        ? latest.reasoningBudgetTokens
+        : baseProfile.reasoningBudgetTokens
+    const currentIdx = snapRungIndex(ladder, latestBudget)
+    const highUtilization =
+      typeof latest.reasoningTokens === 'number' &&
+      Number.isFinite(latest.reasoningTokens) &&
+      latestBudget > 0 &&
+      latest.reasoningTokens >= latestBudget * SCALE_UP_USAGE_RATIO
+
+    if (latest.budgetReached || highUtilization) {
+      const nextRung = ladder[Math.min(ladder.length - 1, currentIdx + 1)]
+      adjustedBudget = Math.max(nextRung, Math.min(ladder[ladder.length - 1], baseProfile.reasoningBudgetTokens))
+    } else if (currentIdx > 0 && history.length >= SCALE_DOWN_STREAK) {
+      const lowerRung = ladder[currentIdx - 1]
+      const recentStreak = history.slice(0, SCALE_DOWN_STREAK)
+      const canScaleDown = recentStreak.every((r) => {
+        const b = r.reasoningBudgetTokens ?? 0
+        const rt = r.reasoningTokens
+        return (
+          b > 0 &&
+          snapRungIndex(ladder, b) >= currentIdx &&
+          !r.budgetReached &&
+          !r.outputTruncated &&
+          !r.runawayOutput &&
+          !r.incompleteStream &&
+          !r.parseFailed &&
+          typeof rt === 'number' &&
+          Number.isFinite(rt) &&
+          rt <= lowerRung * SCALE_DOWN_USAGE_RATIO
+        )
+      })
+      adjustedBudget = canScaleDown ? lowerRung : ladder[currentIdx]
+    } else {
+      adjustedBudget = ladder[currentIdx]
+    }
+  }
+  const desiredMax = Math.min(
+    MAX_OUTPUT_TOKENS_CAP,
+    Math.max(baseProfile.maxTokens, adjustedBudget + MIN_OUTPUT_HEADROOM_TOKENS),
+  )
+  const limits = normalizeTokenLimits(desiredMax, adjustedBudget)
+  return {
+    ...baseProfile,
+    reasoningBudgetTokens: limits.reasoningBudgetTokens ?? adjustedBudget,
+    maxTokens: limits.maxTokens,
+  }
+}
 
 export function isBoundedDialogue(inspect: LiveInspectResult): boolean {
   const dialogue = inspect.dialogue

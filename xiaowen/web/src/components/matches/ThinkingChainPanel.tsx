@@ -311,7 +311,8 @@ function ModelRequestDetails({ requests }: { requests?: ModelRequestProfile[] })
           {request.firstTokenMs !== undefined && <span>首 Token {formatDurationMs(request.firstTokenMs)}</span>}
           {request.elapsedMs !== undefined && <span>推理 {formatDurationMs(request.elapsedMs)}</span>}
           {request.budgetReached && <span className="text-amber">达到推理预算</span>}
-          {request.outputTruncated && <span className="text-amber">输出截断</span>}
+          {request.runawayOutput && <span className="text-amber">异常复读熔断</span>}
+          {request.outputTruncated && !request.runawayOutput && <span className="text-amber">输出截断</span>}
           {request.incompleteStream && <span className="text-amber">流未完整结束</span>}
           {request.parseFailed && <span className="text-amber">JSON 解析失败</span>}
           {request.finishReason && <span>finish: {request.finishReason}</span>}

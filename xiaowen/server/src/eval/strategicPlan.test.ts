@@ -154,7 +154,7 @@ test('adaptive planning consolidates small strategy catalogs while retaining opt
     completionFn: async (request) => {
       calls++
       assert.equal(request.callSite, 'turn_advisor')
-      assert.equal(request.reasoningBudgetTokens, 4096)
+      assert.equal(request.reasoningBudgetTokens, 16384)
       assert.equal(request.reasoningEffort, 'high')
       assert.equal(request.adaptiveTier, 'routine')
       const prompt = JSON.parse(request.messages[1].content)
@@ -194,7 +194,7 @@ test('adaptive planning still selects from large strategy catalogs and retains l
       if (request.callSite === 'strategy_selection') {
         assert.equal(prompt.strategy_catalog.length, 9)
         assert.equal(request.reasoningEffort, 'high')
-        assert.equal(request.reasoningBudgetTokens, 1024)
+        assert.equal(request.reasoningBudgetTokens, 8192)
         return { content: '{"strategy_ids":["s8"]}', reasoning: '', elapsed_ms: 2 }
       }
       assert.deepEqual(prompt.active_strategies.map((s: { id: string }) => s.id), ['s8'])
@@ -229,7 +229,7 @@ test('adaptive continuation requires every deferred step to have been confirmed 
     ...input,
     sameTurnContext: context,
     completionFn: async (request) => {
-      assert.equal(request.reasoningBudgetTokens, 3072)
+      assert.equal(request.reasoningBudgetTokens, 16384)
       assert.equal(request.reasoningEffort, 'high')
       const prompt = JSON.parse(request.messages[1].content)
       assert.deepEqual(prompt.same_turn_context.executed_steps, executedSteps)
@@ -269,8 +269,8 @@ test('adaptive effort increases for mandatory or important choices and restores 
   assert.equal(turnPlanningEffort({
     ...input, inspect: { ...input.inspect, city_states: [{ ...freeCity, player_id: 10, civ_type: 'CIVILIZATION_GENEVA' }] },
   }, opportunities).tier, 'deep')
-  assert.equal(turnPlanningEffort(input, { ...opportunities, important: true }).profile.reasoningBudgetTokens, 8192)
-  assert.equal(turnPlanningEffort(input, { ...opportunities, complex: true }).profile.reasoningBudgetTokens, 16384)
+  assert.equal(turnPlanningEffort(input, { ...opportunities, important: true }).profile.reasoningBudgetTokens, 24576)
+  assert.equal(turnPlanningEffort(input, { ...opportunities, complex: true }).profile.reasoningBudgetTokens, 32768)
   assert.equal(turnPlanningEffort({
     ...input, inspect: { ...input.inspect, blocker: 'ENDTURN_BLOCKING_RESEARCH' },
   }, opportunities).tier, 'routine')
@@ -298,7 +298,7 @@ test('adaptive effort increases for mandatory or important choices and restores 
       return { content: budgets.length === 1 ? '' : '{"steps":[]}', reasoning: '', elapsed_ms: 10 }
     },
   })
-  assert.deepEqual(budgets, [1024, 4096])
+  assert.deepEqual(budgets, [8192, 8192])
   assert.deepEqual(tiers, ['quiet', 'quiet'])
   assert.equal(advice.adaptive_tier, 'quiet')
   assert.equal(advice.parse_failed, false)
@@ -401,7 +401,7 @@ test('soft last-charge feedback reviews the existing plan at a bounded budget an
       return { content: requests.length === 1 ? response : '', reasoning: '', elapsed_ms: 1 }
     },
   })
-  assert.deepEqual(requests, [['routine', 4096], ['review', 4096]])
+  assert.deepEqual(requests, [['routine', 16384], ['review', 16384]])
   assert.equal(result.advice.parse_failed, false)
   assert.equal(result.advice.unit_final_actions[0].action_code, 'build_improvement')
   assert.ok(result.feedback.some((message) => message.includes('保留初版')))
@@ -419,7 +419,7 @@ test('adaptive strategic refresh keeps event-triggered planning deep and backs o
     previousProgress: null,
   }
   const response = '{"phase_name":"铺城","grand_thesis":"优先发展科技"}'
-  for (const [reason, budget] of [['initial', 12288], ['periodic', 8192], ['city_change', 32768], ['user_edit', 32768]] as const) {
+  for (const [reason, budget] of [['initial', 16384], ['periodic', 16384], ['city_change', 32768], ['user_edit', 32768]] as const) {
     const plan = await generateStrategicPlan({
       ...args,
       triggerReason: reason,
@@ -441,7 +441,7 @@ test('adaptive strategic refresh keeps event-triggered planning deep and backs o
     },
   })
   assert.ok(plan.doc)
-  assert.deepEqual(budgets, [8192, 16384])
+  assert.deepEqual(budgets, [16384, 32768])
   assert.equal(plan.elapsedMs, 2)
 })
 
@@ -1073,7 +1073,7 @@ test('budget detection is independent from output truncation and a hard-truncate
   } })
   assert.equal(rejected.parse_failed, true)
   assert.deepEqual(rejected.unit_final_actions, [])
-  assert.deepEqual(requests, [1024, 4096])
+  assert.deepEqual(requests, [8192, 16384])
 })
 
 test('a stopped malformed JSON answer is repaired with a small format-only call before a full replan', async () => {
@@ -1097,8 +1097,275 @@ test('an ordinary delegation response uses a narrow prompt and validates the mod
     const prompt = JSON.parse(request.messages[1].content)
     assert.equal(prompt.dialogue.type, 'DIPLOMATIC_DELEGATION')
     assert.equal(prompt.all_units, undefined)
-    assert.equal(request.reasoningBudgetTokens, 4096)
+    assert.equal(request.reasoningBudgetTokens, 16384)
     return { content: '{"steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":2,"statement_serial":3,"choice":"WELCOME"}}]}', reasoning: '', elapsed_ms: 1 }
   } })
   assert.deepEqual(result.unit_final_actions.map(s => s.action_code), ['respond_to_dialogue'])
+})
+
+test('token limit normalization enforces 16k output headroom and describeModelRequest reflects exact sent limits', async () => {
+  const { normalizeTokenLimits } = await import('../agent/llmClient.js')
+  assert.deepEqual(normalizeTokenLimits(8192, 8192), { maxTokens: 24576, reasoningBudgetTokens: 8192 })
+  assert.deepEqual(normalizeTokenLimits(16384, 16384), { maxTokens: 32768, reasoningBudgetTokens: 16384 })
+  assert.deepEqual(normalizeTokenLimits(65536, 49152), { maxTokens: 65536, reasoningBudgetTokens: 49152 })
+  assert.deepEqual(normalizeTokenLimits(32768, 57344), { maxTokens: 65536, reasoningBudgetTokens: 57344 })
+  assert.deepEqual(normalizeTokenLimits(16384, undefined), { maxTokens: 16384, reasoningBudgetTokens: undefined })
+  assert.deepEqual(
+    describeModelRequest({ callSite: 'turn_advisor', maxTokens: 8192, reasoningBudgetTokens: 8192, reasoningEffort: 'high' }, true),
+    {
+      callSite: 'turn_advisor',
+      maxTokens: 24576,
+      reasoningBudgetTokens: 8192,
+      reasoningEffort: 'high',
+      thinkingIntensity: undefined,
+      adaptiveTier: undefined,
+    },
+  )
+  assert.deepEqual(
+    describeModelRequest({ callSite: 'turn_advisor', maxTokens: 8192, reasoningBudgetTokens: 8192, reasoningEffort: 'high' }, false),
+    {
+      callSite: 'turn_advisor',
+      maxTokens: 8192,
+      reasoningEffort: 'high',
+      thinkingIntensity: undefined,
+      adaptiveTier: undefined,
+    },
+  )
+})
+
+test('bidirectional adaptive budget scales up fast and scales down only after 3 clean low-usage turns per tier', async () => {
+  const { adjustAdaptiveReasoningBudget } = await import('../agent/planningEffort.js')
+  const routineBase = { maxTokens: 32768, reasoningEffort: 'high' as const, reasoningBudgetTokens: 16384 }
+  const quietBase = { maxTokens: 24576, reasoningEffort: 'low' as const, reasoningBudgetTokens: 8192 }
+  const deepBase = { maxTokens: 65536, reasoningEffort: 'xhigh' as const, reasoningBudgetTokens: 32768 }
+
+  // Fast scale-up on budget hit or >= 85% utilization.
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 16400, budgetReached: true },
+    ]).reasoningBudgetTokens,
+    32768,
+  )
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 14000 },
+    ]).reasoningBudgetTokens,
+    32768,
+  )
+  // Scale-up also raises maxTokens to preserve >= 16k output headroom.
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 16400, budgetReached: true },
+    ]).maxTokens,
+    49152,
+  )
+  // Hold at elevated rung after only 2 low turns (no oscillation back down).
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 4000 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 3500 },
+    ]).reasoningBudgetTokens,
+    32768,
+  )
+  // Scale down one rung after 3 clean turns <= 60% of lower rung (16384 * 0.6 = 9830.4).
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 6000 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 8000 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 9000 },
+    ]).reasoningBudgetTokens,
+    16384,
+  )
+  // Do NOT scale down if one of the 3 turns exceeded 60% of lower rung or failed.
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 5000 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 10500 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 4000 },
+    ]).reasoningBudgetTokens,
+    32768,
+  )
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 3000, parseFailed: true },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 3000 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 32768, reasoningTokens: 3000 },
+    ]).reasoningBudgetTokens,
+    32768,
+  )
+  // Scale down below default to tight floor (8192 for routine, 4096 for quiet, 16384 for deep).
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 2000 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 2500 },
+      { callSite: 'turn_advisor', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 3000 },
+    ]).reasoningBudgetTokens,
+    8192,
+  )
+  assert.equal(
+    adjustAdaptiveReasoningBudget('quiet', quietBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'quiet', reasoningBudgetTokens: 4096, reasoningTokens: 200 },
+      { callSite: 'turn_advisor', adaptiveTier: 'quiet', reasoningBudgetTokens: 4096, reasoningTokens: 300 },
+      { callSite: 'turn_advisor', adaptiveTier: 'quiet', reasoningBudgetTokens: 4096, reasoningTokens: 400 },
+    ]).reasoningBudgetTokens,
+    4096,
+  )
+  assert.equal(
+    adjustAdaptiveReasoningBudget('deep', deepBase, [
+      { callSite: 'turn_advisor', adaptiveTier: 'deep', reasoningBudgetTokens: 49152, reasoningTokens: 50000, budgetReached: true },
+    ]).reasoningBudgetTokens,
+    49152,
+  )
+  // Ignore other tiers and non-primary call sites (e.g. turn_advisor_retry).
+  assert.equal(
+    adjustAdaptiveReasoningBudget('routine', routineBase, [
+      { callSite: 'turn_advisor_retry', adaptiveTier: 'routine', reasoningBudgetTokens: 16384, reasoningTokens: 16400, budgetReached: true },
+      { callSite: 'turn_advisor', adaptiveTier: 'important', reasoningBudgetTokens: 24576, reasoningTokens: 24600, budgetReached: true },
+    ]).reasoningBudgetTokens,
+    16384,
+  )
+})
+
+test('runaway structured JSON detector catches repetition loops only above 32k chars and spares QA/valid long JSON', async () => {
+  const { detectRunawayStructuredOutput } = await import('../agent/llmClient.js')
+  const repeatedBlock = '重复的局势分析片段：秦始皇在胶东施工空中花园并等待建造者。'.repeat(15)
+  assert.equal(detectRunawayStructuredOutput(repeatedBlock.repeat(5), 'turn_advisor').runaway, false)
+
+  const hugeLoop = repeatedBlock.repeat(100)
+  assert.ok(hugeLoop.length > 32768)
+  assert.equal(detectRunawayStructuredOutput(hugeLoop, 'turn_advisor').runaway, true)
+  assert.equal(detectRunawayStructuredOutput(hugeLoop, 'strategic_plan').runaway, true)
+  assert.equal(detectRunawayStructuredOutput(hugeLoop, 'turn_qa').runaway, false)
+
+  // Distinct valid large JSON under 48k chars must NOT trigger runaway guard.
+  const distinctJson = JSON.stringify({
+    steps: Array.from({ length: 400 }, (_, i) => ({
+      action_code: 'move_unit',
+      unit_id: i,
+      parameters: { x: i % 50, y: Math.floor(i / 50) },
+      reason: `单位${i}巡逻探索区域坐标_${i * 17}`,
+    })),
+  })
+  assert.ok(distinctJson.length > 32768)
+  assert.equal(detectRunawayStructuredOutput(distinctJson, 'turn_advisor').runaway, false)
+})
+
+test('runaway truncation retries with higher repetition penalty instead of doubling thinking budget', async () => {
+  const input = adaptiveInput()
+  const seen: Array<{ callSite?: string; budget?: number; temp?: number; penalty?: number }> = []
+  const advice = await invokeLocalModelForTurn({
+    ...input,
+    completionFn: async (request) => {
+      seen.push({
+        callSite: request.callSite,
+        budget: request.reasoningBudgetTokens,
+        temp: request.temperature,
+        penalty: request.presencePenalty,
+      })
+      if (seen.length === 1) {
+        return {
+          content: '{"thought_process":"loop'.repeat(2000),
+          reasoning: '',
+          elapsed_ms: 5,
+          truncated: true,
+          runaway_output: true,
+          finish_reason: 'runaway_guard',
+        }
+      }
+      return {
+        content: '{"steps":[{"action_code":"end_turn","parameters":{}}]}',
+        reasoning: '',
+        elapsed_ms: 2,
+        finish_reason: 'stop',
+      }
+    },
+  })
+  assert.deepEqual(seen.map((s) => s.callSite), ['turn_advisor', 'turn_advisor_retry'])
+  assert.equal(seen[1].budget, seen[0].budget)
+  assert.equal(seen[1].temp, 0.7)
+  assert.equal(seen[1].penalty, 1.2)
+  assert.equal(advice.parse_failed, false)
+})
+
+test('strategic_plan_retry keeps maxTokens=65536 on non-compact failure and strategy_selection/turn_qa/blind_judge retry on truncation', async () => {
+  const world = makeWorld()
+  const planMaxTokens: number[] = []
+  const plan = await generateStrategicPlan({
+    adaptive: true,
+    world,
+    inspect: restoreInspect(world),
+    triggerReason: 'city_change',
+    triggerDetail: '新城市',
+    config: { victory_goal: '科技胜利', intent_style: '', hard_constraints: [] },
+    previousPlan: null,
+    previousProgress: null,
+    completionFn: async (request) => {
+      planMaxTokens.push(request.maxTokens)
+      return planMaxTokens.length === 1
+        ? { content: '', reasoning: '', elapsed_ms: 1, truncated: true, finish_reason: 'length' }
+        : { content: '{"phase_name":"铺城","grand_thesis":"科技优先"}', reasoning: '', elapsed_ms: 1, finish_reason: 'stop' }
+    },
+  })
+  assert.ok(plan.doc)
+  assert.deepEqual(planMaxTokens, [65536, 65536])
+
+  const { chooseTurnStrategies } = await import('../agent/strategySelection.js')
+  const selSites: string[] = []
+  const selRes = await chooseTurnStrategies(
+    [{ id: 's1', title: '策略1', trigger_condition: '条件1', steps: ['行动1'] }],
+    { turn: 1 },
+    async (request) => {
+      selSites.push(request.callSite || '')
+      return selSites.length === 1
+        ? { content: '{"strategy_ids":["s1"', reasoning: '', elapsed_ms: 1, truncated: true, finish_reason: 'length' }
+        : { content: '{"strategy_ids":["s1"]}', reasoning: '', elapsed_ms: 1, finish_reason: 'stop' }
+    },
+    { compact: true },
+  )
+  assert.deepEqual(selSites, ['strategy_selection', 'strategy_selection_retry'])
+  assert.deepEqual(selRes.selection.ids, ['s1'])
+
+  const { invokeLocalModelForQuestion } = await import('../agent/turnAdvisor.js')
+  const qaSites: string[] = []
+  const qaRes = await invokeLocalModelForQuestion({
+    turnNumber: 10,
+    question: '当前怎么走？',
+    resources: {},
+    units: [],
+    cities: [],
+    factions: [],
+    plans: [],
+    pendingSteps: [],
+    recentMessages: [],
+    knowledgeQuestionFn: async () => [],
+    identityRetrieverFn: async () => null,
+    completionFn: async (request) => {
+      qaSites.push(request.callSite || '')
+      return qaSites.length === 1
+        ? { content: '未完', reasoning: '', elapsed_ms: 1, truncated: true, finish_reason: 'length' }
+        : { content: '先派侦察兵探路。', reasoning: '', elapsed_ms: 2, finish_reason: 'stop' }
+    },
+  })
+  assert.deepEqual(qaSites, ['turn_qa', 'turn_qa_retry'])
+  assert.equal(qaRes.answer, '先派侦察兵探路。')
+  assert.equal(qaRes.elapsed_ms, 3)
+
+  const { blindJudgePlans } = await import('../learning/autoGate.js')
+  const judgeSites: string[] = []
+  const judgeRes = await blindJudgePlans({
+    worldSummary: { turn: 10 },
+    deductions: [],
+    baseline: { summary: 'A', steps: [], highRisks: 0 },
+    proposed: { summary: 'B', steps: [], highRisks: 0 },
+    swapOrder: false,
+    completionFn: async (request) => {
+      judgeSites.push(request.callSite || '')
+      assert.equal(request.reasoningBudgetTokens, 16384)
+      return judgeSites.length === 1
+        ? { content: '', reasoning: '', elapsed_ms: 1, provider: 'local', truncated: true, finish_reason: 'length' }
+        : { content: '{"winner":"B","reason":"更稳健"}', reasoning: '', elapsed_ms: 1, provider: 'local', finish_reason: 'stop' }
+    },
+  })
+  assert.deepEqual(judgeSites, ['blind_judge', 'blind_judge_retry'])
+  assert.equal(judgeRes.winner, 'proposed')
 })
