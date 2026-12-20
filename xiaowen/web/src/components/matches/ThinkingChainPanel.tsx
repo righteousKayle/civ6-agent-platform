@@ -302,10 +302,19 @@ function ModelRequestDetails({ requests }: { requests?: ModelRequestProfile[] })
             max_tokens <span className="font-mono font-medium text-text">{request.maxTokens.toLocaleString()}</span>
           </span>
           {request.reasoningBudgetTokens !== undefined && (
-            <span title="发送给模型的 reasoning_budget_tokens">
-              推理预算 <span className="font-mono font-medium text-text">{request.reasoningBudgetTokens.toLocaleString()}</span>
+            <span title="实际推理 Tokens / 推理预算">
+              推理 <span className="font-mono font-medium text-text">{request.reasoningTokens !== undefined ? `${request.reasoningTokens.toLocaleString()} / ` : ''}{request.reasoningBudgetTokens.toLocaleString()}</span>
             </span>
           )}
+          {request.completionTokens !== undefined && <span>输出 {request.completionTokens.toLocaleString()} tokens</span>}
+          {request.queueWaitMs !== undefined && <span>排队 {formatDurationMs(request.queueWaitMs)}</span>}
+          {request.firstTokenMs !== undefined && <span>首 Token {formatDurationMs(request.firstTokenMs)}</span>}
+          {request.elapsedMs !== undefined && <span>推理 {formatDurationMs(request.elapsedMs)}</span>}
+          {request.budgetReached && <span className="text-amber">达到推理预算</span>}
+          {request.outputTruncated && <span className="text-amber">输出截断</span>}
+          {request.incompleteStream && <span className="text-amber">流未完整结束</span>}
+          {request.parseFailed && <span className="text-amber">JSON 解析失败</span>}
+          {request.finishReason && <span>finish: {request.finishReason}</span>}
         </div>
       ))}
     </div>

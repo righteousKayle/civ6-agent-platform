@@ -13,7 +13,7 @@ import {
 } from './macroPacing.js'
 import { defender, exposed, memory, metrics, risks, type Frame, type Memory, type Step } from './policy.js'
 
-export const EVALUATOR_VERSION = '2.0'
+export const EVALUATOR_VERSION = '2.1'
 export type EvaluationDimension = 'execution' | 'tactical' | 'economy' | 'tempo'
 
 export interface EvaluationDeduction {
@@ -149,6 +149,9 @@ function evaluateSingleFrame(
     })
   }
 
+  const unverified = frame.submitted.filter(s => s.status === 'unverified').length
+  if (unverified) deductions.push({ dim: 'execution', code: 'action_unverified', penalty: 0,
+    severity: 'info', detail: `${unverified} 项动作提交后缺少完整核验证据` })
   const overrides = frame.overriddenCount ?? 0
   if (overrides > 0) {
     const pen = Math.min(20, overrides * 10)
@@ -440,7 +443,10 @@ function evaluateSingleFrame(
         Number(s.parameters.unit_id) === u.id &&
         ['found_city', 'move_unit'].includes(s.action_code),
     )
-    if (!acted) {
+    const nextUnit = future[0]?.world.units[String(u.id)]
+    const ongoingMovement = u.activity !== -1 && u.activity !== 1797587246 && nextUnit &&
+      (nextUnit.x !== u.x || nextUnit.y !== u.y)
+    if (!acted && !ongoingMovement) {
       economyScore -= 12
       deductions.push({
         dim: 'economy',
@@ -865,14 +871,15 @@ export function aggregateTurnEvaluations(evals: TurnEvaluation[]): TurnEvaluatio
   })
 }
 
-export function evaluateTimeline(rows: Frame[], maxHorizon = 15): TurnEvaluation[] {
+export function evaluateTimeline(rows: Frame[], maxHorizon = 15, include = (_frame: Frame) => true): TurnEvaluation[] {
   const timeline = collapseTurns(rows)
   let index = -1
   return rows
-    .map((r, i) => {
+    .flatMap((r, i) => {
       const w = r.world
       const prev = rows[i - 1]?.world
       if (!prev || !sameBranch(prev, w) || prev.turn !== w.turn) index++
+      if (!include(r)) return []
       const past = timeline.slice(Math.max(0, index - 20), index)
       const mem = memory(w, past, r.previous?.victory || '')
       const future: Frame[] = []
@@ -889,8 +896,11 @@ export function evaluateTimeline(rows: Frame[], maxHorizon = 15): TurnEvaluation
     }).filter(e => Boolean(e.planId))
 }
 
-export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Promise<TurnEvaluation[]> {
-  const evals = evaluateTimeline(rows).map((e) => ({ ...e, matchId: e.matchId || matchId }))
+export async function persistTurnEvaluations(matchId: string, rows: Frame[], recentFromTurn?: number): Promise<TurnEvaluation[]> {
+  const latest = rows.at(-1)?.world
+  const include = (frame: Frame) => recentFromTurn == null || !latest ||
+    (sameBranch(frame.world, latest) && frame.world.turn >= recentFromTurn)
+  const evals = evaluateTimeline(rows, 15, include).map((e) => ({ ...e, matchId: e.matchId || matchId }))
   if (evals.length === 0) return evals
 
   const client = await pool.connect()
@@ -904,7 +914,7 @@ export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Pr
        FROM turn_evaluations e WHERE match_id=$1 AND evaluator_version='legacy'
        ON CONFLICT DO NOTHING`, [matchId])
     for (const horizon of [0, 1, 5, 15]) {
-      const windows = (horizon === 15 ? evals : evaluateTimeline(rows, horizon))
+      const windows = (horizon === 15 ? evals : evaluateTimeline(rows, horizon, include))
         .filter(e => e.horizonSettled === horizon)
       if (!windows.length) continue
       await client.query(
@@ -923,45 +933,25 @@ export async function persistTurnEvaluations(matchId: string, rows: Frame[]): Pr
         [matchId,EVALUATOR_VERSION,horizon,JSON.stringify(rollups)])
 
     }
-    for (const e of evals) {
-      await client.query(
-        `INSERT INTO turn_evaluations (
-           plan_id, match_id, turn_number, session, ruleset,
-           overall_score, execution_score, tactical_score, economy_score, tempo_score,
-           horizon_settled, severe_incident, deductions_json, metrics_json, updated_at,evaluator_version
-         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14::jsonb,NOW(),$15)
-         ON CONFLICT (plan_id) DO UPDATE SET
-           overall_score = EXCLUDED.overall_score,
-           execution_score = EXCLUDED.execution_score,
-           tactical_score = EXCLUDED.tactical_score,
-           economy_score = EXCLUDED.economy_score,
-           tempo_score = EXCLUDED.tempo_score,
-           horizon_settled = EXCLUDED.horizon_settled,
-           severe_incident = EXCLUDED.severe_incident,
-           deductions_json = EXCLUDED.deductions_json,
-           metrics_json = EXCLUDED.metrics_json,
-           evaluator_version = EXCLUDED.evaluator_version,
-           updated_at = NOW()
-         WHERE turn_evaluations.evaluator_version <> EXCLUDED.evaluator_version OR turn_evaluations.horizon_settled <= EXCLUDED.horizon_settled`,
-        [
-          e.planId,
-          e.matchId,
-          e.turn,
-          e.session,
-          e.ruleset,
-          e.overallScore,
-          e.executionScore,
-          e.tacticalScore,
-          e.economyScore,
-          e.tempoScore,
-          e.horizonSettled,
-          e.severeIncident,
-          JSON.stringify(e.deductions),
-          JSON.stringify(e.metrics),
-          EVALUATOR_VERSION,
-        ],
-      )
-    }
+    await client.query(
+      `INSERT INTO turn_evaluations (
+        plan_id, match_id, turn_number, session, ruleset,
+        overall_score, execution_score, tactical_score, economy_score, tempo_score,
+        horizon_settled, severe_incident, deductions_json, metrics_json, updated_at, evaluator_version
+      ) SELECT e->>'planId',e->>'matchId',(e->>'turn')::int,e->>'session',e->>'ruleset',
+          (e->>'overallScore')::float8,(e->>'executionScore')::float8,(e->>'tacticalScore')::float8,
+          (e->>'economyScore')::float8,(e->>'tempoScore')::float8,(e->>'horizonSettled')::int,
+          (e->>'severeIncident')::boolean,e->'deductions',e->'metrics',NOW(),$2
+        FROM jsonb_array_elements($1::jsonb) e
+      ON CONFLICT (plan_id) DO UPDATE SET
+        overall_score=EXCLUDED.overall_score, execution_score=EXCLUDED.execution_score,
+        tactical_score=EXCLUDED.tactical_score, economy_score=EXCLUDED.economy_score,
+        tempo_score=EXCLUDED.tempo_score, horizon_settled=EXCLUDED.horizon_settled,
+        severe_incident=EXCLUDED.severe_incident, deductions_json=EXCLUDED.deductions_json,
+        metrics_json=EXCLUDED.metrics_json, evaluator_version=EXCLUDED.evaluator_version, updated_at=NOW()
+      WHERE turn_evaluations.evaluator_version <> EXCLUDED.evaluator_version OR turn_evaluations.horizon_settled <= EXCLUDED.horizon_settled`,
+      [JSON.stringify(evals), EVALUATOR_VERSION],
+    )
     await client.query('COMMIT')
   } catch (err) {
     await client.query('ROLLBACK')

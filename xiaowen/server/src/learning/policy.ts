@@ -315,7 +315,7 @@ export function memory(w: WorldState, history: Frame[], victory: string) {
     recent: prior.slice(-5).map((f) => ({
       turn: f.world.turn,
       actions: f.submitted.map((s) => s.action_code),
-      intention: f.summary.slice(0, 120),
+      intention: f.submitted.length ? f.submitted.map(s => `${s.action_code}(${Object.entries(s.parameters).map(([key, value]) => `${key}=${value}`).join(',')}) [${s.status || 'unknown'}]`).join('；').slice(0, 350) : f.summary.slice(0, 120),
       failures: f.failures.slice(0, 3),
       threats: metrics(f.world).threats,
     })),

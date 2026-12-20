@@ -993,6 +993,7 @@ export async function runStageMacroAudit(args: {
   peerBest?: PeerBestSnapshot | null
   completionFn?: CoachCompletionFn
   persist?: boolean
+  priority?: 'checkpoint' | 'background'
 }): Promise<StageMacroAuditResult> {
   const persist = args.persist !== false
   const latest = args.matchFrames.filter((f) => f.world.turn <= args.checkpointTurn).at(-1)
@@ -1035,7 +1036,7 @@ export async function runStageMacroAudit(args: {
     temperature: 0.3,
     reasoningEffort: 'high',
     reasoningBudgetTokens: 16384,
-    priority: 'checkpoint',
+    priority: args.priority ?? 'checkpoint',
     callSite: 'macro_audit',
     matchId: args.matchId,
     turnNumber: args.checkpointTurn,

@@ -2208,3 +2208,30 @@ test('autoGate fail-fast short-circuit and sample ordering are strictly verdict-
     true,
   )
 })
+
+test('background learning cannot take a live slot but receives one explicit turn-boundary request', async () => {
+  const { registerBackgroundModelAdmission, runBackgroundModelWindow, notifyModelAdmissionChanged, withLocalModelSlot } = await import('../agent/llmClient.js')
+  const { CONFIG } = await import('../config.js')
+  const previous = CONFIG.modelMaxConcurrency
+  ;(CONFIG as { modelMaxConcurrency: number }).modelMaxConcurrency = 1
+  let playing = true
+  registerBackgroundModelAdmission(() => !playing)
+  const order: string[] = []
+  try {
+    const first = withLocalModelSlot(async () => { order.push('background-1') }, 'background')
+    const second = withLocalModelSlot(async () => { order.push('background-2') }, 'background')
+    await withLocalModelSlot(async () => { order.push('live') }, 'live')
+    assert.deepEqual(order, ['live'])
+    assert.equal(await runBackgroundModelWindow(), true)
+    await first
+    assert.deepEqual(order, ['live', 'background-1'])
+    await withLocalModelSlot(async () => { order.push('next-live') }, 'live')
+    playing = false
+    notifyModelAdmissionChanged()
+    await second
+    assert.deepEqual(order, ['live', 'background-1', 'next-live', 'background-2'])
+  } finally {
+    ;(CONFIG as { modelMaxConcurrency: number }).modelMaxConcurrency = previous
+    registerBackgroundModelAdmission(() => true)
+  }
+})

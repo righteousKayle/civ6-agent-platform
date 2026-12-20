@@ -587,6 +587,20 @@ export interface RefreshTriggerCheck {
 /**
  * Pure trigger policy for deciding when to spend 1 dedicated LLM call to refresh the L1 strategic plan.
  */
+export function extendStrategicPlanForNewCities(doc: StrategicPlanDoc, world: WorldState): StrategicPlanDoc {
+  const known = new Set(doc.city_roles.map(city => city.city_id))
+  const added = Object.values(world.cities).filter(city => !known.has(city.id))
+  return {
+    ...doc,
+    city_roles: [...doc.city_roles, ...added.map(city => ({
+      city_id: city.id, city_name: city.name,
+      role: '新城，优先按实机人口、住房、产能与既定胜利目标安排建设；阶段复核时明确分工',
+      next_projects: [],
+    }))],
+    revision_reason: `新增 ${added.map(city => city.name).join('、') || '城市'}，沿用当前阶段战略并更新城市清单`,
+  }
+}
+
 export function shouldRefreshStrategicPlan(args: {
   world: WorldState
   latestPlan: StrategicPlanRecord | null
@@ -1147,7 +1161,7 @@ export async function generateStrategicPlan(args: {
     presencePenalty: 0.4,
     reasoningEffort: 'high',
     reasoningBudgetTokens: compact
-      ? (args.triggerReason === 'initial' ? 8192 : 4096)
+      ? (args.triggerReason === 'initial' ? 12288 : 8192)
       : 32768,
     priority: 'checkpoint',
     callSite: 'strategic_plan',
@@ -1155,7 +1169,7 @@ export async function generateStrategicPlan(args: {
     turnNumber: world.turn,
   })
 
-  let doc = parseStrategicPlanResponse(streamed.content, parseArgs)
+  let doc = streamed.truncated || streamed.incomplete_stream ? null : parseStrategicPlanResponse(streamed.content, parseArgs)
   let totalElapsedMs = streamed.elapsed_ms
   let totalUsage = usageToTurnContext(streamed.usage)
   let parseError: string | undefined
@@ -1180,7 +1194,7 @@ export async function generateStrategicPlan(args: {
       topP: 0.9,
       presencePenalty: 0.8,
       reasoningEffort: compact ? 'high' : 'low',
-      reasoningBudgetTokens: compact ? 32768 : 4096,
+      reasoningBudgetTokens: compact ? 16384 : 8192,
       priority: 'checkpoint',
       callSite: 'strategic_plan_retry',
       matchId: args.matchId,
@@ -1201,7 +1215,7 @@ export async function generateStrategicPlan(args: {
     } else {
       totalUsage = totalUsage || retryUsage
     }
-    doc = parseStrategicPlanResponse(retry.content, parseArgs)
+    doc = retry.truncated || retry.incomplete_stream ? null : parseStrategicPlanResponse(retry.content, parseArgs)
     if (!doc) {
       parseError = `两次生成均未解析出合法战略 JSON（首轮 finish=${firstFinish} len=${firstLen}，重试 finish=${retry.finish_reason || 'unknown'} len=${retry.content.trim().length}）`
       console.warn(`[strategic-plan] ${parseError}`)

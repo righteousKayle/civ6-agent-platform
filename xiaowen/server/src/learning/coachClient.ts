@@ -150,7 +150,7 @@ function callExternalCoach(args: CoachCompletionArgs): Promise<CoachCompletionRe
   })
 }
 
-export async function runCoachCompletion(args: CoachCompletionArgs): Promise<CoachCompletionResult> {
+async function runCoachCompletionOnce(args: CoachCompletionArgs): Promise<CoachCompletionResult> {
   if (CONFIG.coachBaseUrl) {
     return callExternalCoach(args)
   }
@@ -176,4 +176,17 @@ export async function runCoachCompletion(args: CoachCompletionArgs): Promise<Coa
     finish_reason: local.finish_reason,
     truncated: local.truncated,
   }
+}
+
+/** Never consume a partial structured coach result. A bounded retry can resume in a later learning window. */
+export async function runCoachCompletion(args: CoachCompletionArgs): Promise<CoachCompletionResult> {
+  const result = await runCoachCompletionOnce(args)
+  if (!result.truncated) return result
+  const retry = await runCoachCompletionOnce({ ...args,
+    maxTokens: Math.min(65536, Math.max(32768, (args.maxTokens ?? 32768) * 2)),
+    reasoningBudgetTokens: Math.min(16384, args.reasoningBudgetTokens ?? 8192),
+    messages: [...args.messages, { role: 'user', content: '上次输出未完整结束。请直接返回完整简洁的 JSON，避免重复解释。' }],
+  })
+  if (retry.truncated) throw new Error('教练模型两次输出均未完整结束，保留学习任务待重试')
+  return { ...retry, elapsed_ms: result.elapsed_ms + retry.elapsed_ms }
 }

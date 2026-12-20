@@ -9,7 +9,8 @@ import {
 } from "../learning/monitoring.js"
 import type { buildTurnStrategicContext } from './strategicPlanner.js'
 import { cityHealth, compareHousingOptions, estimateEmpireAmenityDelta } from "../domain/cityHealth.js"
-import { deepPlanningProfile, turnPlanningEffort, type AdaptiveTier } from './planningEffort.js'
+import { allowsPreparedPlanning, buildPreparedPlan, preparedDecisionGuard, preparedFollowUpIsLegal, type PreparedTurnPlan } from './preparedPlan.js'
+import { isBoundedDialogue, turnPlanningEffort, type AdaptiveTier } from './planningEffort.js'
 import { chooseTurnStrategies, inlineTurnStrategies, type StrategySelection } from './strategySelection.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
@@ -101,6 +102,8 @@ export interface LocalModelTurnAdvice {
   strategy_selection?: StrategySelection
   strategy_selection_duration_ms?: number
   adaptive_tier?: AdaptiveTier
+  prepared_plan?: PreparedTurnPlan
+  used_prepared_plan?: boolean
 }
 
 function isBuilderUnit(unit: { type: string; raw_type?: string }): boolean {
@@ -265,6 +268,9 @@ export interface TurnPlanningInput {
   }
   matchId?: string
   forceFullReview?: boolean
+  enablePreparedPlanning?: boolean
+  preparedPlan?: PreparedTurnPlan
+  recentModelRequests?: Array<{ adaptiveTier?: AdaptiveTier; reasoningBudgetTokens?: number; budgetReached?: boolean }>
   riskFeedback?: string[]
   advisoryReview?: Pick<LocalModelTurnAdvice,
     'turn_summary' | 'unit_final_actions' | 'commitments' | 'plan_updates' |
@@ -278,6 +284,7 @@ export interface TurnPlanningInput {
     inspect: LiveInspectResult
     units: Array<{ type: string; raw_type?: string }>
     userInstruction?: string
+    compact?: boolean
   }) => Promise<RetrievedKnowledgePack>
 }
 
@@ -348,20 +355,40 @@ function filterActionableUnits(
   })
 }
 
+// A syntax-only repair is admissible only if each original action and its
+// complete parameter object are recoverable verbatim. Do not infer missing values.
+function structuredActionSignatures(text: string): string[] | null {
+  const matches = Array.from(text.matchAll(/"action_code"\s*:\s*"([a-z_]+)"/g))
+  if (!matches.length) return null
+  const signatures: string[] = []
+  for (let index = 0; index < matches.length; index++) {
+    const match = matches[index]
+    const section = text.slice(match.index, matches[index + 1]?.index ?? text.length)
+    const start = /"parameters"\s*:\s*\{/.exec(section)
+    if (!start) return null
+    const first = start.index + start[0].length - 1
+    let depth = 0, quoted = false, escaped = false, end = -1
+    for (let i = first; i < section.length; i++) {
+      const ch = section[i]
+      if (quoted) {
+        if (escaped) escaped = false
+        else if (ch === '\\') escaped = true
+        else if (ch === '"') quoted = false
+      } else if (ch === '"') quoted = true
+      else if (ch === '{') depth++
+      else if (ch === '}' && --depth === 0) { end = i; break }
+    }
+    if (end < 0) return null
+    try {
+      const params = JSON.parse(section.slice(first, end + 1)) as Record<string, unknown>
+      signatures.push(JSON.stringify([match[1], Object.entries(params).sort(([a], [b]) => a.localeCompare(b))]))
+    } catch { return null }
+  }
+  return signatures
+}
+
 export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promise<LocalModelTurnAdvice> {
   const { inspect } = params
-
-  const retriever = params.knowledgeRetrieverFn || retrieveKnowledgeForTurn
-  let knowledgePack: RetrievedKnowledgePack | null = null
-  try {
-    knowledgePack = await retriever({
-      inspect,
-      units: params.units,
-      userInstruction: params.userInstruction,
-    })
-  } catch {
-    knowledgePack = null
-  }
 
   const actionableUnits = filterActionableUnits(params.units, inspect)
   const needsResearch =
@@ -414,17 +441,6 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     params.config.victory_goal,
     Boolean(params.learning?.memory.pantheonChosen),
   )
-
-  const stablePrefix = {
-    match_meta: inspect.match_meta || null,
-    game_modes: inspect.game_modes || inspect.match_meta?.game_modes || [],
-    ...(inspect.map_info ? { map_info: inspect.map_info } : {}),
-    my_identity: knowledgePack?.my_identity || null,
-    player_config: params.config,
-    natural_wonders: inspect.natural_wonders || [],
-    civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
-    ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
-  }
 
   const userPayload = {
     turn: inspect.turn,
@@ -631,14 +647,17 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   )
   const hasLuxuryTradeChoice = Object.values(inspect.extra_luxuries ?? {}).some((count) => count >= 2) &&
     inspect.met_civs?.some((c) => !c.at_war)
-  const { tier, profile } = turnPlanningEffort(params, {
-    pending: Boolean(
-      actionableUnits.length || inspect.ready_unit != null || idleProductionCityIds.length ||
+  const mandatoryOpportunity = Boolean(
+      idleProductionCityIds.length ||
       needsGovernment || needsPolicies || needsResearch || needsCivic || needsProduction || needsEnvoys ||
       inspect.religion?.can_choose_pantheon || inspect.dedications?.remaining || userPayload.great_people.length ||
       inspect.governors?.points_available || inspect.governors?.appointed?.some((g) => g.city_id < 0) ||
-      hasAffordablePurchase || hasDiplomacyChoice || hasLuxuryTradeChoice || inspect.unit_upgrades?.length
-    ),
+      inspect.unit_promotions?.length
+    )
+  const nonUnitOpportunity = mandatoryOpportunity || Boolean(hasAffordablePurchase || hasDiplomacyChoice || hasLuxuryTradeChoice || inspect.unit_upgrades?.length)
+  const pending = Boolean(actionableUnits.length || inspect.ready_unit != null || nonUnitOpportunity)
+  const { tier, profile: baseProfile } = turnPlanningEffort(params, {
+    pending,
     important: Boolean(
       actionableUnits.some(isSettlerUnit) || needsGovernment || inspect.dedications?.remaining ||
       (needsProduction && inspect.placement_candidates?.some((c) =>
@@ -647,6 +666,57 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     ),
     complex: actionableUnits.length >= 6 || idleProductionCityIds.length >= 3,
   })
+
+  const previousBudgetHit = tier ? params.recentModelRequests?.find(r => r.adaptiveTier === tier && r.budgetReached) : undefined
+  const limit = tier === 'quiet' ? 2048 : tier === 'routine' || tier === 'continuation' || tier === 'review' ? 8192 : 32768
+  const adjustedBudget = previousBudgetHit?.reasoningBudgetTokens
+    ? Math.max(baseProfile.reasoningBudgetTokens, Math.min(limit, previousBudgetHit.reasoningBudgetTokens * 2))
+    : baseProfile.reasoningBudgetTokens
+  const profile = { ...baseProfile, reasoningBudgetTokens: adjustedBudget,
+    maxTokens: adjustedBudget > baseProfile.reasoningBudgetTokens ? Math.max(baseProfile.maxTokens, adjustedBudget + 8192) : baseProfile.maxTokens }
+
+  const prepared = params.preparedPlan
+  if (prepared && allowsPreparedPlanning(params) && inspect.turn <= prepared.untilTurn && inspect.turn >= prepared.fromTurn &&
+      (!params.sameTurnContext || params.sameTurnContext.previousBatchVerified) &&
+      preparedDecisionGuard(params, prepared.followUp) === prepared.guard && !mandatoryOpportunity) {
+    const followUp = prepared.followUp
+    const useFollowUp = followUp && actionableUnits.every(u => u.id === followUp.unit_id) && preparedFollowUpIsLegal(params, followUp)
+    const useQuiet = prepared.quiet && actionableUnits.length === 0 && inspect.ready_unit == null && inspect.can_end && inspect.blocker === 'NO_ENDTURN_BLOCKING'
+    if (useFollowUp || useQuiet) {
+      const steps = useFollowUp && followUp ? [{ action_code: followUp.action_code, unit_id: followUp.unit_id,
+        parameters: { unit_id: followUp.unit_id, ...(followUp.item ? { item: followUp.item } : {}) }, reason: '上一批模型预先规划，当前实机条件已核对' }] : [{ action_code: 'end_turn', parameters: {} }]
+      const advice = normalizeTurnAdviceFromModelStream(params, { content: JSON.stringify({
+        thought_process: '复用已有滚动计划：已核对实机局势、行动条件和新增机会。',
+        turn_summary: useFollowUp ? '执行已核验的续步计划' : '局势无实质变化，沿用既定发展计划并结束回合', steps,
+      }), reasoning: '', elapsed_ms: 0 })
+      const actual = advice.unit_final_actions.filter(s => s.action_code !== 'end_turn')
+      const exact = useFollowUp ? actual.length === 1 && actual[0].action_code === followUp?.action_code &&
+        actual[0].parameters.unit_id === followUp.unit_id && (!followUp.item || actual[0].parameters.item === followUp.item) :
+        actual.length === 0 && advice.unit_final_actions.length === 1
+      if (!advice.parse_failed && exact) return { ...advice, adaptive_tier: useFollowUp ? 'continuation' : 'quiet',
+        used_prepared_plan: true, prepared_plan: useFollowUp ? undefined : prepared }
+    }
+  }
+
+  const simpleContact = tier === 'routine' && isBoundedDialogue(inspect)
+  const retriever = params.knowledgeRetrieverFn || retrieveKnowledgeForTurn
+  let knowledgePack: RetrievedKnowledgePack | null = null
+  try {
+    if (!simpleContact) knowledgePack = await retriever({
+      inspect, units: params.units, userInstruction: params.userInstruction,
+      compact: tier === 'quiet' || tier === 'continuation',
+    })
+  } catch {
+    knowledgePack = null
+  }
+
+  const stablePrefix = {
+    match_meta: inspect.match_meta || null,
+    game_modes: inspect.game_modes || inspect.match_meta?.game_modes || [],
+    ...(inspect.map_info ? { map_info: inspect.map_info } : {}),
+    my_identity: knowledgePack?.my_identity || null,
+    player_config: params.config,
+  }
 
   const runCompletion = params.completionFn || streamLocalChatCompletion
   const preselected = params.strategySelection ?? (tier ? inlineTurnStrategies(params.strategies) : undefined)
@@ -683,9 +753,12 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   })
   // Keep stable/rarely-changing context before per-turn state to maximize KV-cache prefix hits,
   // and serialize compactly to avoid wasting prefill/context tokens on indentation whitespace.
-  const systemPrompt = tier
+  const systemPrompt = simpleContact
+    ? '你是文明VI外交助手。仅根据真实弹窗、玩家外交约束和长期战略，选择一个合法回复。输出单个 JSON 对象，含 thought_process、turn_summary、steps。steps 仅含 respond_to_dialogue，parameters 必须填写 dialogue_id、statement_serial、choice。不要规划与弹窗无关的游戏动作。'
+    : tier
     ? TURN_SYSTEM_PROMPT + '\n自适应思考：根据 planning_focus 控制分析范围。直接展开的小型策略候选集仍需逐条核对触发与放弃条件。合并互不依赖的合法步骤；确需刷新后续状态时才分段，明确后续目标。若有 unconfirmed_steps，应以最新实机状态判断先前动作是否已生效，避免重复提交。使用 leader_plan.reserve_last_charge 的最后劳力时，在该步 reason 中说明眼前改良的实际收益、可建奇观情况及保留劳力的取舍。'
     : TURN_SYSTEM_PROMPT
+  const lookaheadPrompt = params.enablePreparedPlanning && tier && !simpleContact ? '\n可选 rolling_plan：若局势未有实质变化的未来 1–4 回合可以沿用现有安排并仅收尾，输出 {"turns":3,"quiet_when_unchanged":true}。若本批先移动开拓者/建造者到明确目标，且到达后应建城或改良，可额外填写 follow_up={action_code:"found_city"或"build_improvement",unit_id:数字,x:数字,y:数字,item:改良代码（仅改良时）}。系统仅在真实状态符合时复用。同时在 commitments 中为未来3–5回合的重要科研、生产或发展目标留下可核验承诺。不得为预规划捏造坐标或行动。' : ''
   const focus: Record<AdaptiveTier, string> = {
     quiet: '快速确认既定生产、科研和承诺，以及购买、外交等当前机会；无新增行动时尽快收尾。',
     routine: '重点解决本回合的待办、可执行机会及其风险，沿用仍有效的长期目标。',
@@ -694,16 +767,23 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     important: '重点比较当前重要选择及其对长期目标的影响，按实际候选合并可以立即执行的动作。',
     deep: '完整重新评估当前局势、战略约束、风险和行动可行性。',
   }
-  const buildUserContent = (effectiveTier?: AdaptiveTier) => JSON.stringify({
+  const buildUserContent = (effectiveTier?: AdaptiveTier) => simpleContact ? JSON.stringify({
+    player_config: params.config, dialogue: inspect.dialogue, met_civs: inspect.met_civs,
+    diplomacy: params.strategicPlan?.diplomacy_stance, economy: inspect.economy,
+    relevant_lessons: params.learning?.lessons.filter(l => l.category === 'diplomacy'),
+  }) : JSON.stringify({
     ...stablePrefix,
     active_strategies: activeStrategies,
+    ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
+    natural_wonders: inspect.natural_wonders || [],
+    civ6_knowledge: knowledgePack && knowledgePack.total_matched > 0 ? knowledgePack : undefined,
     ...userPayload,
     ...(effectiveTier ? { planning_focus: focus[effectiveTier] } : {}),
   })
   const userContent = buildUserContent(tier)
   const streamed = await runCompletion({
     messages: [
-      { role: 'system', content: systemPrompt },
+      { role: 'system', content: systemPrompt + lookaheadPrompt },
       { role: 'user', content: userContent },
     ],
     ...profile,
@@ -718,25 +798,62 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     onDelta: params.onDelta,
   })
 
-  let advice = normalizeTurnAdviceFromModelStream(params, streamed)
+  const normalizeResponse = (response: Awaited<ReturnType<typeof streamLocalChatCompletion>>) => {
+    const normalized = normalizeTurnAdviceFromModelStream(params, response)
+    if (response.truncated || response.incomplete_stream) {
+      return { ...normalized, unit_final_actions: [], plan_updates: [], commitments: [], monitored_domains: [],
+        prepared_plan: undefined, request_strategy_refresh: false, defer_end_turn: false, parse_failed: true,
+        parse_error: '模型输出未完整结束，停止提交本批动作并尝试生成完整计划' }
+    }
+    return normalized
+  }
+  let advice = normalizeResponse(streamed)
   let contextUsage = usageToTurnContext(streamed.usage)
   let effectiveTier = tier
 
-  // Retry invalid JSON once. Restore full reasoning if an adaptive compact
-  // attempt failed; otherwise use the existing concise JSON recovery.
+  // If the model finished its answer but emitted malformed JSON, repair the
+  // existing decision before considering a costly second strategic inference.
+  const originalActions = structuredActionSignatures(streamed.content)
+  if (advice.parse_failed && tier && !params.advisoryReview && !streamed.truncated && !streamed.incomplete_stream &&
+      streamed.finish_reason === 'stop' && originalActions && streamed.content.length <= 12000) {
+    const repair = await runCompletion({
+      messages: [
+        { role: 'system', content: '修复已有文明VI决策 JSON 的语法。仅修正括号、引号、逗号和转义，保持全部原始 action_code、parameters、顺序、理由和承诺，不增加、删除或改写决策。输出一个完整 JSON 对象。若内容缺失无法修复，输出 {}。' },
+        { role: 'user', content: streamed.content },
+      ],
+      maxTokens: 8192, reasoningEffort: 'low', reasoningBudgetTokens: 2048,
+      adaptiveTier: 'review', temperature: 0.2, topP: 0.9, callSite: 'turn_advisor_repair',
+      matchId: params.matchId, turnNumber: inspect.turn, onDelta: params.onDelta,
+    })
+    const repaired = normalizeResponse(repair)
+    const repairedActions = structuredActionSignatures(repair.content)
+    const sameActions = JSON.stringify(originalActions) === JSON.stringify(repairedActions)
+    contextUsage = mergeTurnContextUsage(contextUsage, usageToTurnContext(repair.usage))
+    const spent = advice.elapsed_ms + repair.elapsed_ms
+    if (!repaired.parse_failed && sameActions) {
+      advice = { ...repaired, elapsed_ms: spent, plan_updates: [], commitments: [], prepared_plan: undefined,
+        request_strategy_refresh: false, thought_process: `${advice.thought_process}\n\n【语法修复】保留原有动作，格式已核对。\n${repaired.thought_process}` }
+    } else {
+      advice.elapsed_ms = spent
+    }
+  }
+  // Only replan when a complete valid action batch could not be recovered.
   if (advice.parse_failed && !params.advisoryReview) {
     // A compact attempt that could not produce a plan falls back to full reasoning.
-    const escalate = Boolean(tier && profile.reasoningBudgetTokens < deepPlanningProfile.reasoningBudgetTokens)
-    if (escalate) effectiveTier = 'deep'
+    const escalate = Boolean(tier && (streamed.budget_reached || streamed.truncated))
+    // A malformed answer often needs formatting recovery, not a 49k-token rethink.
+    const retryBudget = Math.min(32768, Math.max(escalate ? profile.reasoningBudgetTokens * 2 : profile.reasoningBudgetTokens, 4096))
+    if (escalate && retryBudget >= 16384) effectiveTier = 'deep'
     const retryStreamed = await runCompletion({
       messages: [
-        { role: 'system', content: systemPrompt },
+        { role: 'system', content: systemPrompt + lookaheadPrompt },
         {
           role: 'user',
           content: `${escalate ? buildUserContent('deep') : userContent}\n\n注意：上一次生成未输出完整 JSON。请精简思考过程，不要反复纠结未提供的背景细节，直接输出合法的单个 JSON 对象（含 thought_process、turn_summary、steps）。`,
         },
       ],
-      ...(escalate ? deepPlanningProfile : { maxTokens: 32768, reasoningEffort: 'low' as const, reasoningBudgetTokens: 8192 }),
+      maxTokens: Math.max(profile.maxTokens, retryBudget + 16384),
+      reasoningEffort: profile.reasoningEffort, reasoningBudgetTokens: retryBudget,
       adaptiveTier: effectiveTier,
       temperature: 0.8,
       topP: 0.95,
@@ -747,9 +864,11 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       turnNumber: inspect.turn,
       onDelta: params.onDelta,
     })
-    const retryAdvice = normalizeTurnAdviceFromModelStream(params, retryStreamed)
-    retryAdvice.elapsed_ms = streamed.elapsed_ms + retryStreamed.elapsed_ms
+    const retryAdvice = normalizeResponse(retryStreamed)
+    retryAdvice.elapsed_ms = advice.elapsed_ms + retryStreamed.elapsed_ms
     contextUsage = mergeTurnContextUsage(contextUsage, usageToTurnContext(retryStreamed.usage))
+    // Preserve the failure in the visible trace even when recovery succeeds.
+    retryAdvice.thought_process = `【首次生成未完成，已重试】${advice.parse_error || 'JSON 无效'}\n\n${retryAdvice.thought_process}`
     advice = retryAdvice
   }
 
@@ -2207,6 +2326,10 @@ export function normalizeTurnAdviceFromModelStream(
   const dialogue = inspect.dialogue
   if (dialogue?.choices?.length) {
     const existing = normalized.find((s) => s.action_code === 'respond_to_dialogue')
+    if (!existing && params.config.thinking_intensity === 'adaptive' && params.config.action_mode === 'auto') {
+      return { thought_process: rawReasoning || '外交回复未通过合法选项检查', turn_summary: '等待完整外交回复',
+        unit_final_actions: [], elapsed_ms, parse_failed: true, parse_error: '外交弹窗需要明确的合法回复' }
+    }
     normalized.length = 0
     normalized.push(existing || {
       unit_id: dialogue.other, unit_name: `外交对话 #${dialogue.id}`, unit_type: '外交弹窗',
@@ -2350,7 +2473,15 @@ export function normalizeTurnAdviceFromModelStream(
 
   return {
     thought_process: combinedThought,
-    turn_summary: turnSummary,
+    turn_summary: params.config.thinking_intensity === 'adaptive' && finalOrdered.length
+      ? finalOrdered.map(s => {
+          const p = s.parameters
+          const details = [p.item != null ? translateCode(String(p.item)) : '',
+            p.unit_id != null ? `单位#${p.unit_id}` : '', p.city_id != null ? `城市#${p.city_id}` : '',
+            p.x != null && p.y != null ? `(${p.x},${p.y})` : '', p.choice != null ? String(p.choice) : ''].filter(Boolean)
+          return [ACTION_LABEL_ZH[s.action_code] || s.action_code, ...details].join(' ')
+        }).join('；') : turnSummary,
+    prepared_plan: buildPreparedPlan(params, parsed.rolling_plan, finalOrdered, shouldDeferEndTurn),
     monitored_domains:parseMonitored(parsed.monitored_domains),
     commitments:parseCommitments(parsed.commitments,inspect.turn),
     plan_updates:parsePlanUpdates(parsed.plan_updates,inspect.turn),
@@ -2474,11 +2605,11 @@ export async function invokeLocalModelForQuestion(params: {
   const thinkMatch = rawContent.match(/<think>([\s\S]*?)<\/think>/)
   const reasoning = (streamed.reasoning || thinkMatch?.[1] || '').trim()
   const cleanedContent = rawContent.replace(/<think>[\s\S]*?<\/think>/g, '').trim()
-  const answer =
+  const answer = (streamed.truncated || streamed.incomplete_stream ? '【回答未完整生成】\n' : '') + (
     cleanedContent ||
     (reasoning
       ? `（推理篇幅较长未单独输出正文，以下为小文分析要点）\n\n${reasoning.slice(-600)}`
-      : '暂未生成回答，请重试。')
+      : '暂未生成回答，请重试。'))
 
   const contextUsage = usageToTurnContext(streamed.usage)
   const knowledgeTitles = Array.from(

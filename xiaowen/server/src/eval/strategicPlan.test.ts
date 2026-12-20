@@ -154,7 +154,7 @@ test('adaptive planning consolidates small strategy catalogs while retaining opt
     completionFn: async (request) => {
       calls++
       assert.equal(request.callSite, 'turn_advisor')
-      assert.equal(request.reasoningBudgetTokens, 2048)
+      assert.equal(request.reasoningBudgetTokens, 4096)
       assert.equal(request.reasoningEffort, 'high')
       assert.equal(request.adaptiveTier, 'routine')
       const prompt = JSON.parse(request.messages[1].content)
@@ -229,7 +229,7 @@ test('adaptive continuation requires every deferred step to have been confirmed 
     ...input,
     sameTurnContext: context,
     completionFn: async (request) => {
-      assert.equal(request.reasoningBudgetTokens, 1536)
+      assert.equal(request.reasoningBudgetTokens, 3072)
       assert.equal(request.reasoningEffort, 'high')
       const prompt = JSON.parse(request.messages[1].content)
       assert.deepEqual(prompt.same_turn_context.executed_steps, executedSteps)
@@ -244,7 +244,7 @@ test('adaptive continuation requires every deferred step to have been confirmed 
   assert.equal(turnPlanningEffort({
     ...input,
     sameTurnContext: { ...context, previousBatchVerified: false },
-  }, pending).tier, 'deep')
+  }, pending).tier, 'review')
   assert.equal(turnPlanningEffort({
     ...input,
     sameTurnContext: context,
@@ -269,8 +269,8 @@ test('adaptive effort increases for mandatory or important choices and restores 
   assert.equal(turnPlanningEffort({
     ...input, inspect: { ...input.inspect, city_states: [{ ...freeCity, player_id: 10, civ_type: 'CIVILIZATION_GENEVA' }] },
   }, opportunities).tier, 'deep')
-  assert.equal(turnPlanningEffort(input, { ...opportunities, important: true }).profile.reasoningBudgetTokens, 4096)
-  assert.equal(turnPlanningEffort(input, { ...opportunities, complex: true }).profile.reasoningBudgetTokens, 8192)
+  assert.equal(turnPlanningEffort(input, { ...opportunities, important: true }).profile.reasoningBudgetTokens, 8192)
+  assert.equal(turnPlanningEffort(input, { ...opportunities, complex: true }).profile.reasoningBudgetTokens, 16384)
   assert.equal(turnPlanningEffort({
     ...input, inspect: { ...input.inspect, blocker: 'ENDTURN_BLOCKING_RESEARCH' },
   }, opportunities).tier, 'routine')
@@ -278,7 +278,6 @@ test('adaptive effort increases for mandatory or important choices and restores 
     { forceFullReview: true },
     { userInstruction: '重新分析' },
     { riskFeedback: ['保护建造者'] },
-    { blockedActions: [{ action_code: 'move_unit' }] },
     { inspect: { ...input.inspect, combat_observed: false } },
     { inspect: { ...input.inspect, met_civs: [{ ...input.inspect.met_civs![0], at_war: true }] } },
   ]) {
@@ -299,9 +298,9 @@ test('adaptive effort increases for mandatory or important choices and restores 
       return { content: budgets.length === 1 ? '' : '{"steps":[]}', reasoning: '', elapsed_ms: 10 }
     },
   })
-  assert.deepEqual(budgets, [1024, 49152])
-  assert.deepEqual(tiers, ['quiet', 'deep'])
-  assert.equal(advice.adaptive_tier, 'deep')
+  assert.deepEqual(budgets, [1024, 4096])
+  assert.deepEqual(tiers, ['quiet', 'quiet'])
+  assert.equal(advice.adaptive_tier, 'quiet')
   assert.equal(advice.parse_failed, false)
   assert.equal(advice.elapsed_ms, 20)
 })
@@ -402,7 +401,7 @@ test('soft last-charge feedback reviews the existing plan at a bounded budget an
       return { content: requests.length === 1 ? response : '', reasoning: '', elapsed_ms: 1 }
     },
   })
-  assert.deepEqual(requests, [['routine', 2048], ['review', 2048]])
+  assert.deepEqual(requests, [['routine', 4096], ['review', 4096]])
   assert.equal(result.advice.parse_failed, false)
   assert.equal(result.advice.unit_final_actions[0].action_code, 'build_improvement')
   assert.ok(result.feedback.some((message) => message.includes('保留初版')))
@@ -420,7 +419,7 @@ test('adaptive strategic refresh keeps event-triggered planning deep and backs o
     previousProgress: null,
   }
   const response = '{"phase_name":"铺城","grand_thesis":"优先发展科技"}'
-  for (const [reason, budget] of [['initial', 8192], ['periodic', 4096], ['city_change', 32768], ['user_edit', 32768]] as const) {
+  for (const [reason, budget] of [['initial', 12288], ['periodic', 8192], ['city_change', 32768], ['user_edit', 32768]] as const) {
     const plan = await generateStrategicPlan({
       ...args,
       triggerReason: reason,
@@ -442,7 +441,7 @@ test('adaptive strategic refresh keeps event-triggered planning deep and backs o
     },
   })
   assert.ok(plan.doc)
-  assert.deepEqual(budgets, [4096, 32768])
+  assert.deepEqual(budgets, [8192, 16384])
   assert.equal(plan.elapsedMs, 2)
 })
 
@@ -1003,4 +1002,103 @@ test('LLM truncation detector, event recorder hook, and context usage merge pres
   const merged = mergeTurnContextUsage(u1, u2)
   assert.equal(merged?.truncated_calls, 1)
   assert.equal(merged?.calls, 2)
+})
+
+test('rolling quiet plan reuses a verified unchanged state without a model and invalidates on new opportunities or expiry', async () => {
+  const input = { ...adaptiveInput(), enablePreparedPlanning: true }
+  let calls = 0
+  const completionFn: NonNullable<TurnPlanningInput['completionFn']> = async () => {
+    calls++
+    return { content: JSON.stringify({ steps: [{ action_code: 'end_turn', parameters: {} }],
+      rolling_plan: { turns: 3, quiet_when_unchanged: true } }), reasoning: '', elapsed_ms: 1 }
+  }
+  const initial = await invokeLocalModelForTurn({ ...input, completionFn })
+  assert.ok(initial.prepared_plan)
+  const next = { ...input, preparedPlan: initial.prepared_plan, inspect: { ...input.inspect, turn: input.inspect.turn + 1 }, completionFn }
+  const reused = await invokeLocalModelForTurn(next)
+  assert.equal(reused.used_prepared_plan, true)
+  assert.equal(calls, 1)
+  assert.deepEqual(reused.unit_final_actions.map(s => s.action_code), ['end_turn'])
+  assert.equal(reused.prepared_plan?.untilTurn, initial.prepared_plan.untilTurn)
+  const changed = await invokeLocalModelForTurn({ ...next, inspect: { ...next.inspect, research: null } })
+  assert.equal(changed.used_prepared_plan, undefined)
+  assert.equal(calls, 2)
+  await invokeLocalModelForTurn({ ...next, inspect: { ...next.inspect, turn: initial.prepared_plan.untilTurn + 1 } })
+  assert.equal(calls, 3)
+  await invokeLocalModelForTurn({ ...next, userInstruction: '优先防御' })
+  assert.equal(calls, 4)
+})
+
+test('a conditional builder follow-up is reused only after exact position, legal action and confirmed prior batch', async () => {
+  const w = makeWorld({ units: { 11: { id: 11, type: 'UNIT_BUILDER', x: 5, y: 6, moves: 2, damage: 0, activity: -1 } },
+    blocker: 'ENDTURN_BLOCKING_UNITS', readyUnit: 11, unitActions: { 11: ['skip_unit'] },
+    builderTasks: [{ unit_id: 11, x: 5, y: 6, charges: 2, can_build_here: [], nearby_targets: [
+      { x: 5, y: 7, distance: 1, terrain: 'TERRAIN_GRASS', feature: null, improvement: 'IMPROVEMENT_FARM', resource: null, resource_name: null, priority: 1 },
+    ] }],
+  })
+  const input = { ...adaptiveInput(w), enablePreparedPlanning: true,
+    units: [{ id: 11, name: '工人', type: '建造者', raw_type: 'UNIT_BUILDER', x: 5, y: 6, mp: 2, hp: 100 }] }
+  const source = await invokeLocalModelForTurn({ ...input, completionFn: async () => ({ reasoning: '', elapsed_ms: 1,
+    content: JSON.stringify({ steps: [{ action_code: 'move_unit', unit_id: 11, parameters: { unit_id: 11, x: 5, y: 7 } }],
+      defer_end_turn: true, rolling_plan: { turns: 3, quiet_when_unchanged: true,
+        follow_up: { action_code: 'build_improvement', unit_id: 11, x: 5, y: 7, item: 'IMPROVEMENT_FARM' } } }),
+  }) })
+  assert.ok(source.prepared_plan?.followUp)
+  const arrived = { ...w, units: { 11: { ...w.units['11'], y: 7, moves: 1 } },
+    unitActions: { 11: ['build_improvement', 'skip_unit'] },
+    builderTasks: [{ unit_id: 11, x: 5, y: 7, charges: 2, can_build_here: ['IMPROVEMENT_FARM'], nearby_targets: [] }] }
+  const next = { ...input, world: arrived, inspect: restoreInspect(arrived), units: [{ ...input.units[0], y: 7, mp: 1 }],
+    preparedPlan: source.prepared_plan, sameTurnContext: { phaseIndex: 2, maxPhases: 6, executedSteps: [], previousBatchVerified: true } }
+  let calls = 0
+  const completionFn = async () => { calls++; return { reasoning: '', elapsed_ms: 1, content: '{"steps":[]}' } }
+  const reused = await invokeLocalModelForTurn({ ...next, completionFn })
+  assert.equal(reused.used_prepared_plan, true)
+  assert.equal(calls, 0)
+  assert.deepEqual(reused.unit_final_actions.map(s => s.action_code), ['build_improvement', 'end_turn'])
+  await invokeLocalModelForTurn({ ...next, sameTurnContext: { ...next.sameTurnContext, previousBatchVerified: false }, completionFn })
+  assert.equal(calls, 1)
+})
+
+test('budget detection is independent from output truncation and a hard-truncated valid prefix is never executed', async () => {
+  const { reachedReasoningBudget } = await import('../agent/llmClient.js')
+  assert.equal(reachedReasoningBudget('', 4113, 4096), true)
+  assert.equal(reachedReasoningBudget('I have thought about this long enough; time to give my answer.', undefined, 4096), true)
+  assert.equal(reachedReasoningBudget('自然结束', 400, 4096), false)
+  const input = adaptiveInput()
+  const requests: number[] = []
+  const rejected = await invokeLocalModelForTurn({ ...input, completionFn: async request => {
+    requests.push(request.reasoningBudgetTokens!)
+    return { content: '{"steps":[{"action_code":"end_turn","parameters":{}}]}', reasoning: '', elapsed_ms: 1,
+      truncated: true, finish_reason: 'length' }
+  } })
+  assert.equal(rejected.parse_failed, true)
+  assert.deepEqual(rejected.unit_final_actions, [])
+  assert.deepEqual(requests, [1024, 4096])
+})
+
+test('a stopped malformed JSON answer is repaired with a small format-only call before a full replan', async () => {
+  const calls: string[] = []
+  const advice = await invokeLocalModelForTurn({ ...adaptiveInput(), completionFn: async r => {
+    calls.push(r.callSite || '')
+    return calls.length === 1
+      ? { content: '{"steps":[{"action_code":"end_turn","parameters":{},}]}', reasoning: '', elapsed_ms: 10, finish_reason: 'stop' }
+      : { content: '{"steps":[{"action_code":"end_turn","parameters":{}}]}', reasoning: '', elapsed_ms: 1, finish_reason: 'stop' }
+  } })
+  assert.deepEqual(calls, ['turn_advisor', 'turn_advisor_repair'])
+  assert.equal(advice.parse_failed, false)
+  assert.equal(advice.elapsed_ms, 11)
+  assert.deepEqual(advice.unit_final_actions.map(s => s.action_code), ['end_turn'])
+})
+
+test('an ordinary delegation response uses a narrow prompt and validates the model choice', async () => {
+  const input = adaptiveInput(makeWorld({ units: {}, dialogue: { id: 2, other: 1, serial: 3,
+    type: 'DIPLOMATIC_DELEGATION', phase: 'NONE', choices: ['WELCOME', 'REFUSE', 'EXIT'] }, active: false }))
+  const result = await invokeLocalModelForTurn({ ...input, completionFn: async request => {
+    const prompt = JSON.parse(request.messages[1].content)
+    assert.equal(prompt.dialogue.type, 'DIPLOMATIC_DELEGATION')
+    assert.equal(prompt.all_units, undefined)
+    assert.equal(request.reasoningBudgetTokens, 4096)
+    return { content: '{"steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":2,"statement_serial":3,"choice":"WELCOME"}}]}', reasoning: '', elapsed_ms: 1 }
+  } })
+  assert.deepEqual(result.unit_final_actions.map(s => s.action_code), ['respond_to_dialogue'])
 })

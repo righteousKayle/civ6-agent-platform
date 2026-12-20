@@ -155,6 +155,43 @@ export function review(rows: Frame[]) {
   })
 }
 
+// Scoring uses CPU/database only. Coalesce observations while one job runs per
+// match, and rebuild missing windows from the persisted plans after a restart.
+const pendingScores = new Map<string, Frame>()
+const scoringMatches = new Set<string>()
+const lastScored = new Map<string, { session: string; turn: number }>()
+
+function scheduleTurnScoring(matchId: string, frame: Frame): void {
+  pendingScores.set(matchId, frame)
+  if (scoringMatches.has(matchId)) return
+  scoringMatches.add(matchId)
+  void (async () => {
+    try {
+      while (pendingScores.has(matchId)) {
+        const current = pendingScores.get(matchId)!
+        pendingScores.delete(matchId)
+        const rows = await evaluationFrames(matchId)
+        const tail = rows.at(-1)?.world
+        if (!tail || (sameBranch(tail, current.world) && tail.turn <= current.world.turn)) rows.push(current)
+        const latest = rows.at(-1)?.world || current.world
+        const previous = lastScored.get(matchId)
+        const from = previous?.session === latest.session ? Math.max(0, previous.turn - 15) : undefined
+        await persistTurnEvaluations(matchId, rows, from)
+        await settleLessonApplications(matchId, latest.ruleset)
+        lastScored.set(matchId, { session: latest.session, turn: latest.turn })
+      }
+    } catch (err) {
+      // The next observation automatically rebuilds the missed windows from the DB.
+      console.error('[turn-scores]', err)
+      lastScored.delete(matchId)
+    } finally {
+      scoringMatches.delete(matchId)
+      const next = pendingScores.get(matchId)
+      if (next) scheduleTurnScoring(matchId, next)
+    }
+  })()
+}
+
 export async function learn(
   match: string,
   w: WorldState,
@@ -178,12 +215,16 @@ export async function learn(
     duration: null,
     applied: [],
   }
+  const protocol = await frozenProtocol(match)
   if (w.quality === 'trusted') {
-    await persistTurnEvaluations(match, [...rows, now])
-    await settleLessonApplications(match, w.ruleset)
+    if (protocol) {
+      await persistTurnEvaluations(match, [...rows, now])
+      await settleLessonApplications(match, w.ruleset)
+    } else {
+      scheduleTurnScoring(match, now)
+    }
   }
   const m = memory(w, turns(rows), victory)
-  const protocol = await frozenProtocol(match)
   const frozenLessons = protocol ? selectMatchingLessonsFromList(protocol.lessons_json,w,m,victory,Math.max(0,CONFIG.turnLessonLimit-1)) : null
   if (frozenLessons && protocol?.arm==='candidate' &&
       matchLessonCondition(protocol.candidate_json.condition,w,m,victory).matched) {

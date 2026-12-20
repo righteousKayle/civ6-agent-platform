@@ -23,10 +23,12 @@ import { fetchLiveMapSnapshot, type LiveGameStateResult, type LiveInspectResult,
 import { captureTrustedWorldState, persistObservation, type WorldState } from './domain/world.js'
 import { reviewedPlan } from './learning/planning.js'
 import { MAX_SAME_TURN_PHASES } from './agent/turnAdvisor.js'
+import type { PreparedTurnPlan } from './agent/preparedPlan.js'
 import {
   applyPlanUpdatesToDoc,
   buildTurnStrategicContext,
   evaluateStrategicProgress,
+  extendStrategicPlanForNewCities,
   extractPreviouslyCrisis,
   generateStrategicPlan,
   getLatestStrategicPlan,
@@ -37,7 +39,7 @@ import {
   type StrategicPlanRecord,
   type StrategicProgressSnapshot,
 } from './agent/strategicPlanner.js'
-import { describeModelRequest, mergeTurnContextUsage, streamLocalChatCompletion, type ModelRequestProfile, type TurnContextUsage } from './agent/llmClient.js'
+import { describeModelRequest, extractJsonObject, mergeTurnContextUsage, notifyModelAdmissionChanged, registerBackgroundModelAdmission, runBackgroundModelWindow, streamLocalChatCompletion, type ModelRequestProfile, type TurnContextUsage } from './agent/llmClient.js'
 import { ADAPTIVE_POLICY_VERSION, DEFAULT_THINKING_INTENSITY, verifiedDeferredBatch } from './agent/planningEffort.js'
 import { frames } from './learning/review.js'
 import { defender } from './learning/policy.js'
@@ -140,6 +142,7 @@ registerLiveBusyChecker(() =>
   Array.from(runtimeMap.values()).some((s) => s.running && s.phase === 'thinking'),
 )
 registerLiveRunChecker(() => Array.from(runtimeMap.values()).some((s) => s.running))
+registerBackgroundModelAdmission(() => !Array.from(runtimeMap.values()).some(s => s.running))
 registerTurnUpdatedNotifier((matchId, turnNumber) => {
   broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
 })
@@ -160,6 +163,8 @@ const recentObserveCache = new Map<
     rawInspect: LiveInspectResult
     rawMap: LiveMapSnapshot | null
     capturedAtMs: number
+    observationMs: number
+    history: Promise<Awaited<ReturnType<typeof frames>> | undefined>
   }
 >()
 
@@ -209,6 +214,11 @@ export function createLiveCompletionReporter(
       const result = await streamLocalChatCompletion({
         ...args,
         matchId: args.matchId ?? matchId,
+        onRequestStart: (queueWaitMs) => {
+          modelRequest.queueWaitMs = queueWaitMs
+          args.onRequestStart?.(queueWaitMs)
+          publish('', '', 0)
+        },
         onDelta: (ev) => {
           args.onDelta?.(ev)
           const now = Date.now()
@@ -218,6 +228,22 @@ export function createLiveCompletionReporter(
           }
         },
       })
+      Object.assign(modelRequest, {
+        queueWaitMs: result.queue_wait_ms,
+        elapsedMs: result.elapsed_ms,
+        firstTokenMs: result.first_token_ms,
+        promptTokens: result.usage?.prompt_tokens,
+        completionTokens: result.usage?.completion_tokens,
+        reasoningTokens: result.usage?.reasoning_tokens,
+        finishReason: result.finish_reason,
+        budgetReached: result.budget_reached,
+        outputTruncated: result.truncated,
+        incompleteStream: result.incomplete_stream,
+        ...(/^(turn_advisor|strategic_plan)/.test(args.callSite || '') ? {
+          parseFailed: !extractJsonObject(result.content),
+        } : {}),
+      })
+      publish(result.reasoning, result.content, result.elapsed_ms)
       completedElapsedMs += result.elapsed_ms
       return result
     } catch (err) {
@@ -301,6 +327,7 @@ function updateRuntime(matchId: string, patch: Partial<AgentRuntimeStatus>): Age
     updatedAt: new Date().toISOString(),
   }
   runtimeMap.set(matchId, next)
+  if (prev.running !== next.running) notifyModelAdmissionChanged()
   broadcastMatchEvent(matchId, 'status', next)
   return next
 }
@@ -337,6 +364,15 @@ async function loadMatchConfig(matchId: string) {
   }
 }
 
+const lastLearningWindow = new Map<string, string>()
+async function grantCheckpointLearning(matchId: string, session: string, turn: number, actionMode: string): Promise<void> {
+  if (actionMode !== 'auto' || turn % 10 !== 0 || pauseFlags.has(matchId) || await frozenProtocol(matchId)) return
+  const marker = `${session}:${turn}`
+  if (lastLearningWindow.get(matchId) === marker) return
+  updateRuntime(matchId, { phaseDetail: `T${turn} 已结算，检查后台学习推理队列` })
+  if (await runBackgroundModelWindow()) lastLearningWindow.set(matchId, marker)
+}
+
 async function trackedLoadSession(matchId: string): Promise<string | undefined> {
   const match = await queryOne<{ external_match_id: string }>(
     "SELECT external_match_id FROM matches WHERE id = $1 AND save_identity <> ''",
@@ -363,6 +399,7 @@ function pauseAfterLoadChange(
 
 async function observeNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
   const { matchId } = state
+  const observedStartedAt = Date.now()
   const cfg = await loadMatchConfig(matchId)
   updateRuntime(matchId, {
     running: true,
@@ -550,14 +587,16 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
     }
   }
 
+  const history = frames(matchId, world).catch(() => undefined)
   const rawMap = await fetchLiveMapSnapshot()
   recentObserveCache.set(matchId, {
     observationId: world.observationId,
     world,
     rawState: gameState,
     rawInspect: inspect,
-    rawMap,
+    rawMap, history,
     capturedAtMs: Date.now(),
+    observationMs: Date.now() - observedStartedAt,
   })
   const payload = buildTurnPayloadFromLive(gameState, inspect)
   const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
@@ -706,6 +745,8 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
       [matchId, state.turnNumber]
     )
     broadcastMatchEvent(matchId, 'turn_updated', { turnNumber: state.turnNumber })
+    scheduleAutonomousLearning(matchId)
+    await grantCheckpointLearning(matchId, payload.session, state.turnNumber, cfg.action_mode)
   }
 
   const turnChanged =
@@ -733,6 +774,7 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
 
 async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
   const { matchId, userInstruction } = state
+  const planningStartedAt = Date.now()
   const cfg = await loadMatchConfig(matchId)
   const protocol = await frozenProtocol(matchId)
   if (protocol && (protocol.model !== modelIdentity() || protocol.knowledge_fingerprint!==await knowledgeFingerprint() || protocol.evaluator_version !== EVALUATOR_VERSION || userInstruction?.trim())) {
@@ -821,7 +863,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     waitingForHuman: false,
   })
 
-  const branchHistory = await frames(matchId, world)
+  const beginContext = Date.now()
+  const branchHistory = (canReuseObserve ? await cachedObs?.history : undefined) ?? await frames(matchId, world)
   const learning = await learn(matchId, world, cfg.victory_goal, cfg.load_all_strategies, branchHistory)
   const allStrategies = protocol?.strategies_json ?? (cfg.load_all_strategies
     ? await queryAll<Strategy>(
@@ -831,6 +874,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       )
     : [])
   const strategyCandidates = selectStrategies(allStrategies, world, learning.memory)
+  const contextPreparationMs = Date.now() - beginContext
   const modelReporter = createLiveCompletionReporter(matchId, payload.turnNumber, 'plan', cfg.thinking_intensity)
 
   // L1 Persistent Strategic Plan: deterministic progress sync + event/periodic refresh
@@ -900,7 +944,25 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
 
     const structuralRefresh = triggerCheck.reason === 'war_peace' || triggerCheck.reason === 'city_change' ||
       triggerCheck.reason === 'era_change' || triggerCheck.reason === 'user_edit'
-    if (triggerCheck.shouldRefresh && triggerCheck.reason && !pauseFlags.has(matchId) &&
+    const localCityExtension = cfg.thinking_intensity === 'adaptive' && strategicPlanRecord && previousStrategicPlan &&
+      triggerCheck.reason === 'city_change' && !isCrisis && !learning.memory.recentlyThreatened &&
+      typeof previousStrategicPlan.progress_json.city_count === 'number' &&
+      Object.keys(world.cities).length > previousStrategicPlan.progress_json.city_count && !pauseFlags.has(matchId)
+    if (localCityExtension && strategicPlanRecord) {
+      const evaluated = evaluateStrategicProgress(world, extendStrategicPlanForNewCities(strategicPlanRecord.plan_json, world), {
+        victoryGoal: cfg.victory_goal, crisis: false, pantheonChosen: learning.memory.pantheonChosen,
+      })
+      strategicPlanRecord = await saveStrategicPlanVersion({
+        matchId, session: world.session, player: world.player, ruleset: world.ruleset,
+        turnNumber: world.turn, triggerReason: 'city_change', victoryGoal: cfg.victory_goal,
+        plan: evaluated.updatedDoc, progress: evaluated.progress,
+      })
+      strategicProgress = evaluated.progress
+      strategicRefreshNote = { version: strategicPlanRecord.version, trigger: 'city_change',
+        detail: '新增城市局部更新，沿用原阶段目标', elapsedMs: 0,
+        phaseName: strategicPlanRecord.plan_json.phase_name, grandThesis: strategicPlanRecord.plan_json.grand_thesis }
+      broadcastMatchEvent(matchId, 'strategic_plan_updated', { version: strategicPlanRecord.version, turnNumber: world.turn })
+    } else if (triggerCheck.shouldRefresh && triggerCheck.reason && !pauseFlags.has(matchId) &&
       (state.sameTurnPhases === 0 || (cfg.thinking_intensity === 'adaptive' && structuralRefresh))) {
       updateRuntime(matchId, {
         running: true,
@@ -1115,6 +1177,28 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
             } : {}),
           }
         : undefined
+    const enablePreparedPlanning = adaptive && cfg.action_mode === 'auto' && !protocol
+    const previousPrepared = enablePreparedPlanning && !effectiveTurnUserInstruction && state.nextRoute !== 'rethink'
+      ? await queryOne<{ prepared: PreparedTurnPlan; turn_number: number; id: string; status: string }>(
+          `SELECT p.learning_json->'preparedPlan' AS prepared,p.turn_number,p.id,p.status
+           FROM decision_plans p
+           WHERE p.id = (
+             SELECT id FROM decision_plans WHERE match_id=$1 AND session=$2
+               AND turn_number BETWEEN $3::int-1 AND $3::int ORDER BY turn_number DESC,revision DESC LIMIT 1
+           ) AND jsonb_typeof(p.learning_json->'preparedPlan')='object'
+           AND jsonb_array_length(p.steps_json) = (SELECT count(*) FROM action_executions a WHERE a.plan_id=p.id
+             AND a.status='confirmed' AND NOT a.player_override_detected)
+           AND NOT EXISTS (SELECT 1 FROM action_executions a WHERE a.plan_id=p.id AND a.status<>'confirmed')`,
+          [matchId, world.session, world.turn],
+        ) : null
+    const preparedPlan = previousPrepared && (
+      previousPrepared.turn_number === world.turn ? previousBatchVerified && previousPrepared.id === state.planId : previousPrepared.status === 'settled'
+    ) ? previousPrepared.prepared : undefined
+    const recentModelRequests = adaptive && !protocol ? (await queryAll<{ requests: ModelRequestProfile[] }>(
+      `SELECT learning_json->'modelRequests' AS requests FROM decision_plans WHERE match_id=$1 AND session=$2
+        AND turn_number >= $3::int-8 ORDER BY turn_number DESC,revision DESC LIMIT 12`,
+      [matchId, world.session, world.turn],
+    )).flatMap(row => row.requests || []) : undefined
     const result = await reviewedPlan(
       world,
       {
@@ -1133,6 +1217,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
         forceFullReview: state.nextRoute === 'rethink',
         userInstruction: userInstruction || undefined,
         sameTurnContext,
+        enablePreparedPlanning, preparedPlan, recentModelRequests,
         completionFn: modelReporter.completionFn,
       },
       () => pauseFlags.has(matchId)
@@ -1186,7 +1271,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   if (strategicPlanRecord && advice.plan_updates?.length) {
     const applied = applyPlanUpdatesToDoc(
       strategicPlanRecord.plan_json,
-      advice.plan_updates,
+      advice.plan_updates.filter(update => update.target_kind !== 'milestone' || update.op !== 'complete'),
       world.turn,
       strategicPlanRecord.locked_by_user,
     )
@@ -1243,8 +1328,13 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     strategy_selection: advice.strategy_selection ?? null,
     strategySelectionDurationMs: advice.strategy_selection_duration_ms ?? 0,
     adaptiveTier: advice.adaptive_tier ?? null,
+    preparedPlan: advice.prepared_plan ?? null,
+    usedPreparedPlan: Boolean(advice.used_prepared_plan),
     adaptivePolicyVersion: cfg.thinking_intensity === 'adaptive' ? ADAPTIVE_POLICY_VERSION : null,
     modelRequests: modelReporter.requests,
+    timing: { observationMs: canReuseObserve ? cachedObs?.observationMs : undefined,
+      preparationMs: contextPreparationMs, plannerWallMs: Date.now() - planningStartedAt,
+      modelQueueWaitMs: modelReporter.requests.reduce((sum, request) => sum + (request.queueWaitMs || 0), 0) },
     duration: revisionDurationMs,
     strategicRefreshDurationMs: strategicRefreshNote?.elapsedMs ?? 0,
     context_usage: combinedContextUsage || null,
@@ -1440,7 +1530,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   chain.push({
     id: `thought-${Date.now()}`,
     role: 'thought',
-    title: userInstruction
+    title: advice.used_prepared_plan ? '滚动预规划 · 实机条件核验后复用（无需模型调用）' : userInstruction
       ? `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 结合指令重新推演 (Rev #${revision})`
       : `Thought for ${(advice.elapsed_ms / 1000).toFixed(1)}s · 小文（${CONFIG.modelPreset}）${thinkingLabel} (Rev #${revision})`,
     duration_ms: advice.elapsed_ms,
@@ -1492,6 +1582,8 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       strategy_candidate_count: advice.strategy_selection?.candidateCount ?? strategyCandidates.length,
       strategy_mode: advice.strategy_selection?.mode ?? null,
       adaptive_tier: advice.adaptive_tier ?? null,
+      used_prepared_plan: Boolean(advice.used_prepared_plan),
+      prepared_plan: advice.prepared_plan ?? null,
       defer_end_turn: Boolean(advice.defer_end_turn),
       continuation_note: advice.continuation_note || null,
       phase_index: phaseIndexForDisplay,
@@ -1847,6 +1939,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       phaseDetail: `正在预检并执行 T${turnNumber} 第 ${stepOrder + 1}/${pendingIndices.length} 步（${String(step.action_label || actionCode)}）...`,
     })
 
+    const executionStartedAt = Date.now()
     const outcome = await executeVerifiedAction({
       matchId,
       planId: String(step.plan_id || state.planId || '') || null,
@@ -1897,6 +1990,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       id: `tool-lg-${Date.now()}-${idx}`,
       role: 'tool_call',
       tool_name: `execute_game_action (${actionCode})`,
+      duration_ms: Date.now() - executionStartedAt,
       status: outcome.status === 'confirmed' ? 'ok' : 'warning',
       summary: `${String(step.unit_name || '')} · ${String(step.action_label || actionCode)} → ${outcome.verificationSummary}`,
       payload: {
@@ -2042,6 +2136,9 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
   broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
   if (advanced) {
     scheduleAutonomousLearning(matchId)
+    // A continuous game reserves the model for live turns. Give exactly one queued
+    // learning request a slot every ten settled turns so the worker can progress.
+    await grantCheckpointLearning(matchId, state.session, turnNumber, cfg.action_mode)
   }
 
   return {
@@ -2057,7 +2154,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       : {}),
     lastError: '',
     lastFailureSignature: '',
-    nextRoute: 'observe',
+    nextRoute: advanced && cfg.action_mode === 'auto' && turnNumber % 50 === 0 ? 'yield_loop' : 'observe',
   }
 }
 
@@ -2086,8 +2183,8 @@ function buildCompiledGraph(checkpointer: PostgresSaver) {
     )
     .addConditionalEdges(
       'execute_steps',
-      (state) => (state.nextRoute === 'human_gate' ? 'human_gate' : 'observe'),
-      ['observe', 'human_gate']
+      (state) => state.nextRoute === 'human_gate' ? 'human_gate' : state.nextRoute === 'yield_loop' ? END : 'observe',
+      ['observe', 'human_gate', END]
     )
     .compile({ checkpointer })
 }
@@ -2108,7 +2205,7 @@ export async function getAgentGraph(): Promise<CompiledGraph> {
 function threadConfig(matchId: string) {
   return {
     configurable: { thread_id: `xiaowen-match:${matchId}` },
-    recursionLimit: 1000,
+    recursionLimit: 5000,
   }
 }
 
@@ -2128,6 +2225,16 @@ function launchBackground(matchId: string, runner: () => Promise<void>): void {
   const task = (async () => {
     try {
       await runner()
+      const graph = await getAgentGraph()
+      while (runtimeMap.get(matchId)?.running && !pauseFlags.has(matchId)) {
+        const checkpoint = await graph.getState(threadConfig(matchId))
+        if (checkpoint.values?.nextRoute !== 'yield_loop' || checkpoint.next.length) break
+        await graph.invoke({ matchId, nextRoute: '', shouldStop: false }, threadConfig(matchId))
+      }
+      if (runtimeMap.get(matchId)?.running) updateRuntime(matchId, {
+        running: false, paused: pauseFlags.has(matchId), phase: pauseFlags.has(matchId) ? 'paused' : 'idle',
+        phaseDetail: pauseFlags.has(matchId) ? '已暂停' : '执行循环已结束',
+      })
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err)
       console.error(`[agentGraph] match=${matchId} error:`, msg)

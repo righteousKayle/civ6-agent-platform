@@ -2,6 +2,7 @@ import { pool, queryAll, queryOne } from '../db.js'
 
 export interface LlmTruncationEventInput {
   callSite: string
+  eventKind?: 'output' | 'reasoning_budget' | 'incomplete_stream'
   provider?: 'local' | 'external_coach'
   model?: string
   matchId?: string | null
@@ -20,6 +21,7 @@ export interface LlmTruncationEventInput {
 
 export interface LlmTruncationRecord {
   id: number
+  event_kind: string
   call_site: string
   provider: string
   model: string
@@ -42,6 +44,7 @@ export interface LlmTruncationSummary {
   last24h: number
   last7d: number
   total: number
+  budgetHits7d: number
   recent: LlmTruncationRecord[]
 }
 
@@ -78,7 +81,7 @@ export function setTruncationRecorderForTest(fn: TestRecorder): void {
  */
 export function recordLlmTruncationEvent(ev: LlmTruncationEventInput): void {
   const summary =
-    `[llm-truncation] site=${ev.callSite} provider=${ev.provider ?? 'local'} model=${ev.model || 'unknown'} ` +
+    `[llm-audit] kind=${ev.eventKind ?? 'output'} site=${ev.callSite} provider=${ev.provider ?? 'local'} model=${ev.model || 'unknown'} ` +
     `finish=${ev.finishReason || 'unknown'} max_tokens=${ev.maxTokens} effort=${ev.reasoningEffort || '-'} ` +
     `prompt=${ev.promptTokens ?? '?'} comp=${ev.completionTokens ?? '?'} reason=${ev.reasoningTokens ?? '?'} ` +
     `content_len=${ev.contentLength} parse_failed=${Boolean(ev.parseFailed)}` +
@@ -98,8 +101,8 @@ export function recordLlmTruncationEvent(ev: LlmTruncationEventInput): void {
       `INSERT INTO llm_truncation_events (
          call_site, provider, model, match_id, turn_number, max_tokens,
          reasoning_effort, reasoning_budget_tokens, prompt_tokens, completion_tokens,
-         reasoning_tokens, content_length, finish_reason, parse_failed, detail
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+         reasoning_tokens, content_length, finish_reason, parse_failed, detail, event_kind
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [
         ev.callSite,
         ev.provider ?? 'local',
@@ -116,6 +119,7 @@ export function recordLlmTruncationEvent(ev: LlmTruncationEventInput): void {
         ev.finishReason || '',
         Boolean(ev.parseFailed),
         (ev.detail || '').slice(0, 400),
+        ev.eventKind ?? 'output',
       ],
     )
     .catch((err) => {
@@ -127,11 +131,12 @@ export function recordLlmTruncationEvent(ev: LlmTruncationEventInput): void {
 }
 
 export async function getLlmTruncationSummary(limit = 20): Promise<LlmTruncationSummary> {
-  const counts = await queryOne<{ last_24h: string; last_7d: string; total: string }>(
+  const counts = await queryOne<{ last_24h: string; last_7d: string; total: string; budget_hits_7d: string }>(
     `SELECT
-       COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '24 hours') AS last_24h,
-       COUNT(*) FILTER (WHERE created_at >= NOW() - INTERVAL '7 days') AS last_7d,
-       COUNT(*) AS total
+       COUNT(*) FILTER (WHERE event_kind <> 'reasoning_budget' AND created_at >= NOW() - INTERVAL '24 hours') AS last_24h,
+       COUNT(*) FILTER (WHERE event_kind <> 'reasoning_budget' AND created_at >= NOW() - INTERVAL '7 days') AS last_7d,
+       COUNT(*) FILTER (WHERE event_kind <> 'reasoning_budget') AS total,
+       COUNT(*) FILTER (WHERE event_kind = 'reasoning_budget' AND created_at >= NOW() - INTERVAL '7 days') AS budget_hits_7d
      FROM llm_truncation_events`,
   )
   const recent = await queryAll<LlmTruncationRecord>(
@@ -142,6 +147,7 @@ export async function getLlmTruncationSummary(limit = 20): Promise<LlmTruncation
     last24h: Number(counts?.last_24h ?? 0),
     last7d: Number(counts?.last_7d ?? 0),
     total: Number(counts?.total ?? 0),
+    budgetHits7d: Number(counts?.budget_hits_7d ?? 0),
     recent,
   }
 }

@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto'
+import { ADAPTIVE_POLICY_VERSION } from '../agent/planningEffort.js'
 import { CONFIG } from '../config.js'
 import { pool, queryAll, queryOne } from '../db.js'
 import { EVALUATOR_VERSION, aggregateTurnEvaluations, evaluateTimeline } from './evaluator.js'
@@ -24,7 +25,7 @@ export interface FrozenProtocol {
 export function modelIdentity() {
   return createHash('sha256').update(JSON.stringify([
     CONFIG.modelPreset, CONFIG.modelName, CONFIG.modelBaseUrl, CONFIG.modelSendExtendedParams,
-    CONFIG.turnStrategyLimit, CONFIG.turnLessonLimit, EVALUATOR_VERSION,
+    CONFIG.turnStrategyLimit, CONFIG.turnLessonLimit, EVALUATOR_VERSION, ADAPTIVE_POLICY_VERSION,
   ])).digest('hex')
 }
 

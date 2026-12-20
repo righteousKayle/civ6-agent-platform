@@ -297,6 +297,17 @@ export interface ModelRequestProfile {
   reasoningBudgetTokens?: number
   thinkingIntensity?: string
   adaptiveTier?: 'quiet' | 'routine' | 'continuation' | 'review' | 'important' | 'deep'
+  queueWaitMs?: number
+  elapsedMs?: number
+  firstTokenMs?: number
+  promptTokens?: number
+  completionTokens?: number
+  reasoningTokens?: number
+  finishReason?: string
+  budgetReached?: boolean
+  outputTruncated?: boolean
+  incompleteStream?: boolean
+  parseFailed?: boolean
 }
 
 export interface ThinkingStep {

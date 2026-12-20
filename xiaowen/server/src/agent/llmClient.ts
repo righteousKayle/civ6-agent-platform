@@ -31,6 +31,17 @@ export interface ModelRequestProfile {
   reasoningBudgetTokens?: number
   thinkingIntensity?: string
   adaptiveTier?: AdaptiveTier
+  queueWaitMs?: number
+  elapsedMs?: number
+  firstTokenMs?: number
+  promptTokens?: number
+  completionTokens?: number
+  reasoningTokens?: number
+  finishReason?: string
+  budgetReached?: boolean
+  outputTruncated?: boolean
+  incompleteStream?: boolean
+  parseFailed?: boolean
 }
 
 /** Parameters actually sent to the model, including optional provider extensions. */
@@ -59,6 +70,7 @@ export interface LlmTokenUsage {
   context_window: number
   model?: string
   truncated?: boolean
+  budget_reached?: boolean
   finish_reason?: string
 }
 
@@ -254,8 +266,9 @@ const PRIORITY_RANK: Record<LocalModelPriority, number> = {
 }
 
 let activeLocalModelCalls = 0
-const localModelWaiters: Array<{ priority: LocalModelPriority; seq: number; wake: () => void }> = []
-let localModelSeq = 0
+let backgroundAllowed = () => true
+let backgroundWindow: { remaining: number; resolve: () => void } | null = null
+const localModelWaiters: Array<{ priority: LocalModelPriority; wake: (window: boolean) => void }> = []
 
 export function isLocalModelBusy(): boolean {
   return activeLocalModelCalls > 0 || localModelWaiters.length > 0
@@ -265,35 +278,61 @@ export function getLocalModelQueueDepth(): number {
   return activeLocalModelCalls + localModelWaiters.length
 }
 
-/**
- * Guarantees bounded concurrency (default 1 for single-GPU local inference)
- * when calling the configured primary LLM.
- * Live turn planning and stage checkpoint audits take priority over background tasks.
- */
+export function registerBackgroundModelAdmission(fn: () => boolean): void {
+  backgroundAllowed = fn
+  notifyModelAdmissionChanged()
+}
+
+export function notifyModelAdmissionChanged(): void {
+  while (activeLocalModelCalls < CONFIG.modelMaxConcurrency) {
+    const index = localModelWaiters.findIndex((w) => w.priority !== 'background' ||
+      backgroundAllowed() || Boolean(backgroundWindow?.remaining))
+    if (index < 0) break
+    const [waiter] = localModelWaiters.splice(index, 1)
+    const window = waiter.priority === 'background' && !backgroundAllowed() && Boolean(backgroundWindow?.remaining)
+    if (window && backgroundWindow) backgroundWindow.remaining--
+    // Reserve capacity before waking the waiter: new arrivals cannot overtake it.
+    activeLocalModelCalls++
+    waiter.wake(window)
+  }
+}
+
+/** Permit one already queued learning request at a verified turn boundary. */
+export async function runBackgroundModelWindow(): Promise<boolean> {
+  if (backgroundAllowed() || backgroundWindow || activeLocalModelCalls || !localModelWaiters.some(w => w.priority === 'background') ||
+      localModelWaiters.some(w => w.priority !== 'background')) return false
+  await new Promise<void>((resolve) => {
+    backgroundWindow = { remaining: 1, resolve }
+    notifyModelAdmissionChanged()
+  })
+  return true
+}
+
 export async function withLocalModelSlot<T>(
   fn: () => Promise<T>,
   priority: LocalModelPriority = 'live',
 ): Promise<T> {
-  if (activeLocalModelCalls >= CONFIG.modelMaxConcurrency) {
-    await new Promise<void>((resolve) => {
-      localModelWaiters.push({ priority, seq: ++localModelSeq, wake: resolve })
-      localModelWaiters.sort(
-        (a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority] || a.seq - b.seq,
-      )
-    })
-  }
-  activeLocalModelCalls += 1
+  const window = await new Promise<boolean>((resolve) => {
+    localModelWaiters.push({ priority, wake: resolve })
+    localModelWaiters.sort((a, b) => PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority])
+    notifyModelAdmissionChanged()
+  })
   try {
     return await fn()
   } finally {
-    activeLocalModelCalls = Math.max(0, activeLocalModelCalls - 1)
-    if (activeLocalModelCalls < CONFIG.modelMaxConcurrency) {
-      const next = localModelWaiters.shift()
-      if (next) {
-        next.wake()
-      }
+    activeLocalModelCalls--
+    if (window && backgroundWindow) {
+      const completed = backgroundWindow
+      backgroundWindow = null
+      completed.resolve()
     }
+    notifyModelAdmissionChanged()
   }
+}
+
+export function reachedReasoningBudget(reasoning: string, used?: number, budget?: number): boolean {
+  return Boolean(budget && ((used != null && used >= budget) ||
+    /I have thought about this long enough; time to give my answer\./i.test(reasoning)))
 }
 
 export function streamLocalChatCompletion(params: ModelRequestProfile & {
@@ -306,16 +345,24 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
   matchId?: string
   turnNumber?: number
   onDelta?: (ev: StreamDeltaEvent) => void
+  onRequestStart?: (queueWaitMs: number) => void
 }): Promise<{
   content: string
   reasoning: string
   elapsed_ms: number
   finish_reason?: string
   truncated?: boolean
+  incomplete_stream?: boolean
+  budget_reached?: boolean
+  queue_wait_ms?: number
+  first_token_ms?: number
   usage?: LlmTokenUsage
 }> {
+  const enqueued = Date.now()
   return withLocalModelSlot(() => {
     const started = Date.now()
+    const queueWaitMs = started - enqueued
+    params.onRequestStart?.(queueWaitMs)
     const modelMetaPromise = fetchLocalModelContextMeta().catch(() => ({ contextWindow: 0, modelId: '' }))
     return new Promise((resolve, reject) => {
     const payload: Record<string, unknown> = {
@@ -349,6 +396,8 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
     let reportedModel: string | undefined
     let capturedUsage: LlmTokenUsage | undefined
     let buffer = ''
+    let sawDone = false
+    let firstTokenMs: number | undefined
 
     const headers: Record<string, string | number> = {
       'Content-Type': 'application/json',
@@ -383,13 +432,15 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
           buffer += chunk
           const lines = buffer.split(/\r?\n/)
           buffer = lines.pop() ?? ''
-
+          consumeLines(lines)
+        })
+        function consumeLines(lines: string[]) {
           for (const rawLine of lines) {
             const line = rawLine.trim()
             if (!line || line.startsWith(':')) continue
             if (!line.startsWith('data:')) continue
             const dataStr = line.slice(5).trim()
-            if (dataStr === '[DONE]') continue
+            if (dataStr === '[DONE]') { sawDone = true; continue }
             try {
               const parsed = JSON.parse(dataStr) as {
                 model?: string
@@ -453,6 +504,7 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
               const reasoningDelta = typeof delta.reasoning_content === 'string' ? delta.reasoning_content : ''
               const contentDelta = typeof delta.content === 'string' ? delta.content : ''
               if (reasoningDelta || contentDelta) {
+                firstTokenMs ??= Date.now() - started
                 reasoningTotal += reasoningDelta
                 contentTotal += contentDelta
                 params.onDelta?.({
@@ -467,9 +519,12 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
               // ignore malformed partial SSE line
             }
           }
-        })
+        }
 
+        res.on('error', reject)
+        res.on('aborted', () => reject(new Error('推理模型连接提前中断')))
         res.on('end', () => {
+          if (buffer.trim()) consumeLines([buffer])
           void modelMetaPromise.then((meta) => {
             const resolvedModel = capturedUsage?.model || meta.modelId || reportedModel || CONFIG.modelName
             const truncated = isLlmResponseTruncated({
@@ -477,9 +532,12 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
               completionTokens: capturedUsage?.completion_tokens ?? null,
               maxTokens: params.maxTokens,
             })
-            if (truncated) {
+            const incompleteStream = !finishReason && !sawDone
+            const budgetReached = reachedReasoningBudget(reasoningTotal, capturedUsage?.reasoning_tokens, requestProfile.reasoningBudgetTokens)
+            if (truncated || incompleteStream || budgetReached) {
               recordLlmTruncationEvent({
                 callSite: params.callSite || 'unknown_local_call',
+                eventKind: incompleteStream ? 'incomplete_stream' : truncated ? 'output' : 'reasoning_budget',
                 provider: 'local',
                 model: resolvedModel,
                 matchId: params.matchId ?? null,
@@ -491,9 +549,9 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
                 completionTokens: capturedUsage?.completion_tokens ?? null,
                 reasoningTokens: capturedUsage?.reasoning_tokens ?? null,
                 contentLength: contentTotal.length,
-                finishReason: finishReason || 'length',
-                parseFailed: contentTotal.trim().length === 0,
-                detail:
+                finishReason: finishReason || (incompleteStream ? 'incomplete_stream' : 'length'),
+                parseFailed: contentTotal.trim().length === 0 || (/^(turn_advisor|strategic_plan)/.test(params.callSite || '') && !extractJsonObject(contentTotal)),
+                detail: !truncated && !incompleteStream ? '推理达到预算，正文仍需独立核验' : incompleteStream ? '流结束前缺少完成标记，需重新核对输出' :
                   contentTotal.trim().length === 0
                     ? '输出在思考阶段即触达 max_tokens 上限，正文为空'
                     : `输出触达 max_tokens (${params.maxTokens}) 发生截断`,
@@ -504,7 +562,8 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
                   ...capturedUsage,
                   context_window: meta.contextWindow || capturedUsage.context_window || 0,
                   ...(resolvedModel ? { model: resolvedModel } : {}),
-                  ...(truncated ? { truncated: true } : {}),
+                  ...(truncated || incompleteStream ? { truncated: true } : {}),
+                  ...(budgetReached ? { budget_reached: true } : {}),
                   ...(finishReason ? { finish_reason: finishReason } : {}),
                 }
               : undefined
@@ -513,7 +572,11 @@ export function streamLocalChatCompletion(params: ModelRequestProfile & {
               reasoning: reasoningTotal,
               elapsed_ms: Date.now() - started,
               finish_reason: finishReason,
-              truncated,
+              truncated: truncated || incompleteStream,
+              incomplete_stream: incompleteStream,
+              budget_reached: budgetReached,
+              queue_wait_ms: queueWaitMs,
+              first_token_ms: firstTokenMs,
               ...(finalUsage ? { usage: finalUsage } : {}),
             })
           })

@@ -271,6 +271,7 @@ export type ExperimentComparison = {
 }
 
 export type LlmTruncationEvent = {
+  event_kind?: string
   id: number
   call_site: string
   provider: string
@@ -303,6 +304,7 @@ export type GlobalLearningPayload = {
     last24h: number
     last7d: number
     total: number
+    budgetHits7d?: number
     recent: LlmTruncationEvent[]
   }
   worker: WorkerStatus

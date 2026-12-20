@@ -287,6 +287,12 @@ CREATE TABLE IF NOT EXISTS auto_gate_runs (
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 CREATE INDEX IF NOT EXISTS idx_auto_gate_runs_lesson ON auto_gate_runs(lesson_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS auto_gate_progress (
+  lesson_id TEXT PRIMARY KEY REFERENCES learned_lessons(id) ON DELETE CASCADE,
+  run_key TEXT NOT NULL,
+  details_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
 
 CREATE TABLE IF NOT EXISTS reflection_logs (
   id SERIAL PRIMARY KEY,
@@ -432,5 +438,6 @@ CREATE TABLE IF NOT EXISTS llm_truncation_events (
   detail TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+ALTER TABLE llm_truncation_events ADD COLUMN IF NOT EXISTS event_kind TEXT NOT NULL DEFAULT 'output';
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_created ON llm_truncation_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_site ON llm_truncation_events(call_site, created_at DESC);

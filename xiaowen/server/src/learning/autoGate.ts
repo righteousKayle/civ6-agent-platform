@@ -1,4 +1,5 @@
-import { frozenProtocol, promoteControlledLessons } from "./experimentProtocol.js"
+import { createHash } from 'node:crypto'
+import { frozenProtocol, modelIdentity, promoteControlledLessons } from "./experimentProtocol.js"
 import { extractJsonObject, isLocalModelBusy, streamLocalChatCompletion } from '../agent/llmClient.js'
 import type { TurnPlanningInput } from '../agent/turnAdvisor.js'
 import { buildTurnPayloadFromLive } from '../bridge/snapshotMapper.js'
@@ -10,6 +11,7 @@ import {
   appendLessonCounterExample,
   getLessonById,
   listLessons,
+  lessonFingerprint,
   matchLessonCondition,
   type LearnedLesson,
   type LessonStatus,
@@ -90,7 +92,7 @@ export async function blindJudgePlans(args: {
     maxTokens: 32768,
     temperature: 0.2,
     reasoningEffort: 'high',
-    reasoningBudgetTokens: 16384,
+    reasoningBudgetTokens: 8192,
     callSite: 'blind_judge',
   })
 
@@ -291,7 +293,7 @@ async function replayPlanWithCandidateLesson(
       inspect,
       units: payload.units,
       cities: payload.cities,
-      config: { ...config, action_mode: 'advise_only', thinking_intensity: 'fast' },
+      config: { ...config, action_mode: 'advise_only' },
       strategies,
       strategySelection,
       learning: { memory: m, lessons },
@@ -373,6 +375,8 @@ async function getReplayableEvalWatermark(ruleset: string): Promise<string> {
   return `openings:${row?.opening_count ?? 0}:${row?.opening_hash ?? ''}`
 }
 
+const activeGateIds = new Set<string>()
+
 export async function runAutoGateForLesson(
   lessonId: string,
   options: {
@@ -389,6 +393,7 @@ export async function runAutoGateForLesson(
   const evalWatermark = await getReplayableEvalWatermark(lesson.ruleset)
   const claimed=await pool.query(`UPDATE learned_lessons SET status = 'gating', updated_at = NOW() WHERE id = $1 AND status=$2`,[lesson.id,lesson.status])
   if(!claimed.rowCount)return null
+  activeGateIds.add(lesson.id)
 
   try {
     const maxPain = options.maxPainSamples ?? 3
@@ -449,8 +454,16 @@ export async function runAutoGateForLesson(
     }
     const heldOut = samples.some(s=>s.kind==='pain'&&s.independent) && samples.some(s=>s.kind==='anchor'&&s.independent)
     const orderedSamples = orderGateSamplesForFailFast(samples)
-    const details: GateSampleDetail[] = []
-    if(heldOut) for (const s of orderedSamples) {
+    // Evaluation is staged by sample, and survives a server restart between model windows.
+    const runKey = createHash('sha256').update(JSON.stringify([modelIdentity(), lessonFingerprint(lesson), evalWatermark,
+      orderedSamples.map(s => [s.planId, s.kind, s.independent, s.deductions]),
+      (await listLessons(lesson.ruleset)).filter(l => l.status === 'active' || l.status === 'locked_active').map(lessonFingerprint),
+    ])).digest('hex')
+    const saved = await queryOne<{ details_json: GateSampleDetail[] }>(
+      'SELECT details_json FROM auto_gate_progress WHERE lesson_id=$1 AND run_key=$2', [lesson.id, runKey])
+    const details: GateSampleDetail[] = saved?.details_json || []
+    if(heldOut && !shouldShortCircuitGateFail(details)) for (const s of orderedSamples) {
+      if (details.some(d => d.planId === s.planId && d.kind === s.kind)) continue
       const rep = await replayPlanWithCandidateLesson(s.matchId,s.planId,lesson,options.planCompletionFn)
       if (!rep || !rep.matching) continue
       let judge:BlindJudgeResult={winner:'tie',reason:'解析失败',swapped:false}
@@ -462,7 +475,7 @@ export async function runAutoGateForLesson(
           const args = {
             worldSummary:{ turn:rep.frame.world.turn,metrics:metrics(rep.frame.world),goal:rep.memory.goal,
               visible_hostiles:rep.frame.world.visibleHostiles },
-            deductions:[], baseline:rep.baseline,proposed:rep.proposed,completionFn:options.judgeCompletionFn,
+            deductions:s.deductions, baseline:rep.baseline,proposed:rep.proposed,completionFn:options.judgeCompletionFn,
           }
           const first=await blindJudgePlans({...args,swapOrder:false})
           const second=await blindJudgePlans({...args,swapOrder:true})
@@ -475,6 +488,9 @@ export async function runAutoGateForLesson(
         kind:s.kind,baselineSummary:rep.baseline.summary,proposedSummary:rep.proposed.summary,
         baselineHighRisks:rep.baseline.highRisks,proposedHighRisks:rep.proposed.highRisks,
         parseFailed:rep.parseFailed,judgeWinner:judge.winner,judgeInconclusive:judge.reason==='互换顺序后裁判结论不一致',judgeReason:judge.reason,passed})
+      await pool.query(`INSERT INTO auto_gate_progress(lesson_id,run_key,details_json) VALUES($1,$2,$3::jsonb)
+        ON CONFLICT(lesson_id) DO UPDATE SET run_key=EXCLUDED.run_key,details_json=EXCLUDED.details_json,updated_at=NOW()`,
+        [lesson.id, runKey, JSON.stringify(details)])
       if (shouldShortCircuitGateFail(details)) break
     }
     const decision = decideGateVerdict(details)
@@ -541,6 +557,7 @@ export async function runAutoGateForLesson(
       ],
     )
 
+    await pool.query('DELETE FROM auto_gate_progress WHERE lesson_id=$1', [lesson.id])
     return {
       lessonId: lesson.id,
       verdict: decision.verdict,
@@ -560,6 +577,8 @@ export async function runAutoGateForLesson(
       ])
       .catch(() => {})
     throw err
+  } finally {
+    activeGateIds.delete(lesson.id)
   }
 }
 
@@ -779,6 +798,7 @@ export async function runPendingStageMacroAuditIfDue(
       isFinal: due.isFinal,
       victoryGoal,
       matchFrames: checkpointFrames,
+      priority: options.currentWorld ? 'checkpoint' : 'background',
     })
 
     await appendMacroAuditReceiptToTurnChain(matchId, due.checkpointTurn, result)
@@ -826,13 +846,15 @@ export async function runAutonomousLearningCycle(
   await pool.query(
     `UPDATE learned_lessons
      SET status = 'candidate', updated_at = NOW()
-     WHERE status = 'gating' AND updated_at < NOW() - INTERVAL '10 minutes'`,
+     WHERE status = 'gating' AND updated_at < NOW() - INTERVAL '10 minutes' AND NOT (id=ANY($1::text[]))`,
+    [Array.from(activeGateIds)],
   )
 
   const rows = await evaluationFrames(matchId)
-  const evals = await persistTurnEvaluations(matchId, rows)
+  const live = liveRunCheck()
+  const evals = live ? (await loadMatchEvaluations(matchId)).filter(e => e.version === EVALUATOR_VERSION) : await persistTurnEvaluations(matchId, rows)
   const ruleset = rows.at(-1)?.world.ruleset || 'RULESET_EXPANSION_2'
-  const settledApps = await settleLessonApplications(matchId, ruleset)
+  const settledApps = live ? 0 : await settleLessonApplications(matchId, ruleset)
 
   let reflections = 0
   let gated = 0
@@ -884,7 +906,7 @@ export async function runAutonomousLearningCycle(
         frameCount: rows.length, finished: lastWorld.finished, auditedCheckpoints: audited,
       })
       if (checkpoint) {
-        if (options.skipIdleWait || (!liveRunCheck() && await waitUntilIdle(120000) && !liveRunCheck())) {
+        if (options.skipIdleWait || await waitUntilIdle(120000)) {
           const macroAuditRes = await runPendingStageMacroAuditIfDue(matchId, { preloadedFrames: rows })
           if (macroAuditRes) {
             reflections++
@@ -1082,7 +1104,7 @@ export function startAutonomousIdleSweeper(intervalMs = 60000): void {
            JOIN observations o ON o.id=p.observation_id AND o.quality='trusted'
            WHERE e.evaluator_version<>$1
            ORDER BY e.updated_at ASC LIMIT 1`,[EVALUATOR_VERSION])
-        if (legacy) {
+        if (legacy && !liveRunCheck()) {
           const oldRows = await evaluationFrames(legacy.match_id)
           if (oldRows.length) {
             await persistTurnEvaluations(legacy.match_id,oldRows)

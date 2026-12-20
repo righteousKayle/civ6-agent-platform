@@ -3,20 +3,27 @@ import type { TurnPlanningInput } from './turnAdvisor.js'
 
 export type AdaptiveTier = 'quiet' | 'routine' | 'continuation' | 'review' | 'important' | 'deep'
 export const DEFAULT_THINKING_INTENSITY = 'adaptive'
-export const ADAPTIVE_POLICY_VERSION = 2
+export const ADAPTIVE_POLICY_VERSION = 3
 
 const profiles = {
   quiet:        { maxTokens: 8192,  reasoningEffort: 'low',   reasoningBudgetTokens: 1024 },
-  routine:      { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 2048 },
-  continuation: { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 1536 },
-  review:       { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 2048 },
-  important:    { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 4096 },
-  complex:      { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 8192 },
+  routine:      { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 4096 },
+  continuation: { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 3072 },
+  review:       { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 4096 },
+  important:    { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 8192 },
+  complex:      { maxTokens: 65536, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
   adaptiveDeep: { maxTokens: 65536, reasoningEffort: 'xhigh', reasoningBudgetTokens: 16384 },
   fast:         { maxTokens: 32768, reasoningEffort: 'high',  reasoningBudgetTokens: 16384 },
   standard:     { maxTokens: 65536, reasoningEffort: 'high',  reasoningBudgetTokens: 32768 },
   deep:         { maxTokens: 65536, reasoningEffort: 'xhigh', reasoningBudgetTokens: 49152 },
 } as const
+
+export function isBoundedDialogue(inspect: LiveInspectResult): boolean {
+  const dialogue = inspect.dialogue
+  return Boolean(dialogue?.choices.length &&
+    (/^FIRST_MEET_/.test(dialogue.type) || ['DIPLOMATIC_DELEGATION', 'RESIDENT_EMBASSY'].includes(dialogue.type)) &&
+    dialogue.choices.every(choice => ['WELCOME', 'REFUSE', 'EXIT'].includes(choice)))
+}
 
 export function needsFullReview(inspect: LiveInspectResult): boolean {
   return Boolean(
@@ -93,18 +100,25 @@ export function turnPlanningEffort(
   if (params.forceFullReview || params.userInstruction || sameTurnContext?.turnUserInstruction) {
     return { tier: 'deep', profile: profiles.deep }
   }
+  const simpleContact = isBoundedDialogue(inspect)
+  if (simpleContact && inspect.combat_observed === true && !inspect.visible_hostiles?.length && !inspect.attack_options?.length &&
+      !inspect.met_civs?.some(c => c.at_war) && !params.riskFeedback?.length) {
+    return { tier: 'routine', profile: profiles.routine }
+  }
   if (
     needsFullReview(inspect) ||
     (params.riskFeedback?.length && !params.advisoryReview) ||
-    params.blockedActions?.length || params.unsuccessfulExploreUnits?.length ||
     learning?.memory.recentlyThreatened || learning?.memory.atRisk.length ||
     params.strategicPlan?.resumable_after_crisis?.length ||
-    (sameTurnContext && !sameTurnContext.previousBatchVerified)
+    (sameTurnContext?.unconfirmedSteps?.some(step => step.status === 'overridden_by_player' || step.status === 'failed' || step.status === 'unresolved'))
   ) {
     return { tier: 'deep', profile: profiles.adaptiveDeep }
   }
 
   if (params.advisoryReview && params.riskFeedback?.length) {
+    return { tier: 'review', profile: profiles.review }
+  }
+  if (params.blockedActions?.length || params.unsuccessfulExploreUnits?.length || (sameTurnContext && !sameTurnContext.previousBatchVerified)) {
     return { tier: 'review', profile: profiles.review }
   }
   if (opportunities.complex) return { tier: 'important', profile: profiles.complex }

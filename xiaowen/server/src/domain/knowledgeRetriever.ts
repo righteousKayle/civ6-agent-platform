@@ -318,15 +318,17 @@ export async function retrieveKnowledgeForTurn(params: {
   inspect: LiveInspectResult
   units: Array<{ type: string; raw_type?: string }>
   userInstruction?: string
+  compact?: boolean
 }): Promise<RetrievedKnowledgePack> {
   const { inspect } = params
+  const compact = params.compact === true && !params.userInstruction
   const codes = new Set<string>()
 
   // Research & Civics
   if (inspect.research) codes.add(inspect.research)
   if (inspect.civic) codes.add(inspect.civic)
-  for (const t of (inspect.available_research || []).slice(0, 12)) codes.add(t)
-  for (const c of (inspect.available_civics || []).slice(0, 12)) codes.add(c)
+  for (const t of (compact && inspect.research ? [] : inspect.available_research || []).slice(0, compact ? 6 : 12)) codes.add(t)
+  for (const c of (compact && inspect.civic ? [] : inspect.available_civics || []).slice(0, compact ? 6 : 12)) codes.add(c)
 
   // Policies & Governments
   for (const p of inspect.policies || []) {
@@ -338,11 +340,15 @@ export async function retrieveKnowledgeForTurn(params: {
   for (const g of inspect.available_governments || []) codes.add(g)
 
   // Production & Wonder/District placements
-  for (const cands of Object.values(inspect.available_production || {})) {
-    for (const item of (cands || []).slice(0, 18)) codes.add(item)
+  for (const [cityId, cands] of Object.entries(inspect.available_production || {})) {
+    const city = inspect.cities[cityId]
+    if (compact && city?.production_hash && (city.turns_left ?? 0) >= 0) continue
+    for (const item of (cands || []).slice(0, compact ? 8 : 18)) codes.add(item)
   }
   for (const pl of inspect.placement_candidates || []) {
-    for (const item of (pl.items || []).slice(0, 16)) {
+    const city = inspect.cities[String(pl.city_id)]
+    if (compact && city?.production_hash && (city.turns_left ?? 0) >= 0) continue
+    for (const item of (pl.items || []).slice(0, compact ? 8 : 16)) {
       if (item.item) codes.add(item.item)
     }
   }

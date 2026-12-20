@@ -307,7 +307,7 @@ export function LearningView({
                 }
               >
                 {globalData.truncations.last7d > 0 && <AlertTriangle className="h-3 w-3" />}
-                近 7 天截断 {globalData.truncations.last7d} 次
+                近 7 天截断 {globalData.truncations.last7d} 次 · 预算触达 {globalData.truncations.budgetHits7d ?? 0} 次
                 {globalData.truncations.total > 0 ? `（累计 ${globalData.truncations.total}）` : ''}
               </button>
             )}
@@ -323,7 +323,7 @@ export function LearningView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2 font-medium text-text">
               <AlertTriangle className="h-3.5 w-3.5 text-amber" />
-              <span>模型输出截断审计记录（近 24h：{globalData.truncations.last24h} · 近 7 天：{globalData.truncations.last7d} · 累计：{globalData.truncations.total}）</span>
+              <span>模型输出与推理预算审计（近 24h：{globalData.truncations.last24h} · 近 7 天：{globalData.truncations.last7d} · 累计：{globalData.truncations.total}）</span>
             </div>
             <button
               type="button"
@@ -334,7 +334,7 @@ export function LearningView({
             </button>
           </div>
           {globalData.truncations.recent.length === 0 ? (
-            <p className="mt-2 text-muted">暂无截断记录，所有模型调用均正常完成输出。</p>
+            <p className="mt-2 text-muted">暂无输出截断或推理预算触达记录。</p>
           ) : (
             <div className="mt-2 max-h-48 space-y-1.5 overflow-y-auto pr-1 font-mono text-[11px]">
               {globalData.truncations.recent.map((ev) => (
@@ -344,7 +344,7 @@ export function LearningView({
                 >
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="rounded bg-[rgba(255,181,71,0.16)] px-1.5 py-0.5 text-amber">
-                      {ev.call_site}
+                      {ev.call_site} · {ev.event_kind === 'reasoning_budget' ? '预算触达' : ev.event_kind === 'incomplete_stream' ? '流异常' : '输出截断'}
                     </span>
                     <span className="text-text">{ev.model || ev.provider}</span>
                     {ev.match_id && (

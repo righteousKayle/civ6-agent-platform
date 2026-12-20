@@ -62,7 +62,7 @@ export async function handleOverviewRoutes(
         (SELECT COUNT(*) FROM strategies WHERE enabled = TRUE) AS enabled_strategies,
         (SELECT COUNT(*) FROM strategies) AS total_strategies,
         (SELECT COUNT(*) FROM wiki_entries) AS wiki_entries,
-        (SELECT COUNT(*) FROM llm_truncation_events WHERE created_at >= NOW() - INTERVAL '24 hours') AS truncations_24h
+        (SELECT COUNT(*) FROM llm_truncation_events WHERE event_kind <> 'reasoning_budget' AND created_at >= NOW() - INTERVAL '24 hours') AS truncations_24h
     `)
 
     const recentTurns = await queryAll<{

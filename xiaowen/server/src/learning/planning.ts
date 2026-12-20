@@ -31,6 +31,7 @@ export async function reviewedPlan(
 ) {
   const enrichedInput: TurnPlanningInput = { ...input, world }
   let advice = await invokeLocalModelForTurn(enrichedInput)
+  if (advice.parse_failed) return { advice, feedback: [] }
   const highFlags = risks(world, advice.unit_final_actions, input.learning.memory).filter((r) => r.high)
   const feedback = formatRiskFeedback(highFlags, advice.unit_final_actions)
   if (!input.learning.memory.recentlyThreatened && !input.blockedActions?.length) {
