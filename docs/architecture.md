@@ -112,7 +112,7 @@ codex mcp add civ6-advisor --url http://127.0.0.1:8766/mcp
 | `XIAOWEN_HOST` / `XIAOWEN_PORT` | `127.0.0.1` / `8768` | 小文后端监听地址与端口 |
 | `XIAOWEN_GAME_HOST` | 同 `CIV6_ADVISOR_WINDOWS_HOST` | 对局记录默认绑定的游戏主机名 |
 | `XIAOWEN_MCP_URL` | `http://127.0.0.1:8766` | 完整 MCP 桥接地址（支持 `http://` 与 `https://`） |
-| `XIAOWEN_TURN_STRATEGY_LIMIT` / `XIAOWEN_TURN_LESSON_LIMIT` | `20` / `20` | 每回合最多展开的策略与注入的经验条数（范围 `1–50`） |
+| `XIAOWEN_TURN_LESSON_LIMIT` | `20` | 每回合最多注入的经验条数（范围 `1–50`）；全部启用的候选策略直接交给回合规划模型 |
 | `XIAOWEN_AUTO_LEARN` | `true` | 是否开启空闲后台自动复盘与离线门禁巡检 |
 | `XIAOWEN_WEB_PORT` / `XIAOWEN_API_PROXY_TARGET` | `5173` / `http://127.0.0.1:8768` | Vite 开发服务器端口与 `/api` 代理目标 |
 

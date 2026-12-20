@@ -184,7 +184,6 @@ export function buildConfig(env: NodeJS.ProcessEnv = process.env) {
     coachTimeoutMs,
     databaseUrl: buildDatabaseUrl(env),
     advisorDbPath: resolveAdvisorDbPath(env),
-    turnStrategyLimit: parseLimitEnv(env, 'XIAOWEN_TURN_STRATEGY_LIMIT', 20, 1, 50),
     turnLessonLimit: parseLimitEnv(env, 'XIAOWEN_TURN_LESSON_LIMIT', 20, 1, 50),
     autoLearnEnabled: env.XIAOWEN_AUTO_LEARN?.trim().toLowerCase() !== 'false',
   } as const

@@ -302,21 +302,19 @@ async function replayPlanWithCandidateLesson(
   if (!matching) {
     return null
   }
-  const plan = (lessons: typeof baseLessons, strategySelection?: TurnPlanningInput['strategySelection']) =>
+  const plan = (lessons: typeof baseLessons) =>
     reviewedPlan(w, {
       inspect,
       units: payload.units,
       cities: payload.cities,
       config: { ...config, action_mode: 'advise_only' },
       strategies,
-      strategySelection,
       learning: { memory: m, lessons },
       userInstruction: f.instruction || undefined,
       completionFn: completionFn ?? ((args) => streamLocalChatCompletion({ ...args, priority: 'background' })),
     })
   const { advice: baseline } = await plan(baseLessons)
-  // Reuse strategy_selection from baseline: baseline and proposed share the exact same world & strategy catalog.
-  const { advice: proposed } = await plan([...baseLessons, candidate], baseline.strategy_selection)
+  const { advice: proposed } = await plan([...baseLessons, candidate])
   const summarize = (advice: typeof baseline) => ({
     summary:advice.turn_summary,
     steps:advice.unit_final_actions.map(({action_code,parameters,reason}) => ({action_code,parameters,reason})),

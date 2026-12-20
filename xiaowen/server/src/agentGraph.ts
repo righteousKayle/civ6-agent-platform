@@ -1,6 +1,6 @@
 import { gameOutcome } from "./domain/cityHealth.js"
 import { EVALUATOR_VERSION } from "./learning/evaluator.js"
-import { frozenProtocol, modelIdentity, knowledgeFingerprint } from "./learning/experimentProtocol.js"
+import { frozenProtocol, modelIdentity, knowledgeFingerprint, type FrozenProtocol } from "./learning/experimentProtocol.js"
 import { describeUnitProgression } from './domain/unitProgression.js'
 import { learn, selectStrategies, type Strategy } from './learning/review.js'
 import { risks, VERSION } from './learning/policy.js'
@@ -14,6 +14,7 @@ import {
 } from './learning/autoGate.js'
 import http from 'node:http'
 import { randomUUID } from 'node:crypto'
+import { isDeepStrictEqual } from 'node:util'
 import { Annotation, Command, END, START, StateGraph, interrupt } from '@langchain/langgraph'
 import { PostgresSaver } from '@langchain/langgraph-checkpoint-postgres'
 import { pool, queryAll, queryOne } from './db.js'
@@ -367,6 +368,25 @@ async function loadMatchConfig(matchId: string) {
     action_mode: (cfg?.action_mode || 'manual') as 'auto' | 'manual' | 'advise_only',
     enable_long_term_plan: cfg?.enable_long_term_plan ?? true,
   }
+}
+
+async function loadTurnStrategyCandidates(
+  cfg: Awaited<ReturnType<typeof loadMatchConfig>>,
+  world: WorldState,
+  protocol: FrozenProtocol | null,
+): Promise<Strategy[]> {
+  const strategies = protocol?.strategies_json ?? (cfg.load_all_strategies
+    ? await queryAll<Strategy>(
+        `SELECT id,title,category,trigger_condition,steps,abandon_condition,confidence,priority
+         FROM strategies WHERE enabled AND ruleset=$1 AND NOT (id=ANY($2::text[])) ORDER BY priority DESC,id`,
+        [world.ruleset, cfg.disabled_strategy_ids],
+      )
+    : [])
+  return selectStrategies(strategies, world)
+}
+
+function strategicPlanSnapshot(record: StrategicPlanRecord | null | undefined) {
+  return record ? { id: record.id, version: record.version, locked_by_user: record.locked_by_user, plan: record.plan_json } : null
 }
 
 const lastLearningWindow = new Map<string, string>()
@@ -871,14 +891,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   const beginContext = Date.now()
   const branchHistory = (canReuseObserve ? await cachedObs?.history : undefined) ?? await frames(matchId, world)
   const learning = await learn(matchId, world, cfg.victory_goal, cfg.load_all_strategies, branchHistory)
-  const allStrategies = protocol?.strategies_json ?? (cfg.load_all_strategies
-    ? await queryAll<Strategy>(
-        `SELECT id,title,category,trigger_condition,steps,abandon_condition,confidence,priority
-     FROM strategies WHERE enabled AND ruleset=$1 AND NOT (id=ANY($2::text[])) ORDER BY priority DESC,id`,
-        [world.ruleset, cfg.disabled_strategy_ids]
-      )
-    : [])
-  const strategyCandidates = selectStrategies(allStrategies, world, learning.memory)
+  const strategyCandidates = await loadTurnStrategyCandidates(cfg, world, protocol)
   const contextPreparationMs = Date.now() - beginContext
   const modelReporter = createLiveCompletionReporter(matchId, payload.turnNumber, 'plan', cfg.thinking_intensity)
 
@@ -1344,14 +1357,16 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
     requestStrategyRefresh: Boolean(advice.request_strategy_refresh),
     strategicPlanId: strategicPlanRecord?.id ?? null,
     strategicPlanVersion: strategicPlanRecord?.version ?? null,
+    strategicPlanSnapshot: strategicPlanSnapshot(strategicPlanRecord),
     memory: learning.memory,
     lessons: learning.lessons,
     providedLessons: learning.selectedLessons.map((l) => l.id),
     applied: reportedLessonIds,
     appliedLessons: reportedLessonIds,
     strategies: strategyIds,
+    providedStrategies: advice.strategy_selection ? strategyCandidates.map(s => s.id) : [],
     strategy_selection: advice.strategy_selection ?? null,
-    strategySelectionDurationMs: advice.strategy_selection_duration_ms ?? 0,
+    strategySelectionDurationMs: 0,
     adaptiveTier: advice.adaptive_tier ?? null,
     preparedPlan: advice.prepared_plan ?? null,
     usedPreparedPlan: Boolean(advice.used_prepared_plan),
@@ -1443,7 +1458,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
             role: 'system',
             title: `回合 T${payload.turnNumber} 推演（第 ${revision} 版）`,
             timestamp: formatNowTime(),
-            content: `目标：${cfg.victory_goal} · 风格：${cfg.intent_style} · 思考强度：${cfg.thinking_intensity} · 展开 ${strategyIds.length} 条策略 · 模型：${CONFIG.modelPreset}`,
+            content: `目标：${cfg.victory_goal} · 风格：${cfg.intent_style} · 思考强度：${cfg.thinking_intensity} · 提供 ${advice.strategy_selection?.candidateCount ?? 0} 条策略 · 模型：${CONFIG.modelPreset}`,
           },
           {
             id: `tool-inspect-${Date.now()}`,
@@ -1527,18 +1542,15 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
   }))
 
   if (advice.strategy_selection) {
-    const { candidateCount, mode } = advice.strategy_selection
+    const { candidateCount, reported } = advice.strategy_selection
     const titles = matchedStrategies.map((s) => s.title)
-    const selectionLabel = mode === 'inline' ? '合并到回合推演，展开' :
-      mode === 'fallback' ? '选择失败，按优先级展开' : '展开'
     chain.push({
       id: 'strat-' + planId,
       role: 'tool_call',
       tool_name: 'select_turn_strategies',
-      status: mode === 'fallback' ? 'warning' : 'ok',
-      summary: `${candidateCount} 条候选策略 · ${selectionLabel} ${titles.length} 条${titles.length ? ' · ' + titles.join('、') : ''}`,
-      model_requests: modelReporter.requests.filter((r) => r.callSite === 'strategy_selection'),
-      payload: { ...advice.strategy_selection, titles, elapsedMs: advice.strategy_selection_duration_ms ?? 0 },
+      status: reported ? 'ok' : 'warning',
+      summary: `已提供 ${candidateCount} 条策略 · ${reported ? `模型采用 ${titles.length} 条${titles.length ? ' · ' + titles.join('、') : ''}` : '模型未报告采用策略'}`,
+      payload: { ...advice.strategy_selection, titles, elapsedMs: 0 },
     })
   }
 
@@ -1605,6 +1617,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       matched_strategies: matchedStrategies,
       matched_lessons: matchedLessons,
       strategy_candidate_count: advice.strategy_selection?.candidateCount ?? strategyCandidates.length,
+      strategy_reported: advice.strategy_selection?.reported,
       strategy_mode: advice.strategy_selection?.mode ?? null,
       adaptive_tier: advice.adaptive_tier ?? null,
       used_prepared_plan: Boolean(advice.used_prepared_plan),
@@ -1773,6 +1786,87 @@ export function shouldRetryWaitingEndTurn(input: {
   return { retry: false, reason: null }
 }
 
+/** Compare the actual world, ignoring only the identity and timestamp of the read itself. */
+export function sameResumeWorld(previous: WorldState, current: WorldState): boolean {
+  if (previous.quality !== 'trusted' || current.quality !== 'trusted' || !current.active || current.finished) return false
+  const snapshot = ({ observationId: _id, observedAt: _at, ...world }: WorldState) =>
+    JSON.parse(JSON.stringify(world))
+  return isDeepStrictEqual(snapshot(previous), snapshot(current))
+}
+
+async function validatePendingResume(state: AgentStateType, cfg: Awaited<ReturnType<typeof loadMatchConfig>>): Promise<boolean> {
+  if (!state.planId || state.lastError || cfg.action_mode !== 'auto') return false
+  const plan = await queryOne<{
+    world: WorldState
+    config: Record<string, unknown> | null
+    strategies: Strategy[] | null
+    strategic_plan: ReturnType<typeof strategicPlanSnapshot>
+    actions: Array<Record<string, unknown>>
+    steps: Array<Record<string, unknown>>
+  }>(
+    `SELECT o.world_json AS world,p.learning_json->'frozenConfig' AS config,
+            p.learning_json->'strategySnapshot' AS strategies,
+            p.learning_json->'strategicPlanSnapshot' AS strategic_plan,
+            t.unit_final_actions_json AS actions,p.steps_json AS steps
+     FROM decision_plans p JOIN observations o ON o.id=p.observation_id AND o.match_id=p.match_id
+     JOIN match_turns t ON t.match_id=p.match_id AND t.turn_number=p.turn_number
+     WHERE p.id=$1 AND p.match_id=$2 AND p.session=$3 AND p.turn_number=$4
+       AND p.status IN ('pending_review','in_progress') AND NOT p.parse_failed
+       AND p.id=(SELECT id FROM decision_plans WHERE match_id=$2 AND turn_number=$4 ORDER BY revision DESC LIMIT 1)`,
+    [state.planId, state.matchId, state.session, state.turnNumber],
+  )
+  if (!plan || !plan.config || !Array.isArray(plan.actions) || !Array.isArray(plan.steps)) return false
+  const { auto_stop_turn: _oldStop, ...previousConfig } = plan.config
+  const { auto_stop_turn: _newStop, ...currentConfig } = cfg
+  if (!isDeepStrictEqual(previousConfig, currentConfig)) return false
+
+  const steps = plan.actions.filter(a => a.plan_id === state.planId)
+  if (steps.length !== plan.steps.length || !steps.some(a => a.execution_status === 'awaiting_confirm') ||
+      plan.actions.some(a => a.execution_status === 'awaiting_confirm' && a.plan_id !== state.planId) ||
+      steps.some(a => !['awaiting_confirm', 'confirmed'].includes(String(a.execution_status)))) return false
+  const planSteps = new Map(plan.steps.map(p => [p.step_id, p]))
+  if (steps.some(a => {
+    const p = planSteps.get(a.step_id)
+    return !p || p.action_code !== a.action_code || p.expected_session !== a.expected_session ||
+      p.expected_turn !== a.expected_turn || !isDeepStrictEqual(p.parameters, a.parameters)
+  })) return false
+
+  const executed = await queryAll<{
+    step_id: string
+    status: string
+    player_override_detected: boolean
+    world: WorldState | null
+  }>(
+    `SELECT a.step_id,a.status,a.player_override_detected,o.world_json AS world
+     FROM action_executions a LEFT JOIN observations o ON o.id=a.after_observation_id
+     WHERE a.match_id=$1 AND a.plan_id=$2 ORDER BY a.step_index,a.created_at`,
+    [state.matchId, state.planId],
+  )
+  if (executed.length !== steps.filter(a => a.execution_status === 'confirmed').length ||
+      executed.some(e => e.status !== 'confirmed' || e.player_override_detected ||
+        !steps.some(a => a.step_id === e.step_id && a.execution_status === 'confirmed'))) return false
+  const previous = executed.length ? executed.at(-1)?.world : plan.world
+  if (!previous) return false
+  const protocol = await frozenProtocol(state.matchId)
+  if (protocol && (protocol.model !== modelIdentity() || protocol.evaluator_version !== EVALUATOR_VERSION ||
+      protocol.knowledge_fingerprint !== await knowledgeFingerprint())) return false
+  if (!isDeepStrictEqual(plan.strategies, await loadTurnStrategyCandidates(cfg, previous, protocol))) return false
+  const currentStrategicPlan = cfg.enable_long_term_plan ? await getLatestStrategicPlan(state.matchId, {
+    session: previous.session, player: previous.player, ruleset: previous.ruleset, maxTurn: previous.turn,
+  }) : null
+  if (!isDeepStrictEqual(plan.strategic_plan, strategicPlanSnapshot(currentStrategicPlan))) return false
+  const observed = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
+  if (!observed.ok || !sameResumeWorld(previous, observed.world)) return false
+  await persistObservation(observed.world, state.matchId)
+  await pool.query(
+    `UPDATE match_turns SET thinking_chain_json=thinking_chain_json || $3::jsonb WHERE match_id=$1 AND turn_number=$2`,
+    [state.matchId, state.turnNumber, JSON.stringify([{ id: `resume-${randomUUID()}`, role: 'system',
+      title: '恢复运行 · 已核验原计划', timestamp: formatNowTime(), content: '现场局势、规划配置与已确认步骤仍一致，继续执行现有计划。' }])],
+  )
+  broadcastMatchEvent(state.matchId, 'turn_updated', { turnNumber: state.turnNumber })
+  return true
+}
+
 async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
   const { matchId, turnNumber, lastError, sameTurnPhases, deferredEndTurn } = state
   const cfg = await loadMatchConfig(matchId)
@@ -1840,7 +1934,7 @@ async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateT
     matchId,
     turnNumber,
     reason: effectiveGateError || 'awaiting_next_step',
-  }) as { decision?: 'approve' | 'rethink' | 'stop'; instruction?: string }
+  }) as { decision?: 'approve' | 'resume' | 'rethink' | 'stop'; instruction?: string }
 
   pauseFlags.delete(matchId)
 
@@ -1880,6 +1974,21 @@ async function humanGateNode(state: AgentStateType): Promise<Partial<AgentStateT
       paused: true,
     })
     return { actionMode: cfg.action_mode, nextRoute: 'stop', shouldStop: true }
+  }
+
+  if (decision?.decision === 'resume') {
+    updateRuntime(matchId, {
+      running: true, phase: 'observing', phaseDetail: '正在核验暂停前的计划与实机现状...',
+      waitingForHuman: false, paused: false,
+    })
+    const resume = !effectiveGateError && await validatePendingResume(state, cfg)
+    return {
+      actionMode: cfg.action_mode,
+      lastError: '',
+      approvedTurn: resume ? turnNumber : 0,
+      sameTurnLoops: 0,
+      nextRoute: resume ? 'execute' : 'observe',
+    }
   }
 
   return {
@@ -2208,9 +2317,10 @@ function buildCompiledGraph(checkpointer: PostgresSaver) {
       (state) => {
         if (state.nextRoute === 'execute') return 'execute_steps'
         if (state.nextRoute === 'rethink') return 'plan_and_think'
+        if (state.nextRoute === 'observe') return 'observe'
         return END
       },
-      ['execute_steps', 'plan_and_think', END]
+      ['execute_steps', 'plan_and_think', 'observe', END]
     )
     .addConditionalEdges(
       'execute_steps',
@@ -2365,7 +2475,7 @@ export async function getAgentStatus(matchId: string): Promise<AgentRuntimeStatu
   })
 }
 
-export async function startAgentLoop(matchId: string, userInstruction = ''): Promise<AgentRuntimeStatus> {
+export async function startAgentLoop(matchId: string, userInstruction = '', rethink = false): Promise<AgentRuntimeStatus> {
   pauseFlags.delete(matchId)
   const graph = await getAgentGraph()
   const interrupted = await isInterruptedAtHumanGate(graph, matchId)
@@ -2392,9 +2502,9 @@ export async function startAgentLoop(matchId: string, userInstruction = ''): Pro
       resumingGate.add(matchId)
       await graph.invoke(
         new Command({
-          resume: userInstruction
+          resume: userInstruction || rethink || cfg.action_mode !== 'auto'
             ? { decision: 'rethink', instruction: userInstruction }
-            : { decision: 'rethink', instruction: '' },
+            : { decision: 'resume' },
         }),
         threadConfig(matchId)
       )
@@ -2404,6 +2514,7 @@ export async function startAgentLoop(matchId: string, userInstruction = ''): Pro
           matchId,
           userInstruction,
           turnUserInstruction: userInstruction,
+          nextRoute: rethink || userInstruction ? 'rethink' : 'observe',
           sameTurnLoops: 0,
           sameTurnPhases: 0,
           turnContinuationNote: '',

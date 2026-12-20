@@ -26,6 +26,7 @@ import { turnPlanningEffort, verifiedDeferredBatch } from '../agent/planningEffo
 import { describeModelRequest } from '../agent/llmClient.js'
 import { reviewedPlan } from '../learning/planning.js'
 import { memory } from '../learning/policy.js'
+import { sameResumeWorld } from '../agentGraph.js'
 
 function makeWorld(overrides: Partial<WorldState> = {}): WorldState {
   const turn = overrides.turn ?? 20
@@ -142,7 +143,21 @@ function adaptiveInput(world = makeWorld({ units: {}, blocker: 'NO_ENDTURN_BLOCK
   }
 }
 
-test('adaptive planning consolidates small strategy catalogs while retaining optional actions and usage', async () => {
+test('a suspended plan can reuse a fresh read of the same world but not changed or untrusted game state', () => {
+  const previous = makeWorld({ stateVersion: '10' })
+  const fresh = { ...previous, observationId: 'fresh-observation', observedAt: '2026-12-21T00:44:29.486Z' }
+  assert.equal(sameResumeWorld(JSON.parse(JSON.stringify(previous)), fresh), true)
+  assert.equal(sameResumeWorld(previous, { ...fresh, turn: fresh.turn + 1 }), false)
+  assert.equal(sameResumeWorld(previous, { ...fresh, session: 'different-save' }), false)
+  assert.equal(sameResumeWorld(previous, { ...fresh, quality: 'degraded' }), false)
+  assert.equal(sameResumeWorld(previous, { ...fresh, active: false }), false)
+  assert.equal(sameResumeWorld(previous, { ...fresh, research: 'TECH_MINING' }), false)
+  assert.equal(sameResumeWorld(previous, {
+    ...fresh, units: { ...fresh.units, 10: { ...fresh.units['10'], x: 6 } },
+  }), false)
+})
+
+test('adaptive planning reads strategies directly while retaining optional actions and usage', async () => {
   const input = adaptiveInput(makeWorld({
     units: {},
     blocker: 'NO_ENDTURN_BLOCKING',
@@ -166,7 +181,7 @@ test('adaptive planning consolidates small strategy catalogs while retaining opt
         reasoning: '',
         elapsed_ms: 10,
         usage: { prompt_tokens: 100, completion_tokens: 20, total_tokens: 120, cached_tokens: 0, reasoning_tokens: 10, context_window: 4096 },
-        content: JSON.stringify({ steps: [
+        content: JSON.stringify({ strategy_ids: ['defense'], steps: [
           { action_code: 'purchase_item', parameters: { city_id: 1, item: 'UNIT_SLINGER', currency: 'gold' } },
           { action_code: 'end_turn', parameters: {} },
         ] }),
@@ -175,15 +190,15 @@ test('adaptive planning consolidates small strategy catalogs while retaining opt
   })
   assert.equal(calls, 1)
   assert.equal(advice.adaptive_tier, 'routine')
-  assert.equal(advice.strategy_selection?.mode, 'inline')
+  assert.deepEqual(advice.strategy_selection, { ids: ['defense'], candidateCount: 1, mode: 'direct', reported: true })
   assert.equal(advice.context_usage?.calls, 1)
   assert.deepEqual(advice.unit_final_actions.map((step) => step.action_code), ['purchase_item', 'end_turn'])
 })
 
-test('adaptive planning still selects from large strategy catalogs and retains lower-ranked choices', async () => {
+test('adaptive planning reads all candidates in one call and records the reported strategy IDs', async () => {
   const input = adaptiveInput()
-  input.strategies = Array.from({ length: 9 }, (_, i) => ({
-    id: `s${i}`, title: '策略', trigger_condition: '条件', steps: ['行动'],
+  input.strategies = Array.from({ length: 10 }, (_, i) => ({
+    id: `s${i}`, title: '策略', trigger_condition: '条件', steps: ['行动'.repeat(200)],
   }))
   const sites: string[] = []
   const advice = await invokeLocalModelForTurn({
@@ -191,20 +206,45 @@ test('adaptive planning still selects from large strategy catalogs and retains l
     completionFn: async (request) => {
       sites.push(request.callSite!)
       const prompt = JSON.parse(request.messages[1].content)
-      if (request.callSite === 'strategy_selection') {
-        assert.equal(prompt.strategy_catalog.length, 9)
-        assert.equal(request.reasoningEffort, 'high')
-        assert.equal(request.reasoningBudgetTokens, 8192)
-        return { content: '{"strategy_ids":["s8"]}', reasoning: '', elapsed_ms: 2 }
-      }
-      assert.deepEqual(prompt.active_strategies.map((s: { id: string }) => s.id), ['s8'])
-      return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 10 }
+      assert.deepEqual(prompt.active_strategies, input.strategies)
+      return { content: '{"strategy_ids":["s9","unknown","s9"],"steps":[]}', reasoning: '', elapsed_ms: 10 }
     },
   })
-  assert.deepEqual(sites, ['strategy_selection', 'turn_advisor'])
-  assert.deepEqual(advice.strategy_selection, { ids: ['s8'], candidateCount: 9, mode: 'selected' })
-  assert.equal(advice.elapsed_ms, 12)
-  assert.equal(advice.strategy_selection_duration_ms, 2)
+  assert.deepEqual(sites, ['turn_advisor'])
+  assert.deepEqual(advice.strategy_selection, { ids: ['s9'], candidateCount: 10, mode: 'direct', reported: true })
+  assert.equal(advice.elapsed_ms, 10)
+})
+
+test('ongoing movement and stationary units are not mislabeled as having already acted', async () => {
+  const w = makeWorld({ blocker: 'NO_ENDTURN_BLOCKING', units: {
+    10: { id: 10, type: 'UNIT_WARRIOR', x: 5, y: 5, moves: 2, damage: 0, activity: 1225574625 },
+    11: { id: 11, type: 'UNIT_WARRIOR', x: 5, y: 6, moves: 2, damage: 0, activity: -996753717 },
+    12: { id: 12, type: 'UNIT_SCOUT', x: 5, y: 7, moves: 0, damage: 0, activity: 1797587246 },
+    13: { id: 13, type: 'UNIT_SCOUT', x: 5, y: 8, moves: 2, damage: 0, activity: 1797587246 },
+  } })
+  const input = adaptiveInput(w)
+  input.units = Object.values(w.units).map(u => ({ ...u, name: u.type, mp: u.moves, hp: 100 }))
+  input.history = [makeFrame('prior', { ...w, turn: w.turn - 1 }, {
+    submitted: [{ status: 'confirmed', action_code: 'move_unit', parameters: { unit_id: 10, x: 8, y: 9 } }],
+  })]
+  await invokeLocalModelForTurn({
+    ...input,
+    completionFn: async (request) => {
+      const prompt = JSON.parse(request.messages[1].content)
+      assert.equal(prompt.already_acted_units_count, undefined)
+      assert.equal(prompt.inactive_units_count, 3)
+      assert.equal(prompt.movement_exhausted_units_count, 1)
+      assert.equal(prompt.actionable_units[0].id, 13)
+      assert.equal(prompt.actionable_units[0].activity_state, 'awake')
+      const inactive = new Map<number, Record<string, unknown>>(prompt.inactive_units.map((u: { id: number }) => [u.id, u]))
+      assert.equal(inactive.get(10)?.activity_state, 'following_route')
+      assert.deepEqual(inactive.get(10)?.route_target, { x: 8, y: 9 })
+      assert.equal(inactive.get(10)?.movement_exhausted, false)
+      assert.equal(inactive.get(11)?.activity_state, 'fortified')
+      assert.equal(inactive.get(12)?.movement_exhausted, true)
+      return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 1 }
+    },
+  })
 })
 
 test('adaptive continuation requires every deferred step to have been confirmed and rechecks the fresh state', async () => {
@@ -1291,7 +1331,7 @@ test('runaway truncation retries with higher repetition penalty instead of doubl
   assert.equal(advice.parse_failed, false)
 })
 
-test('strategic_plan_retry keeps maxTokens=65536 on non-compact failure and strategy_selection/turn_qa/blind_judge retry on truncation', async () => {
+test('strategic_plan_retry keeps maxTokens=65536 on non-compact failure and turn_qa/blind_judge retry on truncation', async () => {
   const world = makeWorld()
   const planMaxTokens: number[] = []
   const plan = await generateStrategicPlan({
@@ -1312,22 +1352,6 @@ test('strategic_plan_retry keeps maxTokens=65536 on non-compact failure and stra
   })
   assert.ok(plan.doc)
   assert.deepEqual(planMaxTokens, [65536, 65536])
-
-  const { chooseTurnStrategies } = await import('../agent/strategySelection.js')
-  const selSites: string[] = []
-  const selRes = await chooseTurnStrategies(
-    [{ id: 's1', title: '策略1', trigger_condition: '条件1', steps: ['行动1'] }],
-    { turn: 1 },
-    async (request) => {
-      selSites.push(request.callSite || '')
-      return selSites.length === 1
-        ? { content: '{"strategy_ids":["s1"', reasoning: '', elapsed_ms: 1, truncated: true, finish_reason: 'length' }
-        : { content: '{"strategy_ids":["s1"]}', reasoning: '', elapsed_ms: 1, finish_reason: 'stop' }
-    },
-    { compact: true },
-  )
-  assert.deepEqual(selSites, ['strategy_selection', 'strategy_selection_retry'])
-  assert.deepEqual(selRes.selection.ids, ['s1'])
 
   const { invokeLocalModelForQuestion } = await import('../agent/turnAdvisor.js')
   const qaSites: string[] = []

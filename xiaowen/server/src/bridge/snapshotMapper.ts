@@ -1,3 +1,4 @@
+import { unitActivityLabel } from '../domain/unitActivity.js'
 import { cityTelemetry, knownNumber } from "../domain/cityHealth.js"
 import {
   ACTION_LABEL_ZH,
@@ -98,9 +99,8 @@ export function buildTurnPayloadFromLive(
       status:
         (isReady
           ? `当前待命（${(inspect.ready_unit_actions || []).filter((a) => a !== 'explore').map((a) => ACTION_LABEL_ZH[a] || a).join(' / ') || '可操作'}）`
-          : mp > 0
-          ? '可移动'
-          : '本回合已行动') + (suffixes.length > 0 ? ` · ${suffixes.join(' · ')}` : ''),
+          : unitActivityLabel(u.activity, u.auto_explore)
+            || (mp > 0 ? '可移动' : '移动力已耗尽')) + (suffixes.length > 0 ? ` · ${suffixes.join(' · ')}` : ''),
       territory: Object.keys(inspect.cities || {}).length > 0 ? '帝国周边' : '初始落点',
       can_upgrade_to: upg ? translateCode(upg.to_type) : undefined,
       upgrade_gold: upg?.gold_cost,

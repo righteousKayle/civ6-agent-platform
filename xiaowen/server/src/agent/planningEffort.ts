@@ -4,7 +4,7 @@ import type { TurnPlanningInput } from './turnAdvisor.js'
 
 export type AdaptiveTier = 'quiet' | 'routine' | 'continuation' | 'review' | 'important' | 'deep'
 export const DEFAULT_THINKING_INTENSITY = 'adaptive'
-export const ADAPTIVE_POLICY_VERSION = 4
+export const ADAPTIVE_POLICY_VERSION = 5
 
 export interface AdaptiveBudgetHistoryItem {
   callSite?: string

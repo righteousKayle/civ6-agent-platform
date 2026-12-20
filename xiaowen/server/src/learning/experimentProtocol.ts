@@ -25,7 +25,7 @@ export interface FrozenProtocol {
 export function modelIdentity() {
   return createHash('sha256').update(JSON.stringify([
     CONFIG.modelPreset, CONFIG.modelName, CONFIG.modelBaseUrl, CONFIG.modelSendExtendedParams,
-    CONFIG.turnStrategyLimit, CONFIG.turnLessonLimit, EVALUATOR_VERSION, ADAPTIVE_POLICY_VERSION,
+    CONFIG.turnLessonLimit, EVALUATOR_VERSION, ADAPTIVE_POLICY_VERSION,
   ])).digest('hex')
 }
 

@@ -43,11 +43,14 @@ export interface SpatialToolExecutionRecord {
   summary: string
 }
 
+const BATCH_TOOL_NAME = 'query_spatial_batch'
+const MAX_SPATIAL_QUERIES_PER_ROUND = 24
+
 /**
  * General-purpose read-only spatial query tools available to both turn planning
  * and interactive Q&A, for ANY unit and ANY map coordinate.
  */
-export const SPATIAL_TOOL_DEFINITIONS: LlmToolDefinition[] = [
+const SINGLE_SPATIAL_TOOL_DEFINITIONS: LlmToolDefinition[] = [
   {
     type: 'function',
     function: {
@@ -111,7 +114,7 @@ export const SPATIAL_TOOL_DEFINITIONS: LlmToolDefinition[] = [
     function: {
       name: 'check_tile_distance',
       description:
-        '精确计算地图上两格 (from_x, from_y) 到 (to_x, to_y) 的六角格距离与大致方位（E/NE/NW/W/SW/SE），避免手工估算六角格坐标出错。',
+        '精确计算地图上两格 (from_x, from_y) 到 (to_x, to_y) 的六角格距离与大致方位（E/NE/NW/W/SW/SE）。必须使用四个整数坐标字段，例如 {"from_x":10,"from_y":10,"to_x":12,"to_y":11}。',
       parameters: {
         type: 'object',
         properties: {
@@ -142,6 +145,36 @@ export const SPATIAL_TOOL_DEFINITIONS: LlmToolDefinition[] = [
   },
 ]
 
+export const SPATIAL_TOOL_DEFINITIONS: LlmToolDefinition[] = [
+  ...SINGLE_SPATIAL_TOOL_DEFINITIONS,
+  {
+    type: 'function',
+    function: {
+      name: BATCH_TOOL_NAME,
+      description: '将多项互不依赖的空间查询合并为一次调用，可以混合查询路径、地块、距离和城址。每项使用原工具的参数格式。例如 {"queries":[{"tool":"preview_city_site","arguments":{"x":37,"y":13}},{"tool":"check_tile_distance","arguments":{"from_x":38,"from_y":16,"to_x":37,"to_y":13}}]}。结果按输入顺序返回。',
+      parameters: {
+        type: 'object',
+        properties: {
+          queries: {
+            type: 'array',
+            minItems: 1,
+            maxItems: MAX_SPATIAL_QUERIES_PER_ROUND,
+            items: {
+              type: 'object',
+              properties: {
+                tool: { type: 'string', enum: SINGLE_SPATIAL_TOOL_DEFINITIONS.map(t => t.function.name) },
+                arguments: { type: 'object', additionalProperties: true, description: '原工具要求的完整参数对象' },
+              },
+              required: ['tool', 'arguments'],
+            },
+          },
+        },
+        required: ['queries'],
+      },
+    },
+  },
+]
+
 const VALID_FILTER_KINDS = new Set<MapTileFilterKind>([
   'fog_boundary',
   'resource',
@@ -164,9 +197,34 @@ function parseArgs(raw: string): Record<string, unknown> {
 }
 
 function intArg(args: Record<string, unknown>, key: string): number | null {
-  if (args[key] === undefined || args[key] === null || args[key] === '') return null
-  const val = Number(args[key])
+  const raw = args[key]
+  if (typeof raw !== 'number' && (typeof raw !== 'string' || !raw.trim())) return null
+  const val = Number(raw)
   return Number.isInteger(val) ? val : null
+}
+
+function executeSpatialBatch(
+  args: Record<string, unknown>,
+  execute: (call: LlmToolCall) => SpatialToolExecutionRecord,
+  limit: number,
+): Record<string, unknown> {
+  if (!Array.isArray(args.queries) || !args.queries.length) {
+    return { error: '参数无效：queries 必须是非空数组，每项包含 tool 和 arguments 对象' }
+  }
+  const results = args.queries.slice(0, limit).map((query, index) => {
+    const tool = typeof query?.tool === 'string' ? query.tool : ''
+    const record = execute({
+      id: String(index),
+      type: 'function',
+      function: {
+        name: tool === BATCH_TOOL_NAME ? `${tool}（不支持嵌套）` : tool,
+        arguments: JSON.stringify(query?.arguments ?? {}),
+      },
+    })
+    return { tool, arguments: record.args, result: record.result }
+  })
+  const remaining = args.queries.length - results.length
+  return { results, ...(remaining > 0 ? { omitted_count: remaining, note: '已达本轮查询数量上限' } : {}) }
 }
 
 export function executeSpatialToolCall(
@@ -177,6 +235,11 @@ export function executeSpatialToolCall(
   const args = parseArgs(call.function.arguments)
   const { rawMap, inspect, units } = ctx
   const wrapWidth = rawMap.wrap_x ? rawMap.width : undefined
+
+  if (name === BATCH_TOOL_NAME) {
+    const result = executeSpatialBatch(args, query => executeSpatialToolCall(query, ctx), MAX_SPATIAL_QUERIES_PER_ROUND)
+    return { name, args, result, summary: `${name}(${Array.isArray(result.results) ? result.results.length + ' 项' : '参数无效'})` }
+  }
 
   const normCoord = (x: number, y: number): { x: number; y: number } | null => {
     if (y < 0 || y >= rawMap.height) return null
@@ -310,7 +373,10 @@ export function executeSpatialToolCall(
     const tx = intArg(args, 'to_x')
     const ty = intArg(args, 'to_y')
     if (fx === null || fy === null || tx === null || ty === null) {
-      const result = { error: '参数无效：需要整数 from_x、from_y、to_x、to_y' }
+      const result = {
+        error: '参数无效：需要整数 from_x、from_y、to_x、to_y',
+        example_arguments: { from_x: 10, from_y: 10, to_x: 12, to_y: 11 },
+      }
       return { name, args, result, summary: `${name}(参数无效)` }
     }
     const from = normCoord(fx, fy)
@@ -385,7 +451,7 @@ export function executeSpatialToolCall(
 }
 
 export const SPATIAL_TOOL_PROMPT_NOTE =
-  '可用通用只读空间工具（按需调用，不确定任意单位通行/绕障回合数/沿途敌军威胁、六角格距离、全图特定类型地块、tile_base 外区域详情或候选城心收益时直接查询，不要靠猜；信息足够时无需调用。如需查询，请尽量在同一轮内一次性并行批量调用所需工具，最多 5 轮，拿到足够结果后直接输出最终 JSON）：check_unit_path、inspect_tile_area、find_map_tiles、check_tile_distance、preview_city_site。'
+  '可用通用只读空间工具（按需调用，不确定任意单位通行/绕障回合数/沿途敌军威胁、六角格距离、全图特定类型地块、tile_base 外区域详情或候选城心收益时直接查询，不要靠猜；信息足够时无需调用）：check_unit_path、inspect_tile_area、find_map_tiles、check_tile_distance、preview_city_site。将已知的所有独立查询合并为一次 query_spatial_batch，或在同一轮提交多个工具调用。一次查询多个候选城址、单位路径和距离；只有结果产生新的必要问题时才开启下一轮。同一地图快照内不要重复查询已有结果；遇到参数错误须按工具定义修正完整参数才可重试。最多 5 轮，拿到足够结果后直接输出最终 JSON。'
 
 /**
  * Reusable bounded tool-calling loop shared by both turn planning and interactive Q&A.
@@ -410,11 +476,13 @@ export async function runCompletionWithSpatialTools(params: {
     completionArgs,
     spatialContext,
     maxToolRounds = 5,
-    maxCallsPerRound = 24,
+    maxCallsPerRound = MAX_SPATIAL_QUERIES_PER_ROUND,
     finalNudge = '空间工具查询已完成。请勿再调用工具，直接结合以上工具结果输出最终回复。',
   } = params
   const enableTools = Boolean(spatialContext?.rawMap?.tiles?.length)
   const records: SpatialToolExecutionRecord[] = []
+  const queryCache = new Map<string, SpatialToolExecutionRecord>()
+  const parameterErrors = new Set<string>()
   let totalElapsedMs = 0
   let contextUsage: TurnContextUsage | undefined
 
@@ -459,19 +527,50 @@ export async function runCompletionWithSpatialTools(params: {
       content: response.content || '',
       tool_calls: callsToRun,
     })
+    let remainingQueries = maxCallsPerRound
+    let newInformation = false
+    const executeQuery = (tc: LlmToolCall): SpatialToolExecutionRecord => {
+      remainingQueries--
+      const args = parseArgs(tc.function.arguments)
+      const key = JSON.stringify([tc.function.name, Object.entries(args).sort(([a], [b]) => a.localeCompare(b))])
+      const cached = queryCache.get(key)
+      if (cached) {
+        const record = { ...cached, summary: `${cached.summary}（重复查询，复用结果）` }
+        records.push(record)
+        return record
+      }
+      const record = executeSpatialToolCall(tc, spatialContext)
+      queryCache.set(key, record)
+      records.push(record)
+      const error = record.result.error
+      if (typeof error === 'string' && /^(参数无效|未知工具)/.test(error)) {
+        const errorKey = `${record.name}:${error}`
+        if (!parameterErrors.has(errorKey)) newInformation = true
+        parameterErrors.add(errorKey)
+      } else {
+        newInformation = true
+      }
+      return record
+    }
     for (const tc of callsToRun) {
-      const rec = executeSpatialToolCall(tc, spatialContext)
-      records.push(rec)
+      const args = parseArgs(tc.function.arguments)
+      const result = remainingQueries <= 0
+        ? { error: '已达本轮查询数量上限' }
+        : tc.function.name === BATCH_TOOL_NAME && Array.isArray(args.queries) && args.queries.length
+          ? executeSpatialBatch(args, executeQuery, remainingQueries)
+          : executeQuery(tc).result
       messages.push({
         role: 'tool',
         tool_call_id: tc.id,
         name: tc.function.name,
-        content: JSON.stringify(rec.result),
+        content: JSON.stringify(result),
       })
     }
-    const forceFinal = round >= maxToolRounds
+    const forceFinal = round >= maxToolRounds || !newInformation
     if (forceFinal) {
-      messages.push({ role: 'user', content: finalNudge })
+      messages.push({ role: 'user', content: !newInformation
+        ? `本轮只有重复查询或已知的参数错误，未获得新信息。${finalNudge}`
+        : finalNudge })
     }
     // On the final round, omit `tools` completely so local OpenAI-compatible servers
     // cannot emit another tool_call with empty content.

@@ -6,7 +6,7 @@ import { evaluateActionEvidence } from '../execution/executor.js'
 import { review, turns, selectStrategies } from '../learning/review.js'
 import { memory, risks, type Frame } from '../learning/policy.js'
 import { reviewedPlan } from '../learning/planning.js'
-import { chooseTurnStrategies } from '../agent/strategySelection.js'
+import { reportedTurnStrategies } from '../agent/strategySelection.js'
 import { normalizeTurnAdviceFromModelStream } from '../agent/turnAdvisor.js'
 const rows: Frame[] = opening.map(({ turn, units, enemies, steps }) => {
   const game = {
@@ -128,7 +128,6 @@ test('risk retry is bounded, details and memory reach planner', async () => {
   const strategies = selectStrategies([strategy, { ...strategy, id: 'strat-iron-upgrade-first' }], w, m)
   assert.equal(strategies.length, 2)
   let count = 0
-  let selectionCount = 0
   const result = await reviewedPlan(w, {
     inspect: restoreInspect(w),
     config: {
@@ -152,24 +151,19 @@ test('risk retry is bounded, details and memory reach planner', async () => {
     knowledgeRetrieverFn: async () => ({ total_matched: 0, matched_titles: [] }),
     completionFn: async (input) => {
       const prompt = JSON.parse(input.messages[1].content)
-      if (prompt.strategy_catalog) {
-        selectionCount++
-        assert.equal(prompt.strategy_catalog.length, 2)
-        assert.equal(prompt.active_strategies, undefined)
-        assert.ok(input.messages[0].content.includes('name: select-turn-strategies'))
-        return { reasoning: '', elapsed_ms: 7, content: '{"strategy_ids":["unavailable","custom","custom"]}' }
-      }
+      assert.equal(input.callSite, 'turn_advisor')
+      assert.equal(prompt.strategy_catalog, undefined)
+      assert.deepEqual(prompt.active_strategies, strategies)
       assert.equal(prompt.active_strategies[0].abandon_condition, 'exit')
       assert.deepEqual(prompt.active_strategies[0].steps, ['abc'])
       assert.equal(prompt.learning.memory.victory, '科技胜利')
       count++
-      return { reasoning: '', elapsed_ms: 10, content: JSON.stringify({ steps: frame(17).steps }) }
+      return { reasoning: '', elapsed_ms: 10, content: JSON.stringify({ strategy_ids: ['unavailable', 'custom', 'custom'], steps: frame(17).steps }) }
     },
   })
   assert.equal(count, 1)
-  assert.equal(selectionCount, 1)
-  assert.deepEqual(result.advice.strategy_selection, { ids: ['custom'], candidateCount: 2, mode: 'selected' })
-  assert.equal(result.advice.elapsed_ms, 17)
+  assert.deepEqual(result.advice.strategy_selection, { ids: ['custom'], candidateCount: 2, mode: 'direct', reported: true })
+  assert.equal(result.advice.elapsed_ms, 10)
   assert.ok(result.feedback.length > 0)
   assert.ok(risks(w, result.advice.unit_final_actions, m).some((r) => r.high))
 })
@@ -185,25 +179,19 @@ test('T22 memory records earlier unit changes with the last action and no future
   )
 })
 
-test('strategy skill can select a lower-ranked candidate, decline all, and recover from invalid output', async () => {
-  const strategies = Array.from({ length: 8 }, (_, index) => ({
+test('strategy reporting validates chosen IDs and distinguishes an empty report from a missing field', () => {
+  const strategies = Array.from({ length: 10 }, (_, index) => ({
     id: `strategy-${index}`,
     title: `title ${index}`,
     trigger_condition: `trigger ${index}`,
-    steps: ['private workflow body'],
+    steps: ['workflow body'],
   }))
-  for (const [content, ids, mode] of [
-    ['{"strategy_ids":["strategy-7"]}', ['strategy-7'], 'selected'],
-    ['{"strategy_ids":[]}', [], 'selected'],
-    ['{"strategy_ids":["unknown"]}', strategies.map(({ id }) => id), 'fallback'],
+  for (const [rawIds, ids, reported] of [
+    [['strategy-9', 'unknown', 'strategy-9'], ['strategy-9'], true],
+    [[], [], true],
+    [undefined, [], false],
   ] as const) {
-    const { selection } = await chooseTurnStrategies(strategies, {}, async ({ messages }) => {
-      const catalog = JSON.parse(messages[1].content).strategy_catalog
-      assert.equal(catalog.length, 8)
-      assert.ok(!messages[1].content.includes('private workflow body'))
-      return { content, reasoning: '', elapsed_ms: 1 }
-    })
-    assert.deepEqual(selection, { ids, candidateCount: 8, mode })
+    assert.deepEqual(reportedTurnStrategies(strategies, rawIds), { ids, candidateCount: 10, mode: 'direct', reported })
   }
 })
 

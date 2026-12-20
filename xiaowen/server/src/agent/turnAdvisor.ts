@@ -17,7 +17,8 @@ import {
   type AdaptiveBudgetHistoryItem,
   type AdaptiveTier,
 } from './planningEffort.js'
-import { chooseTurnStrategies, inlineTurnStrategies, type StrategySelection } from './strategySelection.js'
+import { reportedTurnStrategies, type StrategySelection } from './strategySelection.js'
+import { unitActivityState, unitAwaitingOrder } from '../domain/unitActivity.js'
 import type { describeUnitProgression } from '../domain/unitProgression.js'
 import { leaderPlan, type Site } from './leaderPlan.js'
 import { buildMacroDecisionHints } from '../learning/macroPacing.js'
@@ -118,7 +119,6 @@ export interface LocalModelTurnAdvice {
   }
   context_usage?: TurnContextUsage
   strategy_selection?: StrategySelection
-  strategy_selection_duration_ms?: number
   adaptive_tier?: AdaptiveTier
   prepared_plan?: PreparedTurnPlan
   used_prepared_plan?: boolean
@@ -205,8 +205,8 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
 12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
 
-13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险，非可操作单位不能下令。生产时评估近期损失。
-14. 策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
+13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险，非可操作单位不能下令。inactive_units 仅指当前无需或无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力已经耗尽，两者独立。正在自动寻路的单位可以在结束回合时继续原指令。生产时评估近期损失。
+14. active_strategies 是供参考的全部候选策略。结合当前实机状态核对触发、放弃条件和玩家约束，在 strategy_ids 中列出本批决策实际采用的策略 ID（必须来自 active_strategies，无适用策略返回 []）。策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 16. 长期战略与跨回合连续性：
     - 若输入包含 strategic_plan（当前生效的本局长期战略，含阶段主线、可检验里程碑进度、科技/市政奔袭目标、各城职能定位与资源预留）或 active_commitments（前几回合尚未兑现的承诺）：必须优先围绕这些既定目标协调本回合行动，避免在无新危机或前提未失效时反复更换城市生产队列或花掉已预留资源。
@@ -216,6 +216,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 {
   "thought_process": "简要中文决策依据与预期结果",
   "turn_summary": "一句话总结本批待执行步骤（不超过 45 字）",
+  "strategy_ids": [],
   "monitored_domains": ["cities","victory","military","economy","technology","diplomacy"],
   "commitments": [{"action_code":"set_production","parameters":{"city_id":1,"item":"DISTRICT_CAMPUS"},"due_turn":12}],
   "plan_updates": [],
@@ -283,7 +284,6 @@ export interface TurnPlanningInput {
     abandon_condition?: string
     confidence?: number
   }>
-  strategySelection?: StrategySelection
   learning?: {
     sites?: Site[]
     memory: Memory
@@ -321,7 +321,6 @@ export interface TurnPlanningInput {
   }) => Promise<RetrievedKnowledgePack>
 }
 
-const AWAKE_UNIT_ACTIVITIES = new Set([-1, 1797587246]) // ACTIVITY_NO_ACTIVITY (-1), ACTIVITY_AWAKE (1797587246)
 
 function resolveSafetyWorld(params: TurnPlanningInput): SafetyWorld {
   if (params.world) return params.world
@@ -381,7 +380,7 @@ function filterActionableUnits(
     if (u.mp <= 0) return false
     if (specialUnitIds.has(u.id)) return true
     const raw = inspect.units?.[String(u.id)]
-    if (raw && typeof raw.activity === 'number' && !AWAKE_UNIT_ACTIVITIES.has(raw.activity)) {
+    if (raw && !unitAwaitingOrder(raw.activity)) {
       return false
     }
     return true
@@ -504,6 +503,25 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   )
   const actionableIdSet = new Set(actionableUnits.map((u) => u.id))
   const inactiveUnits = params.units.filter((u) => !actionableIdSet.has(u.id))
+  const confirmedUnitActions = [
+    ...(params.history || []).filter(f => f.world.session === inspect.session && f.world.turn <= inspect.turn)
+      .flatMap(f => f.submitted.filter(s => s.status === 'confirmed')),
+    ...(params.sameTurnContext?.executedSteps || []),
+  ].reverse()
+  const describeActivity = (u: TurnPlanningInput['units'][number]) => {
+    const raw = inspect.units?.[String(u.id)]
+    const activityState = unitActivityState(raw?.activity, raw?.auto_explore)
+    const last = confirmedUnitActions.find(s => Number(s.parameters.unit_id) === u.id)
+    const x = last?.parameters.x
+    const y = last?.parameters.y
+    const hasRoute = activityState === 'operation_in_progress' && last?.action_code === 'move_unit' &&
+      typeof x === 'number' && typeof y === 'number' && (u.x !== x || u.y !== y)
+    return {
+      activity_state: hasRoute ? 'following_route' : activityState,
+      movement_exhausted: u.mp <= 0,
+      ...(hasRoute ? { route_target: { x, y }, status: '正在自动寻路' } : {}),
+    }
+  }
   const derivedDecisionHints: Record<string, unknown> = {
     ...(macroHints.pantheon_window ? { pantheon_window: macroHints.pantheon_window } : {}),
     ...(() => {
@@ -590,6 +608,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       const isExposed = exposed(safetyWorld, u)
       return {
         ...u,
+        ...describeActivity(u),
         ...(isExposed ? { exposed_to_hostiles: true } : {}),
         ...(avail ? { available_inplace_actions: avail } : {}),
         ...(hist?.recent_positions?.length ? { recent_positions: hist.recent_positions } : {}),
@@ -603,7 +622,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       }
     }),
     ...(params.blockedActions?.length ? { blocked_actions_this_turn: params.blockedActions } : {}),
-    ...(inactiveUnits.length > 0 ? { inactive_units: inactiveUnits } : {}),
+    ...(inactiveUnits.length > 0 ? { inactive_units: inactiveUnits.map(u => ({ ...u, ...describeActivity(u) })) } : {}),
     learning: params.learning
       ? {
           memory: params.learning.memory,
@@ -621,7 +640,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     unit_promotions: inspect.unit_promotions || [],
     unit_progression: params.unitProgression,
     attack_options: inspect.attack_options || [],
-    already_acted_units_count: params.units.length - actionableUnits.length,
+    inactive_units_count: inactiveUnits.length,
+    movement_exhausted_units_count: params.units.filter(u => u.mp <= 0).length,
     city_health: Object.entries(inspect.cities || {}).map(([id, city]) => ({
       city_id:Number(id),...cityHealth(city),
       housing_plan_comparison: compareHousingOptions(
@@ -727,7 +747,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         actual[0].parameters.unit_id === followUp.unit_id && (!followUp.item || actual[0].parameters.item === followUp.item) :
         actual.length === 0 && advice.unit_final_actions.length === 1
       if (!advice.parse_failed && exact) return { ...advice, adaptive_tier: useFollowUp ? 'continuation' : 'quiet',
-        used_prepared_plan: true, prepared_plan: useFollowUp ? undefined : prepared }
+        used_prepared_plan: true, prepared_plan: useFollowUp ? undefined : prepared, strategy_selection: undefined }
     }
   }
 
@@ -752,44 +772,12 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   }
 
   const runCompletion = params.completionFn || streamLocalChatCompletion
-  const preselected = params.strategySelection ?? (tier ? inlineTurnStrategies(params.strategies) : undefined)
-  const routed = !preselected && params.strategies.length
-    ? await chooseTurnStrategies(params.strategies, {
-        match_meta: stablePrefix.match_meta,
-        player_config: stablePrefix.player_config,
-        turn: userPayload.turn,
-        user_instruction: userPayload.user_instruction,
-        blocker: userPayload.blocker,
-        cities: userPayload.cities,
-        units: params.units.map(({ id, type, x, y, hp }) => ({ id, type, x, y, hp })),
-        current_research: userPayload.current_research,
-        economy: userPayload.economy,
-        strategic_resources: userPayload.strategic_resources,
-        extra_luxuries: userPayload.extra_luxuries,
-        diplomacy_details: userPayload.diplomacy_details,
-        visible_hostiles: userPayload.visible_hostiles,
-        available_production: inspect.available_production || {},
-        city_districts: userPayload.city_districts,
-        district_opportunities: macroHints.district_opportunities,
-        pantheon_window: macroHints.pantheon_window,
-        trade: userPayload.trade,
-        religion: userPayload.religion,
-        unit_upgrades: userPayload.unit_upgrades,
-        goal: params.learning?.memory.goal,
-      }, runCompletion, { compact: Boolean(tier && tier !== 'deep'), matchId: params.matchId })
-    : undefined
-  const selection = preselected ?? routed?.selection
-  const byId = new Map(params.strategies.map((strategy) => [strategy.id, strategy]))
-  const activeStrategies = (selection?.ids ?? []).flatMap((id) => {
-    const strategy = byId.get(id)
-    return strategy ? [strategy] : []
-  })
   // Keep stable/rarely-changing context before per-turn state to maximize KV-cache prefix hits,
   // and serialize compactly to avoid wasting prefill/context tokens on indentation whitespace.
   const systemPrompt = simpleContact
-    ? '你是文明VI外交助手。仅根据真实弹窗、玩家外交约束和长期战略，选择一个合法回复。只输出单个 JSON 对象，格式示例：{"thought_process":"...","turn_summary":"...","steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME"}}]}。steps 仅含 1 项且 action_code 必须为 "respond_to_dialogue"，parameters 必须填写 dialogue_id、statement_serial、choice（choice 必须来自 dialogue.choices）。不要规划与弹窗无关的游戏动作。'
+    ? '你是文明VI外交助手。仅根据真实弹窗、玩家外交约束、适用候选策略和长期战略，选择一个合法回复。strategy_ids 只列出实际采用的 active_strategies 中的策略 ID，无适用策略填 []。只输出单个 JSON 对象，格式示例：{"thought_process":"...","turn_summary":"...","strategy_ids":[],"steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME"}}]}。steps 仅含 1 项且 action_code 必须为 "respond_to_dialogue"，parameters 必须填写 dialogue_id、statement_serial、choice（choice 必须来自 dialogue.choices）。不要规划与弹窗无关的游戏动作。'
     : tier
-    ? TURN_SYSTEM_PROMPT + '\n自适应思考：根据 planning_focus 控制分析范围。直接展开的小型策略候选集仍需逐条核对触发与放弃条件。合并互不依赖的合法步骤；确需刷新后续状态时才分段，明确后续目标。若有 unconfirmed_steps，应以最新实机状态判断先前动作是否已生效，避免重复提交。使用 leader_plan.reserve_last_charge 的最后劳力时，在该步 reason 中说明眼前改良的实际收益、可建奇观情况及保留劳力的取舍。'
+    ? TURN_SYSTEM_PROMPT + '\n自适应思考：根据 planning_focus 控制分析范围。合并互不依赖的合法步骤；确需刷新后续状态时才分段，明确后续目标。若有 unconfirmed_steps，应以最新实机状态判断先前动作是否已生效，避免重复提交。使用 leader_plan.reserve_last_charge 的最后劳力时，在该步 reason 中说明眼前改良的实际收益、可建奇观情况及保留劳力的取舍。'
     : TURN_SYSTEM_PROMPT
   const lookaheadPrompt = params.enablePreparedPlanning && tier && !simpleContact ? '\n可选 rolling_plan：若局势未有实质变化的未来 1–4 回合可以沿用现有安排并仅收尾，输出 {"turns":3,"quiet_when_unchanged":true}。若本批先移动开拓者/建造者到明确目标，且到达后应建城或改良，可额外填写 follow_up={action_code:"found_city"或"build_improvement",unit_id:数字,x:数字,y:数字,item:改良代码（仅改良时）}。系统仅在真实状态符合时复用。同时在 commitments 中为未来3–5回合的重要科研、生产或发展目标留下可核验承诺。不得为预规划捏造坐标或行动。' : ''
   const focus: Record<AdaptiveTier, string> = {
@@ -802,11 +790,12 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   }
   const buildUserContent = (effectiveTier?: AdaptiveTier) => simpleContact ? JSON.stringify({
     player_config: params.config, dialogue: inspect.dialogue, met_civs: inspect.met_civs,
+    active_strategies: params.strategies,
     diplomacy: params.strategicPlan?.diplomacy_stance, economy: inspect.economy,
     relevant_lessons: params.learning?.lessons.filter(l => l.category === 'diplomacy'),
   }) : JSON.stringify({
     ...stablePrefix,
-    active_strategies: activeStrategies,
+    active_strategies: params.strategies,
     ...(params.strategicPlan ? { strategic_plan: params.strategicPlan } : {}),
     ...(!spatialBase ? { natural_wonders: inspect.natural_wonders || [] } : {}),
     ...(!spatialBase && inspect.revealed_map_resources?.length
@@ -881,7 +870,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       !streamed.runaway_output && streamed.finish_reason === 'stop' && originalActions && streamed.content.length <= 12000) {
     const repair = await runCompletion({
       messages: [
-        { role: 'system', content: '修复已有文明VI决策 JSON 的语法。仅修正括号、引号、逗号和转义，保持全部原始 action_code、parameters、顺序、理由和承诺，不增加、删除或改写决策。输出一个完整 JSON 对象。若内容缺失无法修复，输出 {}。' },
+        { role: 'system', content: '修复已有文明VI决策 JSON 的语法。仅修正括号、引号、逗号和转义，保持全部原始 action_code、parameters、strategy_ids、顺序、理由和承诺，不增加、删除或改写决策。输出一个完整 JSON 对象。若内容缺失无法修复，输出 {}。' },
         { role: 'user', content: streamed.content },
       ],
       maxTokens: 24576, reasoningEffort: 'low', reasoningBudgetTokens: 4096,
@@ -950,12 +939,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     advice = retryAdvice
   }
 
-  if (routed) {
-    advice.elapsed_ms += routed.elapsedMs
-    contextUsage = mergeTurnContextUsage(routed.usage, contextUsage)
-    advice.strategy_selection_duration_ms = routed.elapsedMs
-  }
-  if (selection) advice.strategy_selection = selection
+  if (advice.parse_failed) advice.strategy_selection = reportedTurnStrategies(params.strategies, undefined)
   if (effectiveTier) advice.adaptive_tier = effectiveTier
   if (contextUsage) {
     advice.context_usage = contextUsage
@@ -2399,6 +2383,7 @@ export function normalizeTurnAdviceFromModelStream(
           return [ACTION_LABEL_ZH[s.action_code] || s.action_code, ...details].join(' ')
         }).join('；') : turnSummary,
     prepared_plan: buildPreparedPlan(params, parsed.rolling_plan, finalOrdered, shouldDeferEndTurn),
+    strategy_selection: reportedTurnStrategies(params.strategies, parsed.strategy_ids),
     monitored_domains:parseMonitored(parsed.monitored_domains),
     commitments:parseCommitments(parsed.commitments,inspect.turn),
     plan_updates:parsePlanUpdates(parsed.plan_updates,inspect.turn),

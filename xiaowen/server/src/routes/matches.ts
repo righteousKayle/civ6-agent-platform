@@ -563,7 +563,7 @@ export async function handleMatchesRoutes(
       sendError(res, 404, '未找到对局')
       return true
     }
-    const status = await startAgentLoop(matchId)
+    const status = await startAgentLoop(matchId, '', true)
     sendJson(res, 202, { agent_status: status })
     return true
   }
@@ -740,14 +740,20 @@ export async function handleMatchesRoutes(
       }
 
       let matchedStrategies: Array<{ id: string; title: string }> = []
+      let foundStrategyReport = false
       let matchedLessons: Array<{ id: string; title: string; category?: string; status?: string; applied?: boolean }> = []
       for (let i = chain.length - 1; i >= 0; i--) {
         const s = chain[i]
         const p = (s.payload || {}) as Record<string, unknown>
-        if (matchedStrategies.length === 0 && s.tool_name === 'select_turn_strategies') {
+        if (!foundStrategyReport && s.role === 'decision' && Array.isArray(p.matched_strategies)) {
+          matchedStrategies = p.matched_strategies as typeof matchedStrategies
+          foundStrategyReport = true
+        }
+        if (!foundStrategyReport && s.tool_name === 'select_turn_strategies') {
           const ids = Array.isArray(p.ids) ? p.ids.map(String) : []
           const titles = Array.isArray(p.titles) ? p.titles.map(String) : []
           matchedStrategies = ids.map((id, idx) => ({ id, title: titles[idx] || id }))
+          foundStrategyReport = true
         }
         if (matchedLessons.length === 0 && s.tool_name === 'review_turn_memory') {
           const appliedIds = new Set(Array.isArray(p.appliedLessons) ? p.appliedLessons.map(String) : [])
@@ -765,7 +771,7 @@ export async function handleMatchesRoutes(
               }
             })
         }
-        if (matchedStrategies.length > 0 && matchedLessons.length > 0) break
+        if (foundStrategyReport && matchedLessons.length > 0) break
       }
 
       chain.push({
@@ -814,7 +820,7 @@ export async function handleMatchesRoutes(
       [matchId, turnNumber, JSON.stringify(chain)]
     )
 
-    const agentStatus = await startAgentLoop(matchId, message)
+    const agentStatus = await startAgentLoop(matchId, message, true)
     sendJson(res, 202, { mode: 'rethink', turn: updatedTurn, agent_status: agentStatus })
     return true
   }
@@ -1306,6 +1312,11 @@ export async function handleMatchesRoutes(
   const TURN_AGENT_METRICS_SQL = `
     CASE WHEN jsonb_typeof(thinking_chain_json) = 'array' THEN
       COALESCE(
+        (SELECT jsonb_array_length(el->'payload'->'providedStrategies')
+         FROM jsonb_array_elements(thinking_chain_json) WITH ORDINALITY AS t(el, ord)
+         WHERE el->>'tool_name' = 'review_turn_memory'
+           AND jsonb_typeof(el->'payload'->'providedStrategies') = 'array'
+         ORDER BY ord DESC LIMIT 1),
         (SELECT jsonb_array_length(el->'payload'->'strategies')
          FROM jsonb_array_elements(thinking_chain_json) WITH ORDINALITY AS t(el, ord)
          WHERE el->>'tool_name' = 'review_turn_memory'

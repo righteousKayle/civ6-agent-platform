@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 
 import type { LiveInspectResult, LiveMapSnapshot, LiveMapTile } from '../bridge/mcpClient.js'
 import { buildSpatialBase, checkUnitPath, getUnconditionalMoveBlockReason } from '../domain/spatialBase.js'
-import { executeSpatialToolCall, SPATIAL_TOOL_DEFINITIONS } from '../domain/spatialTools.js'
+import { executeSpatialToolCall, runCompletionWithSpatialTools, SPATIAL_TOOL_DEFINITIONS } from '../domain/spatialTools.js'
 import {
   invokeLocalModelForQuestion,
   invokeLocalModelForTurn,
@@ -326,7 +326,6 @@ test('invokeLocalModelForQuestion reuses spatial tools when rawMap is provided',
 })
 
 test('runCompletionWithSpatialTools strips tools and appends finalNudge once maxToolRounds is reached', async () => {
-  const { runCompletionWithSpatialTools } = await import('../domain/spatialTools.js')
   const rawMap = makeMap([
     { x: 10, y: 10, v: 2, t: 'g' },
     { x: 11, y: 10, v: 2, t: 'g' },
@@ -341,7 +340,7 @@ test('runCompletionWithSpatialTools strips tools and appends finalNudge once max
         return {
           content: '',
           reasoning: '',
-          tool_calls: [{ id: `c_${round}`, type: 'function', function: { name: 'check_tile_distance', arguments: '{"from_x":10,"from_y":10,"to_x":11,"to_y":10}' } }],
+          tool_calls: [{ id: `c_${round}`, type: 'function', function: { name: 'check_tile_distance', arguments: JSON.stringify({ from_x: 10, from_y: 10, to_x: 10 + round, to_y: 10 }) } }],
           elapsed_ms: 10,
           finish_reason: 'tool_calls',
         }
@@ -362,8 +361,110 @@ test('runCompletionWithSpatialTools strips tools and appends finalNudge once max
     maxToolRounds: 2,
   })
   assert.equal(round, 3)
-  assert.deepEqual(seenTools, [5, 5, undefined])
+  assert.deepEqual(seenTools, [SPATIAL_TOOL_DEFINITIONS.length, SPATIAL_TOOL_DEFINITIONS.length, undefined])
   assert.equal(run.records.length, 2)
+})
+
+test('spatial batch combines different queries and stops a duplicate-only follow-up round', async () => {
+  const rawMap = makeMap([
+    { x: 10, y: 10, v: 2, t: 'g' },
+    { x: 11, y: 10, v: 2, t: 'g', fw: true },
+  ])
+  let calls = 0
+  const run = await runCompletionWithSpatialTools({
+    runCompletion: async (req) => {
+      calls++
+      if (calls === 1) {
+        assert.ok(req.tools?.some(t => t.function.name === 'query_spatial_batch'))
+        return {
+          content: '', reasoning: '', elapsed_ms: 10, finish_reason: 'tool_calls',
+          tool_calls: [{
+            id: 'batch', type: 'function', function: {
+              name: 'query_spatial_batch',
+              arguments: JSON.stringify({ queries: [
+                { tool: 'preview_city_site', arguments: { x: 11, y: 10 } },
+                { tool: 'check_tile_distance', arguments: { from_x: 10, from_y: 10, to_x: 11, to_y: 10 } },
+              ] }),
+            },
+          }],
+        }
+      }
+      if (calls === 2) {
+        const batch = req.messages.find(m => m.role === 'tool' && m.tool_call_id === 'batch')
+        assert.ok(batch)
+        const { results } = JSON.parse(batch.content)
+        assert.equal(results[0].result.fresh_water, true)
+        assert.equal(results[1].result.hex_distance, 1)
+        return {
+          content: '', reasoning: '', elapsed_ms: 10, finish_reason: 'tool_calls',
+          tool_calls: [{ id: 'duplicate', type: 'function', function: {
+            name: 'check_tile_distance',
+            arguments: '{"to_y":10,"to_x":11,"from_y":10,"from_x":10}',
+          } }],
+        }
+      }
+      assert.equal(req.tools, undefined)
+      assert.match(req.messages.at(-1)!.content, /未获得新信息/)
+      const duplicate = req.messages.find(m => m.role === 'tool' && m.tool_call_id === 'duplicate')
+      assert.ok(duplicate)
+      assert.equal(JSON.parse(duplicate.content).hex_distance, 1)
+      return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 10, finish_reason: 'stop' }
+    },
+    messages: [{ role: 'user', content: 'test' }],
+    completionArgs: { maxTokens: 1024, callSite: 'turn_advisor' },
+    spatialContext: { rawMap, units: [] },
+  })
+  assert.equal(calls, 3)
+  assert.equal(run.records.length, 3)
+  assert.match(run.records[2].summary, /复用结果/)
+})
+
+test('spatial tools allow corrected parameters but stop repeated parameter errors before exhausting five rounds', async () => {
+  const rawMap = makeMap([
+    { x: 10, y: 10, v: 2, t: 'g' },
+    { x: 11, y: 10, v: 2, t: 'g' },
+  ])
+  for (const corrected of [false, true]) {
+    let calls = 0
+    const run = await runCompletionWithSpatialTools({
+      runCompletion: async (req) => {
+        calls++
+        if (calls <= 2) {
+          assert.ok(req.tools)
+          if (calls === 2) {
+            const error = req.messages.find(m => m.role === 'tool')
+            assert.ok(error)
+            assert.ok(JSON.parse(error.content).example_arguments)
+          }
+          const args = calls === 1
+            ? { from: [10, 10], to: [11, 10] }
+            : { from_x: 10, from_y: 10, to_x: 11, to_y: corrected ? 10 : true }
+          return {
+            content: '', reasoning: '', elapsed_ms: 10, finish_reason: 'tool_calls',
+            tool_calls: [{ id: `c_${calls}`, type: 'function', function: {
+              name: 'check_tile_distance', arguments: JSON.stringify(args),
+            } }],
+          }
+        }
+        const second = req.messages.find(m => m.role === 'tool' && m.tool_call_id === 'c_2')
+        assert.ok(second)
+        if (corrected) {
+          assert.ok(req.tools)
+          assert.equal(JSON.parse(second.content).hex_distance, 1)
+        } else {
+          assert.equal(req.tools, undefined)
+          assert.match(req.messages.at(-1)!.content, /未获得新信息/)
+          assert.match(JSON.parse(second.content).error, /参数无效/)
+        }
+        return { content: '{"steps":[]}', reasoning: '', elapsed_ms: 10, finish_reason: 'stop' }
+      },
+      messages: [{ role: 'user', content: 'test' }],
+      completionArgs: { maxTokens: 1024, callSite: 'turn_advisor' },
+      spatialContext: { rawMap, units: [] },
+    })
+    assert.equal(calls, 3)
+    assert.equal(run.records.length, 2)
+  }
 })
 
 test('invokeLocalModelForTurn runs general spatial tool calls and feeds results back into final decision', async () => {
