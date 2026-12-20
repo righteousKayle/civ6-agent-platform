@@ -143,13 +143,14 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - needs_research=true 时输出 research，parameters={"item":"TECH_..."}；
    - needs_civic=true 时输出 civic，parameters={"item":"CIVIC_..."}；
    - needs_production=true 或需要切换城市生产队列（包括抢建世界奇观、拍专业区域、或临时切换回已放置未完成的奇观/区域再切回原项目）时输出 set_production：
-     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项）；
+     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项；注意 available_production 仅列可切换项，故意不包含城市当前正在建造的项目，看到当前项目不在列表中属正常现象，非数据不一致）；
      * 新拍世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
      * 恢复已拍下但暂停施工的奇观或专业区域：从 resumable_sites（或 active_wonder_sites / active_district_sites）挑选对应城市的 item 及真实坐标，parameters={"city_id":数字,"item":"...","x":真实x,"y":真实y}；
    - 需要紧急补兵、扩张、改良地块、发展宗教或尽快获得建筑收益时，比较即时购买与排队生产。可对 purchase_options 中该城市的候选输出 purchase_item，parameters={"city_id":数字,"item":"...","currency":"gold|faith"}，按候选填写实际币种。分别核算金币和信仰余额，考虑升级、伟人赞助等开支和玩家的储备要求。正在生产的城市也可购买。跳过 blocked_actions_this_turn 中已拒绝的城市、物品和币种组合。
    - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
    - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
-   - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）。
+   - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）；religion.can_found_religion=true 时可输出 found_religion（item 来自 religion.available_religions）与 add_belief（item 来自 religion.available_beliefs）；有宗教单位传教目标时依据 religion.spread_targets 输出 spread_religion（{"unit_id":单位ID,"x":目标x,"y":目标y}）。
+   - 有空闲间谍（spy_tasks 非空）时可输出 spy_mission（{"unit_id":单位ID,"item":"UNITOPERATION_SPY_...","x":当前x,"y":当前y}）或 spy_travel（{"unit_id":单位ID,"x":目标x,"y":目标y}）；世界议会投票开启（world_congress.voting_open=true）时依据 world_congress.resolutions 与 favor 输出 congress_vote 与 congress_submit。
    - 和平发育期务必核对 decision_hints 中的 pantheon_window（缺信仰抢万神殿时及时插神王卡）、district_opportunities（尽早拍下学院/圣地/商业中心/港口/市政广场锁造价，比较净粮、住房余量、下一人口槽、宜居供需和核心区域完工时间；住房或粮食受限时使用 production_options、purchase_options 的实际成本与 city_health，比较先补粮仓/水磨、先锁区域再切换及购买，估算未来 5/15/30 回合的完工与下一人口槽；缺测不要臆测）、unused_trade_routes（有空商路槽优先补商人）与 pacing_gaps。
 5. 主要文明外交与交易（依据 diplomacy_details 与 extra_luxuries）：
    - 可输出 open_diplomacy，parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}（interaction 必须来自该文明的 available_actions）；
@@ -619,7 +620,13 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     tech_count:inspect.tech_count ?? null,
     civic_count:inspect.civic_count ?? null,
     cities: params.cities,
+    city_buildings: inspect.city_buildings || {},
     economy: inspect.economy || null,
+    military_strength: inspect.military_strength ?? null,
+    combat_observed: inspect.combat_observed !== false,
+    ...(inspect.combat_observed === false && inspect.combat_error
+      ? { combat_error: inspect.combat_error }
+      : {}),
     strategic_resources: inspect.strategic_resources || {},
     extra_luxuries: inspect.extra_luxuries || {},
     city_states: metCityStates,
@@ -629,6 +636,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     great_people: (inspect.great_people || []).filter((g) => g.can_recruit || g.can_patronize_gold || g.can_patronize_faith),
     dedications: inspect.dedications || null,
     religion: inspect.religion || null,
+    ...(inspect.spy_tasks?.length ? { spy_tasks: inspect.spy_tasks } : {}),
+    ...(inspect.world_congress ? { world_congress: inspect.world_congress } : {}),
     trade: inspect.trade || null,
     visible_hostiles: inspect.visible_hostiles || [],
     ...(params.userInstruction ? { user_instruction: params.userInstruction } : {}),

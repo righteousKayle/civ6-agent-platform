@@ -167,7 +167,7 @@ export interface LiveInspectResult {
       item: string
       kind: 'WONDER' | 'DISTRICT' | string
       turns: number
-      valid_tiles: Array<{ x: number; y: number }>
+      valid_tiles: Array<{ x: number; y: number; adjacency?: number }>
     }>
   }>
   city_districts?: Record<string, string[]>
@@ -220,7 +220,30 @@ export interface LiveInspectResult {
   religion?: {
     can_choose_pantheon: boolean
     available_pantheons: string[]
+    can_found_religion?: boolean
+    available_religions?: string[]
     available_beliefs?: string[]
+    spread_targets?: Array<{
+      unit_id: number
+      x: number
+      y: number
+      city_id: number
+      owner: number
+      name: string
+      charges: number
+    }>
+  }
+  spy_tasks?: Array<{
+    unit_id: number
+    x: number
+    y: number
+    missions: string[]
+    travel_targets: Array<{ city_id: number; x: number; y: number; owner: number; name: string }>
+  }>
+  world_congress?: {
+    voting_open: boolean
+    favor: number
+    resolutions: Array<{ hash: number; type: string; name: string; options: number }>
   }
   unit_upgrades?: Array<{ unit_id: number; to_type: string; gold_cost: number }>
   unit_experience?: Record<string, { xp?: number; next_level_xp?: number; level?: number }>

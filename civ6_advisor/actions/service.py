@@ -248,8 +248,14 @@ class ActionService:
                             tiles = []
                             for pair in filter(None, ip[3].split("/")):
                                 xy = pair.split("_")
-                                if len(xy) == 2:
-                                    tiles.append({"x": int(xy[0]), "y": int(xy[1])})
+                                if len(xy) >= 2:
+                                    tile = {"x": int(xy[0]), "y": int(xy[1])}
+                                    if len(xy) >= 3 and xy[2]:
+                                        try:
+                                            tile["adjacency"] = float(xy[2])
+                                        except ValueError:
+                                            pass
+                                    tiles.append(tile)
                             if tiles:
                                 items.append({
                                     "item": ip[0],
@@ -631,6 +637,78 @@ class ActionService:
                 ctx = parse_measurements(fields, ("current_era", "climate_level", "war_weariness"))
                 if ctx:
                     result["strategic_context"] = ctx
+        if len(extra) >= 34 and extra[33]:
+            r_ext = extra[33].split("~")
+            if len(r_ext) >= 4:
+                rel_obj = result.setdefault("religion", {
+                    "can_choose_pantheon": False,
+                    "available_pantheons": [],
+                })
+                rel_obj["can_found_religion"] = r_ext[0] == "1"
+                avail_rels = [x for x in r_ext[1].split("/") if x]
+                if avail_rels:
+                    rel_obj["available_religions"] = avail_rels
+                avail_beliefs = [x for x in r_ext[2].split("/") if x]
+                if avail_beliefs:
+                    rel_obj["available_beliefs"] = avail_beliefs
+                spread_targets = []
+                for s_raw in filter(None, r_ext[3].split("/")):
+                    sp = s_raw.split("_")
+                    if len(sp) >= 7:
+                        spread_targets.append({
+                            "unit_id": int(sp[0]),
+                            "x": int(sp[1]),
+                            "y": int(sp[2]),
+                            "city_id": int(sp[3]),
+                            "owner": int(sp[4]),
+                            "name": sp[5],
+                            "charges": int(sp[6]),
+                        })
+                if spread_targets:
+                    rel_obj["spread_targets"] = spread_targets
+        if len(extra) >= 35 and extra[34]:
+            spy_tasks = []
+            for row in filter(None, extra[34].split(";")):
+                sp = row.split(",", 4)
+                if len(sp) >= 5:
+                    travel = []
+                    for t_raw in filter(None, sp[4].split("/")):
+                        tp = t_raw.split("_")
+                        if len(tp) >= 5:
+                            travel.append({
+                                "city_id": int(tp[0]),
+                                "x": int(tp[1]),
+                                "y": int(tp[2]),
+                                "owner": int(tp[3]),
+                                "name": tp[4],
+                            })
+                    spy_tasks.append({
+                        "unit_id": int(sp[0]),
+                        "x": int(sp[1]),
+                        "y": int(sp[2]),
+                        "missions": [x for x in sp[3].split("/") if x],
+                        "travel_targets": travel,
+                    })
+            if spy_tasks:
+                result["spy_tasks"] = spy_tasks
+        if len(extra) >= 36 and extra[35]:
+            wc = extra[35].split("~", 2)
+            if len(wc) >= 3:
+                resolutions = []
+                for r_raw in filter(None, wc[2].split(";")):
+                    rp = r_raw.split(",")
+                    if len(rp) >= 4:
+                        resolutions.append({
+                            "hash": int(rp[0]),
+                            "type": rp[1],
+                            "name": rp[2],
+                            "options": int(rp[3]),
+                        })
+                result["world_congress"] = {
+                    "voting_open": wc[0] == "1",
+                    "favor": int(float(wc[1])) if wc[1] else 0,
+                    "resolutions": resolutions,
+                }
         return result
 
     def inspect_map(self, game):

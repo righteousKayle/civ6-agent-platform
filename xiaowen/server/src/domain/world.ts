@@ -107,6 +107,8 @@ export interface WorldState {
   greatPeople?: NonNullable<LiveInspectResult['great_people']>
   dedications?: LiveInspectResult['dedications']
   religion?: LiveInspectResult['religion']
+  spyTasks?: LiveInspectResult['spy_tasks']
+  worldCongress?: LiveInspectResult['world_congress']
   unitUpgrades?: NonNullable<LiveInspectResult['unit_upgrades']>
   unitPromotions?: NonNullable<LiveInspectResult['unit_promotions']>
   trade?: LiveInspectResult['trade']
@@ -339,6 +341,8 @@ export function buildWorldStateFromBridge(
     greatPeople: Array.isArray(inspect.great_people) ? [...inspect.great_people] : [],
     dedications: inspect.dedications,
     religion: inspect.religion,
+    spyTasks: Array.isArray(inspect.spy_tasks) ? [...inspect.spy_tasks] : undefined,
+    worldCongress: inspect.world_congress,
     unitUpgrades: Array.isArray(inspect.unit_upgrades) ? [...inspect.unit_upgrades] : [],
     unitPromotions: Array.isArray(inspect.unit_promotions) ? [...inspect.unit_promotions] : [],
     trade: inspect.trade,
@@ -490,6 +494,8 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     great_people: w.greatPeople,
     dedications: w.dedications,
     religion: w.religion,
+    spy_tasks: w.spyTasks,
+    world_congress: w.worldCongress,
     unit_upgrades: w.unitUpgrades,
     unit_promotions: w.unitPromotions,
     trade: w.trade,

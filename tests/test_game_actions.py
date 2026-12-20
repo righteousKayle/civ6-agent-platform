@@ -310,6 +310,42 @@ while header := sys.stdin.buffer.read(8):
             },
         ])
 
+    def test_inspect_parses_adjacency_religion_spy_and_congress(self):
+        core = [
+            "true", "ENDTURN_BLOCKING_WORLD_CONGRESS", "true", "false", "", "CIVIC_CODE_OF_LAWS",
+            "TECH_POTTERY", "CIVIC_CODE_OF_LAWS",
+            "65536,UNIT_SPY,21,20,2,0,-1", "", "-,-", "", "65536", "", "", "skip_unit",
+            "observed", "", "",
+        ]
+        extra = [""] * 36
+        extra[6] = "65536,DISTRICT_CAMPUS:DISTRICT:6:37_15_4/36_16_2"
+        extra[15] = "0"
+        extra[33] = "1~RELIGION_CONFUCIANISM/RELIGION_BUDDHISM~BELIEF_CHORAL_MUSIC/BELIEF_WORK_ETHIC~458752_21_20_65536_1_雅典_3"
+        extra[34] = "65536,21,20,UNITOPERATION_SPY_SIPHON_FUNDS/UNITOPERATION_SPY_GAIN_SOURCES,131073_33_17_0_胶东"
+        extra[35] = "1~120~123456,WC_RES_TRADE_TREATY,贸易协定,2"
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        self.assertEqual(inspected["placement_candidates"][0]["items"][0]["valid_tiles"], [
+            {"x": 37, "y": 15, "adjacency": 4.0},
+            {"x": 36, "y": 16, "adjacency": 2.0},
+        ])
+        self.assertTrue(inspected["religion"]["can_found_religion"])
+        self.assertEqual(inspected["religion"]["available_religions"], ["RELIGION_CONFUCIANISM", "RELIGION_BUDDHISM"])
+        self.assertEqual(inspected["religion"]["available_beliefs"], ["BELIEF_CHORAL_MUSIC", "BELIEF_WORK_ETHIC"])
+        self.assertEqual(inspected["religion"]["spread_targets"][0], {
+            "unit_id": 458752, "x": 21, "y": 20, "city_id": 65536, "owner": 1, "name": "雅典", "charges": 3,
+        })
+        self.assertEqual(inspected["spy_tasks"][0]["missions"], [
+            "UNITOPERATION_SPY_SIPHON_FUNDS", "UNITOPERATION_SPY_GAIN_SOURCES",
+        ])
+        self.assertEqual(inspected["spy_tasks"][0]["travel_targets"][0]["name"], "胶东")
+        self.assertEqual(inspected["world_congress"], {
+            "voting_open": True,
+            "favor": 120,
+            "resolutions": [{"hash": 123456, "type": "WC_RES_TRADE_TREATY", "name": "贸易协定", "options": 2}],
+        })
+
     def test_inspect_parses_match_meta_and_game_modes(self):
         core = [
             "true", "ENDTURN_BLOCKING_UNITS", "true", "false", "", "CIVIC_CODE_OF_LAWS",

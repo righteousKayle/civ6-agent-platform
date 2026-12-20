@@ -665,7 +665,7 @@ local function inspect()
             end)
 
             local targetStrs = {}
-            for i = 1, math.min(#ranked, 6) do
+            for i = 1, #ranked do
                 local t = ranked[i]
                 table.insert(targetStrs, table.concat({
                     t.x, t.y, t.imp, t.resType, t.resName, t.terrain, t.feature, t.dist, t.priority
@@ -780,52 +780,83 @@ local function inspect()
         end
 
         if not buildOp then return end
+        local districtPrimaryYield = {
+            DISTRICT_CAMPUS = "YIELD_SCIENCE",
+            DISTRICT_HOLY_SITE = "YIELD_FAITH",
+            DISTRICT_COMMERCIAL_HUB = "YIELD_GOLD",
+            DISTRICT_HARBOR = "YIELD_GOLD",
+            DISTRICT_THEATER = "YIELD_CULTURE",
+            DISTRICT_INDUSTRIAL_ZONE = "YIELD_PRODUCTION",
+        }
         for _, city in player:GetCities():Members() do
             local queue = city:GetBuildQueue()
-            local curHash = queue and queue:GetCurrentProductionTypeHash() or 0
-            if curHash == 0 or cityCount <= 6 then
-                local ownedTiles = ownedEmptyByCity[city:GetID()] or {}
-                local cityItems = {}
-                local function scanRows(rows, kind, paramKey, codeField, limit)
-                    local added = 0
-                    for _, row in ipairs(rows) do
-                        if added >= limit then break end
-                        local skipPlaced = (kind == "WONDER" and placedWonderTypes[row[codeField]])
-                        if not skipPlaced then
-                            local okCan, canProd = pcall(queue.CanProduce, queue, row.Hash, true)
-                            if okCan and canProd then
+            local cx, cy = city:GetX(), city:GetY()
+            local ownedTiles = ownedEmptyByCity[city:GetID()] or {}
+            local cityItems = {}
+            local function scanRows(rows, kind, paramKey, codeField)
+                for _, row in ipairs(rows) do
+                    local skipPlaced = (kind == "WONDER" and placedWonderTypes[row[codeField]])
+                    if not skipPlaced then
+                        local okCan, canProd = pcall(queue.CanProduce, queue, row.Hash, true)
+                        if okCan and canProd then
+                            local validTiles = {}
+                            local yType = (kind == "DISTRICT") and districtPrimaryYield[row[codeField]] or nil
+                            local yRow = (yType and GameInfo.Yields) and GameInfo.Yields[yType] or nil
+                            for _, tile in ipairs(ownedTiles) do
+                                local params = {
+                                    [paramKey] = row.Hash,
+                                    [CityOperationTypes.PARAM_X] = tile.x,
+                                    [CityOperationTypes.PARAM_Y] = tile.y,
+                                }
+                                local okOp, allowed = pcall(CityManager.CanStartOperation, city, buildOp, params, true)
+                                if okOp and allowed then
+                                    local adj = nil
+                                    if kind == "DISTRICT" and yRow and yRow.Index ~= nil and Map and Map.GetPlot then
+                                        local plot = Map.GetPlot(tile.x, tile.y)
+                                        if plot and plot.GetAdjacencyYield then
+                                            local okAdj, val = pcall(plot.GetAdjacencyYield, plot, me, row.Index, yRow.Index)
+                                            if okAdj and type(val) == "number" and val == val then
+                                                adj = math.floor(val * 10 + 0.5) / 10
+                                            end
+                                        end
+                                    end
+                                    local dist = (Map and Map.GetPlotDistance) and safeNum(Map.GetPlotDistance, cx, cy, tile.x, tile.y) or 0
+                                    table.insert(validTiles, {x = tile.x, y = tile.y, adj = adj, dist = dist})
+                                end
+                            end
+                            if #validTiles > 0 then
+                                table.sort(validTiles, function(a, b)
+                                    local aa = a.adj or -999
+                                    local ba = b.adj or -999
+                                    if aa ~= ba then return aa > ba end
+                                    if a.dist ~= b.dist then return a.dist < b.dist end
+                                    if a.x ~= b.x then return a.x < b.x end
+                                    return a.y < b.y
+                                end)
                                 local validCoords = {}
-                                for _, tile in ipairs(ownedTiles) do
-                                    local params = {
-                                        [paramKey] = row.Hash,
-                                        [CityOperationTypes.PARAM_X] = tile.x,
-                                        [CityOperationTypes.PARAM_Y] = tile.y,
-                                    }
-                                    local okOp, allowed = pcall(CityManager.CanStartOperation, city, buildOp, params, true)
-                                    if okOp and allowed then
-                                        table.insert(validCoords, tile.x .. "_" .. tile.y)
-                                        if #validCoords >= 3 then break end
+                                for _, vt in ipairs(validTiles) do
+                                    if vt.adj ~= nil then
+                                        table.insert(validCoords, vt.x .. "_" .. vt.y .. "_" .. tostring(vt.adj))
+                                    else
+                                        table.insert(validCoords, vt.x .. "_" .. vt.y)
                                     end
                                 end
-                                if #validCoords > 0 then
-                                    local okT, turns = pcall(queue.GetTurnsLeft, queue, row[codeField])
-                                    local tNum = (okT and type(turns) == "number" and turns >= 0) and math.floor(turns) or 0
-                                    table.insert(cityItems, table.concat({
-                                        row[codeField], kind, tNum, table.concat(validCoords, "/")
-                                    }, ":"))
-                                    added = added + 1
-                                end
+                                local okT, turns = pcall(queue.GetTurnsLeft, queue, row[codeField])
+                                local tNum = (okT and type(turns) == "number" and turns >= 0) and math.floor(turns) or 0
+                                table.insert(cityItems, table.concat({
+                                    row[codeField], kind, tNum, table.concat(validCoords, "/")
+                                }, ":"))
                             end
                         end
                     end
                 end
+            end
 
-                scanRows(districtRows, "DISTRICT", CityOperationTypes.PARAM_DISTRICT_TYPE, "DistrictType", 8)
-                scanRows(wonderRows, "WONDER", CityOperationTypes.PARAM_BUILDING_TYPE, "BuildingType", 8)
+            scanRows(districtRows, "DISTRICT", CityOperationTypes.PARAM_DISTRICT_TYPE, "DistrictType")
+            scanRows(wonderRows, "WONDER", CityOperationTypes.PARAM_BUILDING_TYPE, "BuildingType")
 
-                if #cityItems > 0 then
-                    table.insert(placementCandidatesList, tostring(city:GetID()) .. "," .. table.concat(cityItems, ","))
-                end
+            if #cityItems > 0 then
+                table.insert(placementCandidatesList, tostring(city:GetID()) .. "," .. table.concat(cityItems, ","))
             end
         end
     end)
@@ -979,6 +1010,17 @@ local function inspect()
                     local stateType = getDiploStateType(oid, other)
                     local isFriend = (stateType == "DIPLO_STATE_DECLARED_FRIEND" or stateType == "DIPLO_STATE_ALLIED")
                     local isDenounced = (stateType == "DIPLO_STATE_DENOUNCED")
+                    if not isDenounced and dip.HasDenounced then
+                        local okDn, dn = pcall(dip.HasDenounced, dip, oid)
+                        isDenounced = okDn and dn == true
+                    end
+                    if not isDenounced and other.GetDiplomacy then
+                        local oDip = other:GetDiplomacy()
+                        if oDip and oDip.HasDenounced then
+                            local okDn2, dn2 = pcall(oDip.HasDenounced, oDip, me)
+                            if okDn2 and dn2 == true then isDenounced = true end
+                        end
+                    end
                     if not isFriend and dip.HasDeclaredFriendship then
                         local okF, f = pcall(dip.HasDeclaredFriendship, dip, oid)
                         isFriend = okF and f == true
@@ -1008,20 +1050,40 @@ local function inspect()
                         canPeace = okP and p == true
                     end
                     local availActs = {}
+                    local canDelegApi = true
+                    if dip.CanSendDelegationTo then
+                        local okCD, cd = pcall(dip.CanSendDelegationTo, dip, oid)
+                        if okCD and type(cd) == "boolean" then canDelegApi = cd end
+                    end
+                    local canFriendApi = true
+                    if dip.CanDeclareFriendship then
+                        local okCF, cf = pcall(dip.CanDeclareFriendship, dip, oid)
+                        if okCF and type(cf) == "boolean" then canFriendApi = cf end
+                    end
+                    local canEmbApi = true
+                    if dip.CanSendResidentEmbassy then
+                        local okCE, ce = pcall(dip.CanSendResidentEmbassy, dip, oid)
+                        if okCE and type(ce) == "boolean" then canEmbApi = ce end
+                    end
+                    local canDenounceApi = true
+                    if dip.CanDenounce then
+                        local okCDn, cdn = pcall(dip.CanDenounce, dip, oid)
+                        if okCDn and type(cdn) == "boolean" then canDenounceApi = cdn end
+                    end
                     if atWar then
                         if canPeace then table.insert(availActs, "MAKE_PEACE") end
                     else
-                        if not hasDeleg and not hasEmb and not isDenounced and ownGold >= 25 then
+                        if not hasDeleg and not hasEmb and not isDenounced and ownGold >= 25 and canDelegApi then
                             table.insert(availActs, "DIPLOMATIC_DELEGATION")
                         end
-                        if not isFriend and not isDenounced then
+                        if not isFriend and not isDenounced and canFriendApi then
                             table.insert(availActs, "DECLARE_FRIEND")
                         end
-                        if not hasEmb and not isDenounced and hasEmbassyCivic and ownGold >= 50 then
+                        if not hasEmb and not isDenounced and hasEmbassyCivic and ownGold >= 50 and canEmbApi then
                             table.insert(availActs, "RESIDENT_EMBASSY")
                         end
                         table.insert(availActs, "MAKE_DEAL")
-                        if not isFriend and not isDenounced then
+                        if not isFriend and not isDenounced and canDenounceApi then
                             table.insert(availActs, "DENOUNCE")
                         end
                         if canWar and not isFriend then
@@ -1244,7 +1306,6 @@ local function inspect()
                 for row in GameInfo.Beliefs() do
                     if row.BeliefClassType == "BELIEF_CLASS_PANTHEON" and not taken[row.Index] then
                         table.insert(availPantheons, row.BeliefType)
-                        if #availPantheons >= 15 then break end
                     end
                 end
             end
@@ -1538,7 +1599,7 @@ local function inspect()
                     end
                 end
                 table.sort(sites, function(a,b) if a.score ~= b.score then return a.score > b.score end if a.x ~= b.x then return a.x < b.x end return a.y < b.y end)
-                for i = 1, math.min(8, #sites) do
+                for i = 1, #sites do
                     local s = sites[i]
                     table.insert(settlerSites, table.concat({unit:GetID(), s.x, s.y, s.distance, s.score, tostring(s.water)}, ","))
                 end
@@ -1939,6 +2000,197 @@ local function inspect()
         end
     end)
     local purchaseObserved, purchases, cityBuildings = pcall(inspectPurchases, player)
+
+    -- Extra[33]: Religion founding, beliefs, and spread_religion targets
+    local religionExtrasStr = ""
+    pcall(function()
+        local rel = player.GetReligion and player:GetReligion() or nil
+        local gRel = Game.GetReligion and Game.GetReligion() or nil
+        local canFoundRel = false
+        if blocking == "ENDTURN_BLOCKING_FOUND_RELIGION" then canFoundRel = true end
+        if not canFoundRel and rel and rel.CanCreateReligion then
+            local okCF, cf = pcall(rel.CanCreateReligion, rel)
+            if okCF and cf == true then canFoundRel = true end
+        end
+        local availRels = {}
+        if canFoundRel and GameInfo.Religions then
+            local takenRels = {}
+            if gRel and gRel.GetReligions then
+                local okGR, list = pcall(gRel.GetReligions, gRel)
+                if okGR and type(list) == "table" then
+                    for _, rInfo in ipairs(list) do
+                        if rInfo and rInfo.Religion ~= nil then takenRels[rInfo.Religion] = true end
+                    end
+                end
+            end
+            for row in GameInfo.Religions() do
+                if row.ReligionType ~= "RELIGION_PANTHEON" and not takenRels[row.Index] then
+                    table.insert(availRels, row.ReligionType)
+                end
+            end
+        end
+        local canAddBelief = (blocking == "ENDTURN_BLOCKING_ADD_BELIEF") or canFoundRel
+        local availBeliefs = {}
+        if canAddBelief and GameInfo.Beliefs then
+            local takenB = {}
+            if gRel and gRel.GetReligions then
+                local okGR, list = pcall(gRel.GetReligions, gRel)
+                if okGR and type(list) == "table" then
+                    for _, rInfo in ipairs(list) do
+                        if rInfo and type(rInfo.Beliefs) == "table" then
+                            for _, bIdx in ipairs(rInfo.Beliefs) do takenB[bIdx] = true end
+                        end
+                    end
+                end
+            end
+            for row in GameInfo.Beliefs() do
+                if row.BeliefClassType ~= "BELIEF_CLASS_PANTHEON" and not takenB[row.Index] then
+                    table.insert(availBeliefs, row.BeliefType)
+                end
+            end
+        end
+        local spreadTargets = {}
+        local spreadOp = UnitOperationTypes and UnitOperationTypes.SPREAD_RELIGION or nil
+        if not spreadOp and GameInfo.UnitOperations then
+            local opRow = GameInfo.UnitOperations["UNITOPERATION_SPREAD_RELIGION"]
+            spreadOp = opRow and opRow.Hash or nil
+        end
+        if spreadOp and UnitManager and UnitManager.CanStartOperation and Players then
+            local dip = player:GetDiplomacy()
+            for _, u in player:GetUnits():Members() do
+                local charges = safeNum(u.GetSpreadCharges, u)
+                if charges > 0 and u:GetMovesRemaining() > 0 then
+                    local uid = u:GetID()
+                    for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                        local other = Players[oid]
+                        if other and other:IsAlive() and (oid == me or (dip and dip:HasMet(oid))) then
+                            for _, c in other:GetCities():Members() do
+                                local cx, cy = c:GetX(), c:GetY()
+                                local params = {
+                                    [UnitOperationTypes.PARAM_X0] = cx,
+                                    [UnitOperationTypes.PARAM_Y0] = cy,
+                                }
+                                local okSp, canSp = pcall(UnitManager.CanStartOperation, u, spreadOp, nil, params)
+                                if not (okSp and type(canSp) == "boolean") then
+                                    okSp, canSp = pcall(UnitManager.CanStartOperation, u, spreadOp, nil, {
+                                        [UnitOperationTypes.PARAM_X] = cx,
+                                        [UnitOperationTypes.PARAM_Y] = cy,
+                                    })
+                                end
+                                if okSp and canSp == true then
+                                    local cname = c.GetName and (cleanStr(c:GetName()):gsub("[/:~_|;,&=]", " "):gsub("%s+", " ")) or ""
+                                    table.insert(spreadTargets, table.concat({
+                                        uid, cx, cy, c:GetID(), oid, cname, math.floor(charges)
+                                    }, "_"))
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if canFoundRel or #availRels > 0 or #availBeliefs > 0 or #spreadTargets > 0 then
+            religionExtrasStr = table.concat({
+                canFoundRel and "1" or "0",
+                table.concat(availRels, "/"),
+                table.concat(availBeliefs, "/"),
+                table.concat(spreadTargets, "/"),
+            }, "~")
+        end
+    end)
+
+    -- Extra[34]: Spy missions & travel targets
+    local spyTasksList = {}
+    pcall(function()
+        local travelOp = UnitOperationTypes and UnitOperationTypes.SPY_TRAVEL or nil
+        if not travelOp and GameInfo.UnitOperations then
+            local row = GameInfo.UnitOperations["UNITOPERATION_SPY_TRAVEL"]
+            travelOp = row and row.Hash or nil
+        end
+        local spyMissionRows = {}
+        if GameInfo.UnitOperations then
+            for row in GameInfo.UnitOperations() do
+                if row.OperationType and row.OperationType:match("^UNITOPERATION_SPY_") and row.OperationType ~= "UNITOPERATION_SPY_TRAVEL" then
+                    table.insert(spyMissionRows, row)
+                end
+            end
+        end
+        local dip = player:GetDiplomacy()
+        for _, u in player:GetUnits():Members() do
+            local uRow = GameInfo.Units and GameInfo.Units[u:GetType()] or nil
+            if uRow and uRow.UnitType == "UNIT_SPY" and u:GetMovesRemaining() > 0 then
+                local ux, uy = u:GetX(), u:GetY()
+                local missions = {}
+                for _, mRow in ipairs(spyMissionRows) do
+                    local okM, canM = pcall(UnitManager.CanStartOperation, u, mRow.Hash, nil, {
+                        [UnitOperationTypes.PARAM_X0] = ux,
+                        [UnitOperationTypes.PARAM_Y0] = uy,
+                    })
+                    if okM and canM == true then
+                        table.insert(missions, mRow.OperationType)
+                    end
+                end
+                local travelTargets = {}
+                if travelOp and Players then
+                    for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                        local other = Players[oid]
+                        if other and other:IsAlive() and (oid == me or (dip and dip:HasMet(oid))) then
+                            for _, c in other:GetCities():Members() do
+                                local cx, cy = c:GetX(), c:GetY()
+                                if not (cx == ux and cy == uy) then
+                                    local okT, canT = pcall(UnitManager.CanStartOperation, u, travelOp, nil, {
+                                        [UnitOperationTypes.PARAM_X0] = cx,
+                                        [UnitOperationTypes.PARAM_Y0] = cy,
+                                    })
+                                    if okT and canT == true then
+                                        local cname = c.GetName and (cleanStr(c:GetName()):gsub("[/:~_|;,&=]", " "):gsub("%s+", " ")) or ""
+                                        table.insert(travelTargets, table.concat({c:GetID(), cx, cy, oid, cname}, "_"))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                table.insert(spyTasksList, table.concat({
+                    u:GetID(), ux, uy, table.concat(missions, "/"), table.concat(travelTargets, "/")
+                }, ","))
+            end
+        end
+    end)
+
+    -- Extra[35]: World Congress active voting state
+    local congressStr = ""
+    pcall(function()
+        local wc = Game and Game.GetWorldCongress and Game.GetWorldCongress() or nil
+        if not wc then return end
+        local isVoting = (blocking == "ENDTURN_BLOCKING_WORLD_CONGRESS")
+        if not isVoting and wc.IsInSession then
+            local okS, inS = pcall(wc.IsInSession, wc)
+            isVoting = okS and inS == true
+        end
+        if not isVoting then return end
+        local favor = safeNum(player.GetFavor, player)
+        local resRows = {}
+        if wc.GetResolutions then
+            local okR, list = pcall(wc.GetResolutions, wc, me)
+            if okR and type(list) == "table" then
+                for _, item in ipairs(list) do
+                    if type(item) == "table" and item.Hash ~= nil then
+                        local rType = tostring(item.Type or "")
+                        local rName = cleanStr(item.Name or rType):gsub("[~;,]", " ")
+                        local optCount = tonumber(item.Options) or 2
+                        table.insert(resRows, table.concat({tostring(item.Hash), rType, rName, tostring(optCount)}, ","))
+                    end
+                end
+            end
+        end
+        congressStr = table.concat({
+            isVoting and "1" or "0",
+            tostring(math.floor(favor)),
+            table.concat(resRows, ";"),
+        }, "~")
+    end)
+
     return table.concat({"observed", tostring(player:IsTurnActive()), blocking, tostring(UI.CanEndTurn()),
         tostring(finished),
         tech and tech.TechnologyType or "", civic and civic.CivicType or "",
@@ -1961,7 +2213,8 @@ local function inspect()
         purchaseObserved and purchases or "", purchaseObserved and cityBuildings or "",
         table.concat(activeWonderSitesList, ";"), mapInfoStr,
         table.concat(activeDistrictSitesList, ";"), table.concat(victoryRows, ";"), militaryStrength, terminal, techCount, civicCount, table.concat(buildOptionRows, ";"), table.concat(researchDetails, ";"),
-        table.concat(cityStatusRows, ";"), table.concat(strategicCtxParts, ",")}, "|")
+        table.concat(cityStatusRows, ";"), table.concat(strategicCtxParts, ","),
+        religionExtrasStr, table.concat(spyTasksList, ";"), congressStr}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end
