@@ -239,6 +239,49 @@ export function extractPlannedBaseline(
   return undefined
 }
 
+export function resolveEffectivePlannedBaseline(
+  actionCode: string,
+  params: Record<string, unknown>,
+  plannedBaseline: string | null | undefined,
+  priorSteps: Array<Record<string, unknown>>
+): string | undefined {
+  let effective = plannedBaseline != null ? String(plannedBaseline) : undefined
+  if (actionCode !== 'set_production' && actionCode !== 'research' && actionCode !== 'civic') {
+    return effective
+  }
+
+  for (const prev of priorSteps) {
+    if (String(prev.action_code || '') !== actionCode) continue
+    if (String(prev.execution_status || '') !== 'confirmed') continue
+    const prevParams =
+      prev.parameters && typeof prev.parameters === 'object'
+        ? (prev.parameters as Record<string, unknown>)
+        : {}
+    const ev =
+      prev.verification_evidence && typeof prev.verification_evidence === 'object'
+        ? (prev.verification_evidence as Record<string, unknown>)
+        : {}
+
+    if (actionCode === 'set_production') {
+      const cid = String(params.city_id ?? '')
+      if (!cid || String(prevParams.city_id ?? '') !== cid) continue
+      const afterProd = ev.after ?? (prevParams.append ? undefined : prevParams.item)
+      if (typeof afterProd === 'string' && afterProd) {
+        effective = afterProd
+      }
+      continue
+    }
+
+    const afterKey = actionCode === 'research' ? 'after_research' : 'after_civic'
+    const afterItem = ev[afterKey] ?? prevParams.item
+    if (typeof afterItem === 'string' && afterItem) {
+      effective = afterItem
+    }
+  }
+
+  return effective
+}
+
 function detectPreSubmitPlayerOverride(
   actionCode: string,
   params: Record<string, unknown>,

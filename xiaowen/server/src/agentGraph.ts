@@ -43,7 +43,11 @@ import { describeModelRequest, extractJsonObject, mergeTurnContextUsage, notifyM
 import { ADAPTIVE_POLICY_VERSION, DEFAULT_THINKING_INTENSITY, verifiedDeferredBatch } from './agent/planningEffort.js'
 import { frames } from './learning/review.js'
 import { defender } from './learning/policy.js'
-import { executeVerifiedAction, extractPlannedBaseline } from './execution/executor.js'
+import {
+  executeVerifiedAction,
+  extractPlannedBaseline,
+  resolveEffectivePlannedBaseline,
+} from './execution/executor.js'
 
 export type AgentPhase =
   'idle' | 'observing' | 'thinking' | 'waiting_human' | 'executing' | 'paused' | 'finished' | 'error'
@@ -1960,6 +1964,12 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       phaseDetail: `正在预检并执行 T${turnNumber} 第 ${stepOrder + 1}/${pendingIndices.length} 步（${String(step.action_label || actionCode)}）...`,
     })
 
+    const effectivePlannedBaseline = resolveEffectivePlannedBaseline(
+      actionCode,
+      rawParams,
+      step.planned_baseline != null ? String(step.planned_baseline) : undefined,
+      actions.slice(0, idx)
+    )
     const executionStartedAt = Date.now()
     const outcome = await executeVerifiedAction({
       matchId,
@@ -1974,7 +1984,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       expectedTurn,
       actionMode: cfg.action_mode,
       host: matchMeta?.host_name || CONFIG.defaultGameHost,
-      plannedBaseline: step.planned_baseline != null ? String(step.planned_baseline) : undefined,
+      plannedBaseline: effectivePlannedBaseline,
       initialBeforeWorld: carryBeforeWorld,
     })
 

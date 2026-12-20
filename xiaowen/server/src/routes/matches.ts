@@ -22,7 +22,10 @@ import {
 import { frames } from '../learning/review.js'
 import { parsePlanUpdates, reconcileCommitments } from '../learning/monitoring.js'
 import { defender } from '../learning/policy.js'
-import { executeVerifiedAction } from '../execution/executor.js'
+import {
+  executeVerifiedAction,
+  resolveEffectivePlannedBaseline,
+} from '../execution/executor.js'
 import { getMatchLlmTruncationSummary } from '../agent/llmAudit.js'
 import { mergeTurnContextUsage, type TurnContextUsage } from '../agent/llmClient.js'
 import { invokeLocalModelForQuestion } from '../agent/turnAdvisor.js'
@@ -870,15 +873,23 @@ export async function handleMatchesRoutes(
       [matchId, turnNumber]
     )
 
-    const matchedStep = (existing?.unit_final_actions_json || []).find(
+    const allSteps = existing?.unit_final_actions_json || []
+    const matchedIdx = allSteps.findIndex(
       (a) =>
         (body.step_id && String(a.step_id) === body.step_id) ||
         (Number(a.unit_id) === Number(body.unit_id) && String(a.action_code) === actionCode)
     )
+    const matchedStep = matchedIdx >= 0 ? allSteps[matchedIdx] : undefined
 
     const expectedSession = String(matchedStep?.expected_session || matchRow.external_match_id || '')
     const expectedTurn = Number(matchedStep?.expected_turn ?? turnNumber)
     const rawParams = body.parameters || (body.unit_id != null ? { unit_id: Number(body.unit_id) } : {})
+    const effectivePlannedBaseline = resolveEffectivePlannedBaseline(
+      actionCode,
+      rawParams,
+      matchedStep?.planned_baseline != null ? String(matchedStep.planned_baseline) : undefined,
+      matchedIdx > 0 ? allSteps.slice(0, matchedIdx) : []
+    )
 
     const outcome = await executeVerifiedAction({
       matchId,
@@ -891,8 +902,7 @@ export async function handleMatchesRoutes(
       expectedTurn,
       actionMode,
       host: matchRow.host_name || CONFIG.defaultGameHost,
-      plannedBaseline:
-        matchedStep?.planned_baseline != null ? String(matchedStep.planned_baseline) : undefined,
+      plannedBaseline: effectivePlannedBaseline,
     })
 
     const updatedActions = (existing?.unit_final_actions_json || []).map((a) => {
