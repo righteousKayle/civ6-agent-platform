@@ -1308,32 +1308,130 @@ local function inspect()
             end
         end)
 
-        -- Section 3: Trade capacity & idle trader targets
+        -- Section 3: Trade capacity & validated idle trader targets
         local tradePart = "0:0:"
         pcall(function()
             local trade = player.GetTrade and player:GetTrade() or nil
             local cap = trade and math.floor(safeNum(trade.GetOutgoingRouteCapacity, trade)) or 0
             local used = trade and math.floor(safeNum(trade.GetNumOutgoingRoutes, trade)) or 0
             local targets = {}
-            local hasIdleTrader = false
+            local idleTraders = {}
             for _, u in player:GetUnits():Members() do
                 local uRow = GameInfo.Units and GameInfo.Units[u:GetType()] or nil
                 if uRow and uRow.UnitType == "UNIT_TRADER" and u:GetMovesRemaining() > 0 then
-                    hasIdleTrader = true
-                    break
+                    table.insert(idleTraders, u)
                 end
             end
-            if hasIdleTrader and cap > used and Players then
+            if #idleTraders > 0 and cap > used and Players then
                 local dip = player:GetDiplomacy()
-                for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
-                    local other = Players[oid]
-                    if other and other:IsAlive() and (oid == me or (dip and dip:HasMet(oid) and not dip:IsAtWarWith(oid))) then
-                        for _, c in other:GetCities():Members() do
-                            table.insert(targets, table.concat({c:GetID(), c:GetX(), c:GetY(), oid}, "_"))
-                            if #targets >= 10 then break end
+                local tradeMgr = Game and Game.GetTradeManager and Game.GetTradeManager() or nil
+                local makeRouteOp = UnitOperationTypes and UnitOperationTypes.MAKE_TRADE_ROUTE or nil
+                if not makeRouteOp and GameInfo.UnitOperations then
+                    local opRow = GameInfo.UnitOperations["UNITOPERATION_MAKE_TRADE_ROUTE"]
+                    makeRouteOp = opRow and opRow.Hash or nil
+                end
+                local yieldSpecs = {
+                    {"YIELD_FOOD", "food"},
+                    {"YIELD_PRODUCTION", "production"},
+                    {"YIELD_GOLD", "gold"},
+                    {"YIELD_SCIENCE", "science"},
+                    {"YIELD_CULTURE", "culture"},
+                    {"YIELD_FAITH", "faith"},
+                }
+                local function sanitizeTradeToken(v)
+                    return (cleanStr(v):gsub("[/:~_|;,&=]", " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
+                end
+                local function collectOriginYields(originCity, destOwner, destCityId)
+                    if not (tradeMgr and originCity and GameInfo.Yields and tradeMgr.CalculateOriginYieldFromPotentialRoute) then
+                        return ""
+                    end
+                    local out = {}
+                    for _, spec in ipairs(yieldSpecs) do
+                        local yRow = GameInfo.Yields[spec[1]]
+                        if yRow and yRow.Index ~= nil then
+                            local okY, val = pcall(
+                                tradeMgr.CalculateOriginYieldFromPotentialRoute,
+                                tradeMgr,
+                                me,
+                                originCity:GetID(),
+                                destOwner,
+                                destCityId,
+                                yRow.Index
+                            )
+                            if okY and type(val) == "number" and val == val and val > 0 then
+                                local rounded = math.floor(val * 10 + 0.5) / 10
+                                if rounded > 0 then
+                                    table.insert(out, spec[2] .. "=" .. tostring(rounded))
+                                end
+                            end
                         end
                     end
-                    if #targets >= 10 then break end
+                    return table.concat(out, "&")
+                end
+
+                local candidates = {}
+                for _, trader in ipairs(idleTraders) do
+                    local uid = trader:GetID()
+                    local ux, uy = trader:GetX(), trader:GetY()
+                    local originCity = CityManager and CityManager.GetCityAt and CityManager.GetCityAt(ux, uy) or nil
+                    for oid = 0, (GameDefines.MAX_PLAYERS or 64) - 1 do
+                        local other = Players[oid]
+                        if other and other:IsAlive() and (oid == me or (dip and dip:HasMet(oid) and not dip:IsAtWarWith(oid))) then
+                            for _, c in other:GetCities():Members() do
+                                local cx, cy = c:GetX(), c:GetY()
+                                if not (oid == me and cx == ux and cy == uy) then
+                                    local canStart = nil
+                                    if makeRouteOp and UnitManager and UnitManager.CanStartOperation then
+                                        local params = {
+                                            [UnitOperationTypes.PARAM_X0] = cx,
+                                            [UnitOperationTypes.PARAM_Y0] = cy,
+                                            [UnitOperationTypes.PARAM_X1] = ux,
+                                            [UnitOperationTypes.PARAM_Y1] = uy,
+                                        }
+                                        local okOp, res = pcall(UnitManager.CanStartOperation, trader, makeRouteOp, nil, params)
+                                        if okOp and type(res) == "boolean" then
+                                            canStart = res
+                                        end
+                                    end
+                                    if canStart == nil and tradeMgr and tradeMgr.CanStartRoute and originCity then
+                                        local okRoute, res = pcall(tradeMgr.CanStartRoute, tradeMgr, me, originCity:GetID(), oid, c:GetID())
+                                        if okRoute and type(res) == "boolean" then
+                                            canStart = res
+                                        end
+                                    end
+                                    if canStart ~= false then
+                                        local dist = ""
+                                        local distNum = 999
+                                        if Map and Map.GetPlotDistance then
+                                            local okD, d = pcall(Map.GetPlotDistance, ux, uy, cx, cy)
+                                            if okD and type(d) == "number" and d == d then
+                                                distNum = math.floor(d)
+                                                dist = tostring(distNum)
+                                            end
+                                        end
+                                        local cname = c.GetName and sanitizeTradeToken(c:GetName()) or ""
+                                        local kind = (oid == me) and "domestic" or "foreign"
+                                        local legalStr = (canStart == true) and "1" or ""
+                                        local yieldsStr = collectOriginYields(originCity, oid, c:GetID())
+                                        table.insert(candidates, {
+                                            legalRank = (canStart == true) and 0 or 1,
+                                            distNum = distNum,
+                                            encoded = table.concat({
+                                                c:GetID(), cx, cy, oid, uid, cname, dist, kind, legalStr, yieldsStr
+                                            }, "_"),
+                                        })
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                table.sort(candidates, function(a, b)
+                    if a.legalRank ~= b.legalRank then return a.legalRank < b.legalRank end
+                    return a.distNum < b.distNum
+                end)
+                for i = 1, math.min(#candidates, 16) do
+                    table.insert(targets, candidates[i].encoded)
                 end
             end
             tradePart = table.concat({used, cap, table.concat(targets, "/")}, ":")

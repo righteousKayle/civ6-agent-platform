@@ -119,6 +119,18 @@ export interface TurnResources {
   trade?: {
     used: number
     capacity: number
+    targets?: Array<{
+      city_id: number
+      x: number
+      y: number
+      owner: number
+      unit_id?: number
+      name?: string
+      distance?: number
+      kind?: 'domestic' | 'foreign' | string
+      legal?: boolean
+      yields?: Record<string, number>
+    }>
   }
   wonders?: {
     buildable: Array<{

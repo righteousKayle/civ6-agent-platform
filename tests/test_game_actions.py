@@ -260,6 +260,49 @@ while header := sys.stdin.buffer.read(8):
         self.assertEqual(inspected["trade"]["capacity"], 1)
         self.assertEqual(inspected["trade"]["targets"][0]["x"], 25)
 
+    def test_inspect_parses_enriched_trade_targets(self):
+        core = [
+            "true", "ENDTURN_BLOCKING_UNITS", "true", "false", "", "CIVIC_CODE_OF_LAWS",
+            "TECH_POTTERY", "CIVIC_CODE_OF_LAWS",
+            "393216,UNIT_TRADER,38,16,2,0,-1", "", "-,-", "", "393216", "", "", "skip_unit,sleep_unit",
+            "observed", "", "",
+        ]
+        extra = [
+            "", "", "", "", "", "", "", "", "", "", "",
+            "~~0:1:131073_33_17_0_393216_胶东_5_domestic_1_food=2&production=1/65536_22_12_3_393216_沃林_16_foreign_1_gold=4&science=1",
+        ]
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        self.assertEqual(inspected["trade"]["used"], 0)
+        self.assertEqual(inspected["trade"]["capacity"], 1)
+        self.assertEqual(inspected["trade"]["targets"], [
+            {
+                "city_id": 131073,
+                "x": 33,
+                "y": 17,
+                "owner": 0,
+                "unit_id": 393216,
+                "name": "胶东",
+                "distance": 5,
+                "kind": "domestic",
+                "legal": True,
+                "yields": {"food": 2.0, "production": 1.0},
+            },
+            {
+                "city_id": 65536,
+                "x": 22,
+                "y": 12,
+                "owner": 3,
+                "unit_id": 393216,
+                "name": "沃林",
+                "distance": 16,
+                "kind": "foreign",
+                "legal": True,
+                "yields": {"gold": 4.0, "science": 1.0},
+            },
+        ])
+
     def test_inspect_parses_match_meta_and_game_modes(self):
         core = [
             "true", "ENDTURN_BLOCKING_UNITS", "true", "false", "", "CIVIC_CODE_OF_LAWS",

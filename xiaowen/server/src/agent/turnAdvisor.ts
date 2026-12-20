@@ -158,9 +158,10 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
    - 经验晋升使用 unit_promotions 的具体选项，尽早兑现，优先于普通探索或待命。兵种换代只使用 unit_upgrades，比较金钱、战略资源和战术价值。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
    - 仅传 unit_id（禁止额外传 x/y）：found_city / explore / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder 或 rush_district 时，可直接输出该指令消耗劳力加速在建奇观或区域；
-   - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack 等行动！
+   - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
    - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
+   - 商人（UNIT_TRADER）发起商路不需要先 move_unit 走到目标城市：只要 trade.capacity > trade.used 且 trade.targets 中存在合法目标（legal !== false，含己方城市 domestic 内商与和平他国/城邦 foreign 外商），直接在当前起始城输出 trade_route，parameters={"unit_id":对应商人ID,"x":目标x,"y":目标y}（目标带 unit_id 时须与之一致），并优先比较预期产出 yields（如有）与内/外商需求；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标格距离大于移动力就误判无法发起商路而跳过；仅当无合法商路目标或商路槽已满时才使用 skip_unit。
 8. 建造者（UNIT_BUILDER）禁止输出 explore，必须查看 builder_tasks 与 decision_hints 中的安全状态：
    - 安全优先：若当前暴露在敌方 2 格威胁范围内（或本回合护卫将离开），优先 move_unit 撤回可达己方城市或静止护卫格；若已在城内/受护卫格且所有改良目标都处于威胁范围，应直接输出 skip_unit 原地待命，不要冒险出城。
    - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets 输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
@@ -547,6 +548,11 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         : {}),
       ...(macroHints.unused_trade_routes > 0
         ? { unused_trade_routes: macroHints.unused_trade_routes }
+        : {}),
+      ...(inspect.trade && inspect.trade.capacity > inspect.trade.used && (inspect.trade.targets?.length ?? 0) > 0
+        ? {
+            ready_trade_route_targets: inspect.trade.targets.filter((t) => t.legal !== false).length,
+          }
         : {}),
       ...(macroHints.pacing_gaps.length > 0 ? { pacing_gaps: macroHints.pacing_gaps } : {}),
       ...(() => {

@@ -410,13 +410,35 @@ class ActionService:
                     if len(tp) >= 3 and tp[2]:
                         for t_raw in filter(None, tp[2].split("/")):
                             t_parts = t_raw.split("_")
-                            if len(t_parts) == 4:
-                                targets.append({
+                            if len(t_parts) >= 4:
+                                target = {
                                     "city_id": int(t_parts[0]),
                                     "x": int(t_parts[1]),
                                     "y": int(t_parts[2]),
                                     "owner": int(t_parts[3]),
-                                })
+                                }
+                                if len(t_parts) >= 5 and t_parts[4]:
+                                    target["unit_id"] = int(t_parts[4])
+                                if len(t_parts) >= 6 and t_parts[5]:
+                                    target["name"] = t_parts[5]
+                                if len(t_parts) >= 7 and t_parts[6]:
+                                    target["distance"] = int(t_parts[6])
+                                if len(t_parts) >= 8 and t_parts[7]:
+                                    target["kind"] = t_parts[7]
+                                if len(t_parts) >= 9 and t_parts[8] in ("0", "1"):
+                                    target["legal"] = t_parts[8] == "1"
+                                if len(t_parts) >= 10 and t_parts[9]:
+                                    yields = {}
+                                    for pair in filter(None, t_parts[9].split("&")):
+                                        k, sep, v = pair.partition("=")
+                                        if sep and k and v:
+                                            try:
+                                                yields[k] = float(v)
+                                            except ValueError:
+                                                pass
+                                    if yields:
+                                        target["yields"] = yields
+                                targets.append(target)
                     result["trade"] = {
                         "used": int(float(tp[0])) if tp[0] else 0,
                         "capacity": int(float(tp[1])) if tp[1] else 0,

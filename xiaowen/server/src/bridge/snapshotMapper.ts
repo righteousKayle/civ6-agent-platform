@@ -396,6 +396,7 @@ export function buildTurnPayloadFromLive(
       ? {
           used: inspect.trade.used,
           capacity: inspect.trade.capacity,
+          ...(inspect.trade.targets?.length ? { targets: inspect.trade.targets } : {}),
         }
       : undefined,
     wonders: {
