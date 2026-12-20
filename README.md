@@ -58,17 +58,17 @@ To follow a lesson, open “复盘与学习 → 全局经验库” in the consol
 
 ## A live turn
 
-### Founding Jiaodong and coordinating a three-phase turn
+### Settling beside Mount Roraima and buying a wonder tile in two phases
 
-Qin Shi Huang, **turn 24**. The map shows **289 explored tiles**, with **63 currently visible**, framing both **Xi’an** and the newly founded **Jiaodong**. Selecting the builder at `(37,15)` reveals its Silk/Woods tile yields, movement (`MP 2`) and planned move to `(33,16)`, matching step 5 below.
+Qin Shi Huang, **turn 26**. The map shows **188 explored tiles**, with **56 currently visible**, framing **Mount Roraima**, **Xi’an** and newly founded **Jiaodong** at `(40,19)`. Selecting the warrior at `(43,22)` shows its frontier-exploration move (spatial pathfinding found the village at `(34,13)` took 12 turns around obstacles, so it pushed into nearby fog instead) alongside Jiaodong’s tile purchase at `(42,20)`.
 
-[![Xi’an and Jiaodong on turn 24 with the builder selected at (37,15) and its planned route toward (33,16)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
+[![Mount Roraima, Xi’an and Jiaodong on turn 26 with the warrior at (43,22) and the tile purchase at (42,20)](./assets/readme/gallery/board.en.webp)](./assets/readme/board.png)
 
-Across **three same-turn phases**, Xiaowen executed **six steps, all six confirmed**: moving the settler to `(33,17)` and holding the builder in phase 1, founding **Jiaodong** (`cities 1 → 2`) in phase 2, then refreshing live state in phase 3 to start a Granary in Jiaodong, advance the builder along `(37,15) → (36,16)` and end `T24 → T25`. Each card records the rationale and readback evidence from the game.
+Across **two same-turn phases**, Xiaowen executed **six steps, all six confirmed**: founding **Jiaodong** next to Mount Roraima (`cities 1 → 2`), appending a Settler to Xi’an’s production queue without interrupting its current Builder (`set_production` with `append`), and advancing the warrior to `(43,22)` in phase 1; then refreshing live state in phase 2 to start a Scout in Jiaodong, purchase the high-yield Stone/Science/Culture/Faith tile at `(42,20)` (`purchase_plot`) and end `T26 → T27`. Each card records the rationale and readback evidence from the game.
 
-[![Six verified actions across three same-turn phases: settler move, city founding, Granary production, builder move and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
+[![Six verified actions across two same-turn phases: founding Jiaodong, appending a Settler to Xi’an’s queue, frontier movement, Scout production, tile purchase and turn advancement](./assets/readme/gallery/plan.en.webp)](./assets/readme/plan.png)
 
-For Jiaodong’s Granary, `inspect_game` refreshes production options immediately after phase 2 founds the city. The agent calls `execute_game_action` with `check_only` before submitting `set_production`. Readback confirms Jiaodong started `BUILDING_GRANARY` — **production started**, while completion needs later evidence.
+For Jiaodong’s tile purchase and Scout, `inspect_game` refreshes legal production and buyable plots immediately after phase 1 founds the city. The agent calls `execute_game_action` with `check_only` before submitting `set_production` and `purchase_plot`, and readback confirms both `UNIT_SCOUT` started and plot `(42,20)` was purchased.
 
 <details>
 <summary><strong>Why did two actions remain unverified in an eight-step, four-phase turn?</strong></summary>
@@ -107,13 +107,13 @@ The screenshot shows a sample import. Installed content and available caches det
 
 ## Comparing runs
 
-**What changed across eight runs of the same save?** Comparing run 8 against baseline run 1 at shared turn **T39** (with runs extending to T54), run 8 achieved a **+3.5 higher mean decision score** across 24 matched turns, **+1 city**, **+1 population** and **+3.7 gold/turn**, while its 10-dimension empire strength sat **1.5 points lower**. Switching across 15 metrics shows where tactical gains and long-term pacing diverge.
+**What changed across ten runs of the same save?** Comparing the latest run (#10) against baseline run #1 at shared turn **T27** (with earlier runs reaching T51), run #10 scored **+3.8 points higher** on 10-dimension empire strength, with **+2.4 science/turn**, **+0.3 culture/turn**, **+1 population**, **+3 era score** and **-3 golden age gap** (zero severe incidents and zero blocked actions). Switching across 15 metrics lets you trace how strategy and spatial-planning updates shift empire trajectory.
 
-[![Eight runs from the same save compared through T39 with 10-dimension empire strength curves and delta cards](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
+[![Ten runs from the same save compared through T27 showing +3.8 empire strength and +2.4 science/turn](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
 
-Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed, context peaks and clickable per-turn truncation and reasoning-budget diagnostics.
+Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed, loaded strategies/lessons, context peaks and clickable per-turn truncation and reasoning-budget diagnostics (`0` truncations and only `2` budget hits across 29 turns in the latest match).
 
-[![Per-match Agent performance trends over 51 turns showing wall-clock duration, token speed, call count and budget diagnostics](./assets/readme/gallery/trends.en.webp)](./assets/readme/trends.png)
+[![Per-match Agent performance trends over 29 turns showing wall-clock duration, token speed, 10 direct strategies and 0 truncations](./assets/readme/gallery/trends.en.webp)](./assets/readme/trends.png)
 
 - **Inspect a turn.** Review six decision dimensions (execution, tactical safety, economy, city management, opportunity cost and strategic pacing) alongside the plan, action history and per-turn budget/truncation diagnostics.
 - **Check trends.** At standard speed, the agent reviews progress every 15 turns. Switch the chart to science, culture, city count or production.
