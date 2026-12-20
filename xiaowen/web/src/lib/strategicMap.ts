@@ -269,7 +269,14 @@ function extractActions(turn: MatchTurn, unitPosById: Map<number, { x: number; y
       kind = 'found_city'
     } else if (code === 'set_production' && paramX != null && paramY != null) {
       kind = 'place'
-    } else if (code === 'build_improvement' || code === 'repair_improvement' || code === 'remove_feature') {
+    } else if (code === 'purchase_plot' || code === 'swap_tile' || code === 'manage_citizen') {
+      kind = 'place'
+    } else if (
+      code === 'build_improvement' ||
+      code === 'repair_improvement' ||
+      code === 'remove_feature' ||
+      code === 'harvest_resource'
+    ) {
       kind = 'build'
     } else {
       return

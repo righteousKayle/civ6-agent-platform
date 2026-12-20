@@ -500,3 +500,193 @@ while header := sys.stdin.buffer.read(8):
                 "CIVIC_FOREIGN_TRADE": {"progress": 10.0, "cost": 40.0, "boosted": False},
             },
         )
+
+    def test_new_city_tile_and_builder_chop_actions_validate_and_compile(self):
+        cases = [
+            ("purchase_plot", {"city_id": 65536, "x": 21, "y": 30}, '"mode"]="purchase_plot"'),
+            ("swap_tile", {"city_id": 65536, "x": 22, "y": 30}, '"mode"]="swap_tile"'),
+            ("manage_citizen", {"city_id": 65536, "x": 21, "y": 31, "locked": True}, '"mode"]="manage_citizen"'),
+            ("harvest_resource", {"unit_id": 196608}, '"operation"]="HARVEST_RESOURCE"'),
+            ("remove_feature", {"unit_id": 196608}, '"operation"]="REMOVE_FEATURE"'),
+        ]
+        for name, params, marker in cases:
+            self.assertIn(name, ACTIONS)
+            res = self.service.execute(name, params, GAME["session"], 1, f"req_{name}", False)
+            self.assertEqual(res["status"], "submitted")
+            script = self.tuner.run.call_args.args[0]
+            self.assertIn(marker, script)
+
+        with self.assertRaises(ValueError):
+            self.service.execute("manage_citizen", {"city_id": 65536, "x": 21, "y": 31}, GAME["session"], 1, "bad", False)
+        with self.assertRaises(ValueError):
+            self.service.execute("purchase_plot", {"city_id": 65536, "x": 21}, GAME["session"], 1, "bad2", False)
+
+    def test_inspect_parses_city_tiles_and_builder_chops(self):
+        core = [
+            "true", "NONE", "false", "false", "TECH_MINING", "CIVIC_CODE_OF_LAWS",
+            "", "", "196608,UNIT_BUILDER,56,14,2,0,-1", "65536,56,14,3,0,-",
+            "", "", "196608", "", "", "skip_unit,remove_feature",
+            "observed", "", "",
+        ]
+        extra = [""] * 38
+        extra[5] = "196608,56,14,3,IMPROVEMENT_MINE,57:14:IMPROVEMENT_FARM:::TERRAIN_GRASS::1:0"
+        extra[15] = "0"
+        extra[36] = "65536~56_15_1/55_14_0~58_14_50/58_15_65~59_14_65537"
+        extra[37] = "196608~1~0~FEATURE_FOREST~~57_14_FEATURE_FEATURE_FOREST_1_65537/56_13_RESOURCE_RESOURCE_STONE_1_65536"
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+
+        ct = inspected["city_tiles"]["65536"]
+        self.assertEqual(ct["worked_tiles"], [{"x": 56, "y": 15, "locked": True}, {"x": 55, "y": 14, "locked": False}])
+        self.assertEqual(ct["purchasable_plots"], [{"x": 58, "y": 14, "cost": 50}, {"x": 58, "y": 15, "cost": 65}])
+        self.assertEqual(ct["swappable_plots"], [{"x": 59, "y": 14, "owner_city_id": 65537}])
+
+        bt = inspected["builder_tasks"][0]
+        self.assertTrue(bt["can_remove_feature"])
+        self.assertFalse(bt["can_harvest_resource"])
+        self.assertEqual(bt["feature"], "FEATURE_FOREST")
+        self.assertIsNone(bt["resource"])
+        self.assertEqual(
+            bt["nearby_chops"],
+            [
+                {"x": 57, "y": 14, "kind": "FEATURE", "code": "FEATURE_FOREST", "distance": 1, "owner_city_id": 65537},
+                {"x": 56, "y": 13, "kind": "RESOURCE", "code": "RESOURCE_STONE", "distance": 1, "owner_city_id": 65536},
+            ],
+        )
+        self.assertEqual(inspected["builder_chops"][0]["unit_id"], 196608)
+
+    def test_lua_city_and_unit_handlers_execute_cleanly(self):
+        library = ctypes.util.find_library('lua5.3')
+        if not library:
+            self.skipTest('Lua 5.3 runtime unavailable')
+        lua = ctypes.CDLL(library)
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.luaL_loadstring.restype = ctypes.c_int
+        lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_void_p]
+        lua.lua_pcallk.restype = ctypes.c_int
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        self.addCleanup(lua.lua_close, state)
+        lua.luaL_openlibs(state)
+
+        city_lua = Path('civ6_advisor/actions/city.lua').read_text()
+        unit_lua = Path('civ6_advisor/actions/unit.lua').read_text()
+        script = f'''
+local me = 0
+local lastCmd, lastParams, lastOp, lastOpParams = nil, nil, nil, nil
+local lockedMap = {{["21,31"] = true}}
+local goldBal = 60
+local plotData = {{
+    ["20,30"] = {{x=20, y=30, idx=100, owner=0}},
+    ["21,30"] = {{x=21, y=30, idx=101, owner=-1}},
+    ["22,30"] = {{x=22, y=30, idx=102, owner=0}},
+    ["21,31"] = {{x=21, y=31, idx=103, owner=0}},
+    ["23,30"] = {{x=23, y=30, idx=104, owner=1}},
+}}
+local function mkPlot(p)
+    return {{
+        GetX = function() return p.x end,
+        GetY = function() return p.y end,
+        GetIndex = function() return p.idx end,
+        GetOwner = function() return p.owner end,
+    }}
+end
+local function plotAt(x, y)
+    local p = plotData[x .. "," .. y]
+    return p and mkPlot(p) or nil
+end
+local fakeCity = {{
+    GetX = function() return 20 end,
+    GetY = function() return 30 end,
+    GetGold = function() return {{ GetPlotPurchaseCost = function(_, idx) return idx == 101 and 50 or 100 end }} end,
+    GetCitizens = function() return {{
+        IsPlotLocked = function(_, x, y) return lockedMap[x .. "," .. y] == true end,
+    }} end,
+}}
+local function ownedCity(id) return id == 65536 and fakeCity or nil end
+local function submit(fn)
+    local ok = fn()
+    return ok ~= false and "submitted" or "blocked|rejected"
+end
+CityCommandTypes = {{
+    PURCHASE = 1, SWAP_TILE_OWNER = 2, MANAGE_CITIZENS = 3,
+    PARAM_PLOT_PURCHASE = 10, PARAM_PLOT_ID = 11, PARAM_MANAGE_CITIZEN = 12,
+    PARAM_X = 13, PARAM_Y = 14, RANGE_ATTACK = 4,
+}}
+CityManager = {{
+    CanStartCommand = function(city, cmd, _, params, _)
+        if cmd == 1 then return params[10] == true and params[13] == 21 and params[14] == 30 end
+        if cmd == 2 then return params[11] == 102 end
+        if cmd == 3 then return params[12] ~= nil and params[13] == 21 and params[14] == 31 end
+        return false
+    end,
+    RequestCommand = function(city, cmd, params)
+        lastCmd, lastParams = cmd, params
+        return true
+    end,
+}}
+local fakeUnit = {{ GetX = function() return 21 end, GetY = function() return 30 end }}
+local player = {{
+    GetTreasury = function() return {{ GetGoldBalance = function() return goldBal end }} end,
+    GetUnits = function() return {{ FindID = function(_, id) return id == 196608 and fakeUnit or nil end }} end,
+}}
+UnitOperationTypes = {{ REMOVE_FEATURE = 20, HARVEST_RESOURCE = 21, PARAM_X = 30, PARAM_Y = 31 }}
+UnitCommandTypes = {{}}
+GameInfo = {{ UnitOperations = {{}}, UnitCommands = {{}}, Improvements = {{}}, UnitPromotions = {{}} }}
+UnitManager = {{
+    CanStartOperation = function(u, op, _, params)
+        if op == 20 then return params[30] == 21 and params[31] == 30 end
+        if op == 21 then return next(params) == nil end -- test fallback to empty table
+        return false
+    end,
+    RequestOperation = function(u, op, params)
+        lastOp, lastOpParams = op, params
+        return true
+    end,
+}}
+
+local function runCity(args, options)
+    local env = setmetatable({{args=args, options=options}}, {{__index=_G}})
+    -- test inline by defining globals for simplicity
+    _G.args = args
+    _G.options = options
+{city_lua}
+    return action()
+end
+local function runUnit(args, options)
+    _G.args = args
+    _G.options = options
+{unit_lua}
+    return action()
+end
+
+-- purchase_plot succeeds when affordable
+assert(runCity({{city_id=65536, x=21, y=30}}, {{mode="purchase_plot"}}) == "submitted")
+assert(lastCmd == 1 and lastParams[10] == true)
+-- purchase_plot blocked when gold < cost
+goldBal = 30
+assert(runCity({{city_id=65536, x=21, y=30}}, {{mode="purchase_plot"}}):match("^blocked|Insufficient gold"))
+goldBal = 60
+-- swap_tile succeeds on owned plot and rejects foreign plot
+assert(runCity({{city_id=65536, x=22, y=30}}, {{mode="swap_tile"}}) == "submitted")
+assert(lastCmd == 2 and lastParams[11] == 102)
+assert(runCity({{city_id=65536, x=23, y=30}}, {{mode="swap_tile"}}):match("^blocked|"))
+-- manage_citizen refuses city center, is idempotent if already locked, sends unlock command when changing
+assert(runCity({{city_id=65536, x=20, y=30, locked=true}}, {{mode="manage_citizen"}}):match("^blocked|"))
+lastCmd = nil
+assert(runCity({{city_id=65536, x=21, y=31, locked=true}}, {{mode="manage_citizen"}}) == "submitted")
+assert(lastCmd == nil)
+assert(runCity({{city_id=65536, x=21, y=31, locked=false}}, {{mode="manage_citizen"}}) == "submitted")
+assert(lastCmd == 3 and lastParams[12] == 0)
+-- remove_feature passes xy; harvest_resource falls back to empty table
+assert(runUnit({{unit_id=196608}}, {{operation="REMOVE_FEATURE"}}) == "submitted")
+assert(lastOp == 20 and lastOpParams[30] == 21)
+assert(runUnit({{unit_id=196608}}, {{operation="HARVEST_RESOURCE"}}) == "submitted")
+assert(lastOp == 21 and next(lastOpParams) == nil)
+'''
+        rc = lua.luaL_loadstring(state, script.encode())
+        self.assertEqual(rc, 0, "Lua script failed to compile")
+        rc = lua.lua_pcallk(state, 0, 0, 0, 0, None)
+        self.assertEqual(rc, 0, "Lua handler assertions failed")

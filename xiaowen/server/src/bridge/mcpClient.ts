@@ -149,6 +149,18 @@ export interface LiveInspectResult {
     y: number
     charges: number
     can_build_here: string[]
+    can_remove_feature?: boolean
+    can_harvest_resource?: boolean
+    feature?: string | null
+    resource?: string | null
+    nearby_chops?: Array<{
+      x: number
+      y: number
+      kind: 'FEATURE' | 'RESOURCE' | string
+      code: string
+      distance: number
+      owner_city_id: number
+    }>
     nearby_targets: Array<{
       x: number
       y: number
@@ -161,6 +173,29 @@ export interface LiveInspectResult {
       priority: number
     }>
   }>
+  builder_chops?: Array<{
+    unit_id: number
+    can_remove_feature: boolean
+    can_harvest_resource: boolean
+    feature: string | null
+    resource: string | null
+    nearby_chops: Array<{
+      x: number
+      y: number
+      kind: 'FEATURE' | 'RESOURCE' | string
+      code: string
+      distance: number
+      owner_city_id: number
+    }>
+  }>
+  city_tiles?: Record<
+    string,
+    {
+      worked_tiles: Array<{ x: number; y: number; locked: boolean }>
+      purchasable_plots: Array<{ x: number; y: number; cost: number }>
+      swappable_plots: Array<{ x: number; y: number; owner_city_id: number }>
+    }
+  >
   placement_candidates?: Array<{
     city_id: number
     items: Array<{
@@ -538,6 +573,7 @@ const ACTION_ALLOWED_PARAMS: Record<string, string[]> = {
   rush_wonder: ['unit_id'],
   rush_district: ['unit_id'],
   remove_feature: ['unit_id'],
+  harvest_resource: ['unit_id'],
   remove_improvement: ['unit_id'],
   pillage: ['unit_id'],
   upgrade_unit: ['unit_id'],
@@ -549,6 +585,9 @@ const ACTION_ALLOWED_PARAMS: Record<string, string[]> = {
   spy_mission: ['unit_id', 'item', 'x', 'y'],
   set_production: ['city_id', 'item', 'x', 'y', 'append'],
   purchase_item: ['city_id', 'item', 'currency'],
+  purchase_plot: ['city_id', 'x', 'y'],
+  swap_tile: ['city_id', 'x', 'y'],
+  manage_citizen: ['city_id', 'x', 'y', 'locked'],
   city_ranged_attack: ['city_id', 'x', 'y'],
   research: ['item'],
   civic: ['item'],

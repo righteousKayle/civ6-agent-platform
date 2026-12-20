@@ -896,3 +896,194 @@ test('shouldRetryWaitingEndTurn retries auto mode after dismissed info popup lea
     { retry: true, reason: 'transition_or_dialogue' },
   )
 })
+
+test('city tile management, builder chop/harvest, and queue append normalize and verify cleanly', () => {
+  const inspect = makeRichInspect()
+  inspect.blocker = 'NO_ENDTURN_BLOCKING'
+  inspect.dialogue = undefined
+  inspect.economy = {
+    gold: 60,
+    gold_per_turn: 10,
+    science_per_turn: 5,
+    culture_per_turn: 4,
+    faith: 10,
+    faith_per_turn: 1,
+    iron: 0,
+    iron_per_turn: 0,
+    horses: 0,
+    horses_per_turn: 0,
+    envoys_available: 0,
+    government: 'GOVERNMENT_CHIEFDOM',
+    era_score: 10,
+  }
+  inspect.units = {
+    '196608': { x: 20, y: 31, moves: 2, damage: 0, activity: -1, type: 'UNIT_BUILDER' },
+    '196609': { x: 21, y: 31, moves: 2, damage: 0, activity: -1, type: 'UNIT_BUILDER' },
+  }
+  inspect.cities = {
+    '65536': {
+      x: 20,
+      y: 30,
+      population: 3,
+      production_type: 'BUILDING_GRANARY',
+      turns_left: 5,
+      food: 6,
+      production_yield: 6,
+      science: 4,
+      gold: 4,
+      defense: 15,
+      loyalty: 100,
+    },
+  }
+  inspect.available_production = { '65536': ['UNIT_SCOUT', 'UNIT_BUILDER'] }
+  inspect.unit_actions = {
+    '196608': ['skip_unit', 'remove_feature'],
+    '196609': ['skip_unit', 'harvest_resource'],
+  }
+  inspect.builder_tasks = [
+    {
+      unit_id: 196608,
+      x: 20,
+      y: 31,
+      charges: 3,
+      can_build_here: [],
+      can_remove_feature: true,
+      can_harvest_resource: false,
+      feature: 'FEATURE_FOREST',
+      resource: null,
+      nearby_chops: [],
+      nearby_targets: [],
+    },
+    {
+      unit_id: 196609,
+      x: 21,
+      y: 31,
+      charges: 2,
+      can_build_here: [],
+      can_remove_feature: false,
+      can_harvest_resource: true,
+      feature: null,
+      resource: 'RESOURCE_STONE',
+      nearby_chops: [],
+      nearby_targets: [],
+    },
+  ]
+  inspect.city_tiles = {
+    '65536': {
+      worked_tiles: [
+        { x: 20, y: 31, locked: false },
+        { x: 19, y: 30, locked: true },
+      ],
+      purchasable_plots: [
+        { x: 22, y: 30, cost: 50 },
+        { x: 23, y: 30, cost: 120 },
+      ],
+      swappable_plots: [{ x: 22, y: 31, owner_city_id: 65537 }],
+    },
+  }
+
+  const normalized = normalizeTurnAdviceFromModelStream(
+    {
+      inspect,
+      units: [
+        { id: 196608, name: '建造者', type: '建造者', raw_type: 'UNIT_BUILDER', x: 20, y: 31, mp: 2, hp: 100 },
+        { id: 196609, name: '建造者', type: '建造者', raw_type: 'UNIT_BUILDER', x: 21, y: 31, mp: 2, hp: 100 },
+      ],
+      cities: [{ id: 65536, name: '首都', production_item: '粮仓' }],
+      strategies: [],
+      config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
+    },
+    {
+      content: JSON.stringify({
+        turn_summary: '测试买地、切地、锁人口、队列追加、砍树与收获资源',
+        steps: [
+          { action_code: 'purchase_plot', parameters: { city_id: 65536, x: 22, y: 30 } },
+          // Too expensive -> filtered out
+          { action_code: 'purchase_plot', parameters: { city_id: 65536, x: 23, y: 30 } },
+          { action_code: 'swap_tile', parameters: { city_id: 65536, x: 22, y: 31 } },
+          // Not swappable -> filtered out
+          { action_code: 'swap_tile', parameters: { city_id: 65536, x: 25, y: 25 } },
+          { action_code: 'manage_citizen', parameters: { city_id: 65536, x: 20, y: 31, locked: true } },
+          // Already locked=true -> filtered out
+          { action_code: 'manage_citizen', parameters: { city_id: 65536, x: 19, y: 30, locked: true } },
+          { action_code: 'set_production', parameters: { city_id: 65536, item: 'UNIT_SCOUT', append: true } },
+          { action_code: 'remove_feature', parameters: { unit_id: 196608 } },
+          { action_code: 'harvest_resource', parameters: { unit_id: 196609 } },
+        ],
+      }),
+      reasoning: '',
+      elapsed_ms: 0,
+    },
+  )
+
+  const codes = normalized.unit_final_actions.map((s) => `${s.action_code}:${JSON.stringify(s.parameters)}`)
+  assert.ok(codes.includes('purchase_plot:{"city_id":65536,"x":22,"y":30}'))
+  assert.ok(!codes.includes('purchase_plot:{"city_id":65536,"x":23,"y":30}'))
+  assert.ok(codes.includes('swap_tile:{"city_id":65536,"x":22,"y":31}'))
+  assert.ok(!codes.includes('swap_tile:{"city_id":65536,"x":25,"y":25}'))
+  assert.ok(codes.includes('manage_citizen:{"city_id":65536,"x":20,"y":31,"locked":true}'))
+  assert.ok(!codes.includes('manage_citizen:{"city_id":65536,"x":19,"y":30,"locked":true}'))
+  assert.ok(codes.includes('set_production:{"city_id":65536,"item":"UNIT_SCOUT","append":true}'))
+  assert.ok(codes.includes('remove_feature:{"unit_id":196608}'))
+  assert.ok(codes.includes('harvest_resource:{"unit_id":196609}'))
+
+  // Verify executor evidence checks
+  const state: LiveGameStateResult = {
+    host: 'civ6-windows',
+    connection: 'connected',
+    game: {
+      session: inspect.session,
+      turn: inspect.turn,
+      player: 0,
+      ruleset: 'RULESET_EXPANSION_2',
+      units: {},
+      cities: [],
+      control_token: 'tok',
+    },
+  }
+  const beforeRes = buildWorldStateFromBridge(state, inspect)
+  assert.equal(beforeRes.ok, true)
+  if (!beforeRes.ok) return
+  const afterInspect = structuredClone(inspect)
+  afterInspect.economy!.gold = 10
+  afterInspect.city_tiles!['65536'].purchasable_plots = [{ x: 23, y: 30, cost: 120 }]
+  afterInspect.city_tiles!['65536'].swappable_plots = []
+  afterInspect.city_tiles!['65536'].worked_tiles = [
+    { x: 20, y: 31, locked: true },
+    { x: 19, y: 30, locked: true },
+  ]
+  afterInspect.builder_tasks![0].charges = 2
+  afterInspect.builder_tasks![0].can_remove_feature = false
+  afterInspect.builder_tasks![0].feature = null
+  afterInspect.builder_tasks![1].charges = 1
+  afterInspect.builder_tasks![1].can_harvest_resource = false
+  afterInspect.builder_tasks![1].resource = null
+  const afterRes = buildWorldStateFromBridge(state, afterInspect)
+  assert.equal(afterRes.ok, true)
+  if (!afterRes.ok) return
+
+  assert.equal(
+    evaluateActionEvidence('purchase_plot', { city_id: 65536, x: 22, y: 30 }, beforeRes.world, afterRes.world, true).status,
+    'confirmed',
+  )
+  assert.equal(
+    evaluateActionEvidence('swap_tile', { city_id: 65536, x: 22, y: 31 }, beforeRes.world, afterRes.world, true).status,
+    'confirmed',
+  )
+  assert.equal(
+    evaluateActionEvidence('manage_citizen', { city_id: 65536, x: 20, y: 31, locked: true }, beforeRes.world, afterRes.world, true).status,
+    'confirmed',
+  )
+  assert.equal(
+    evaluateActionEvidence('set_production', { city_id: 65536, item: 'UNIT_SCOUT', append: true }, beforeRes.world, afterRes.world, true).status,
+    'confirmed',
+  )
+  assert.equal(
+    evaluateActionEvidence('remove_feature', { unit_id: 196608 }, beforeRes.world, afterRes.world, true).status,
+    'confirmed',
+  )
+  assert.equal(
+    evaluateActionEvidence('harvest_resource', { unit_id: 196609 }, beforeRes.world, afterRes.world, true).status,
+    'confirmed',
+  )
+})

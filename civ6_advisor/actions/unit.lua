@@ -61,6 +61,14 @@ local function action()
         parameters[UnitOperationTypes.PARAM_IMPROVEMENT_TYPE] = improvement.Hash
         parameters[UnitOperationTypes.PARAM_X] = unit:GetX()
         parameters[UnitOperationTypes.PARAM_Y] = unit:GetY()
+    elseif operationName == "REMOVE_FEATURE" or operationName == "HARVEST_RESOURCE" then
+        if UnitOperationTypes.PARAM_X ~= nil and UnitOperationTypes.PARAM_Y ~= nil then
+            parameters[UnitOperationTypes.PARAM_X] = unit:GetX()
+            parameters[UnitOperationTypes.PARAM_Y] = unit:GetY()
+        end
+        if not UnitManager.CanStartOperation(unit, operation, nil, parameters) then
+            parameters = {}
+        end
     end
     if not UnitManager.CanStartOperation(unit, operation, nil, parameters) then
         return "blocked|The game cannot start that unit operation"

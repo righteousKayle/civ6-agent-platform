@@ -530,6 +530,7 @@ export function evaluateActionEvidence(
   if (actionCode === 'set_production') {
     const cid = String(params.city_id ?? '')
     const target = String(params.item || '')
+    const append = params.append === true
     const bCity = before.cities[cid]
     const aCity = after.cities[cid]
     if (aCity && aCity.productionType === target) {
@@ -537,6 +538,13 @@ export function evaluateActionEvidence(
         status: 'confirmed',
         summary: `已确认城市 ${aCity.name} 开始生产 ${target}`,
         evidence: { city_id: cid, before: bCity?.productionType || '', after: aCity.productionType },
+      }
+    }
+    if (append && aCity && aCity.productionType) {
+      return {
+        status: 'confirmed',
+        summary: `已确认城市 ${aCity.name} 将 ${target} 追加至生产队列（当前仍在生产 ${aCity.productionType}）`,
+        evidence: { city_id: cid, append: true, item: target, current: aCity.productionType },
       }
     }
     if (aCity && aCity.productionType && aCity.productionType !== target && aCity.productionType !== bCity?.productionType) {
@@ -663,9 +671,111 @@ export function evaluateActionEvidence(
     }
   }
 
+  if (actionCode === 'purchase_plot') {
+    const cid = String(params.city_id ?? '')
+    const tx = Number(params.x)
+    const ty = Number(params.y)
+    const beforePurch = before.cityTiles?.[cid]?.purchasable_plots || []
+    const afterPurch = after.cityTiles?.[cid]?.purchasable_plots || []
+    const removedFromPurch =
+      beforePurch.some((p) => p.x === tx && p.y === ty) &&
+      !afterPurch.some((p) => p.x === tx && p.y === ty)
+    const goldDropped =
+      before.economy != null && after.economy != null && after.economy.gold < before.economy.gold
+    const nowWorked = Boolean(after.cityTiles?.[cid]?.worked_tiles.some((p) => p.x === tx && p.y === ty))
+    if (removedFromPurch || goldDropped || nowWorked) {
+      return {
+        status: 'confirmed',
+        summary: `已确认城市 ${cid} 购买地块 (${tx}, ${ty})`,
+        evidence: {
+          city_id: cid,
+          x: tx,
+          y: ty,
+          gold_before: before.economy?.gold ?? null,
+          gold_after: after.economy?.gold ?? null,
+          removed_from_purchasable: removedFromPurch,
+        },
+      }
+    }
+    if (!isFinalAttempt) return { status: 'pending', summary: '等待购买地块结算...', evidence: {} }
+    return {
+      status: 'unverified',
+      summary: `已提交购买地块 (${tx}, ${ty})，但未观测到金币或可购地块变化，保留未核验`,
+      evidence: { city_id: cid, x: tx, y: ty },
+    }
+  }
+
+  if (actionCode === 'swap_tile') {
+    const cid = String(params.city_id ?? '')
+    const tx = Number(params.x)
+    const ty = Number(params.y)
+    const beforeSwap = before.cityTiles?.[cid]?.swappable_plots || []
+    const afterSwap = after.cityTiles?.[cid]?.swappable_plots || []
+    const removedFromSwap =
+      beforeSwap.some((p) => p.x === tx && p.y === ty) &&
+      !afterSwap.some((p) => p.x === tx && p.y === ty)
+    const movedToTargetWorked = Boolean(
+      !before.cityTiles?.[cid]?.worked_tiles.some((p) => p.x === tx && p.y === ty) &&
+        after.cityTiles?.[cid]?.worked_tiles.some((p) => p.x === tx && p.y === ty),
+    )
+    const ownerEntryNowPointsToCid = Object.entries(after.cityTiles || {}).some(
+      ([otherCid, info]) =>
+        otherCid !== cid && info.swappable_plots.some((p) => p.x === tx && p.y === ty && String(p.owner_city_id) === cid),
+    )
+    if (removedFromSwap || movedToTargetWorked || ownerEntryNowPointsToCid) {
+      return {
+        status: 'confirmed',
+        summary: `已确认将地块 (${tx}, ${ty}) 划归城市 ${cid}`,
+        evidence: {
+          city_id: cid,
+          x: tx,
+          y: ty,
+          removed_from_swappable: removedFromSwap,
+          owner_entry_updated: ownerEntryNowPointsToCid,
+        },
+      }
+    }
+    if (!isFinalAttempt) return { status: 'pending', summary: '等待交换地块归属结算...', evidence: {} }
+    return {
+      status: 'unverified',
+      summary: `已提交交换地块 (${tx}, ${ty}) 至城市 ${cid}，但未观测到地块归属变化，保留未核验`,
+      evidence: { city_id: cid, x: tx, y: ty },
+    }
+  }
+
+  if (actionCode === 'manage_citizen') {
+    const cid = String(params.city_id ?? '')
+    const tx = Number(params.x)
+    const ty = Number(params.y)
+    const wantLocked = Boolean(params.locked)
+    const afterTile = after.cityTiles?.[cid]?.worked_tiles.find((p) => p.x === tx && p.y === ty)
+    if (afterTile && afterTile.locked === wantLocked) {
+      return {
+        status: 'confirmed',
+        summary: `已确认城市 ${cid} 在 (${tx}, ${ty}) 的市民已${wantLocked ? '锁定' : '解锁'}`,
+        evidence: { city_id: cid, x: tx, y: ty, locked: afterTile.locked },
+      }
+    }
+    if (!wantLocked && after.cityTiles?.[cid] && !afterTile) {
+      return {
+        status: 'confirmed',
+        summary: `已确认城市 ${cid} 在 (${tx}, ${ty}) 的市民锁定已解除`,
+        evidence: { city_id: cid, x: tx, y: ty, locked: false },
+      }
+    }
+    if (!isFinalAttempt) return { status: 'pending', summary: '等待市民锁定状态更新...', evidence: {} }
+    return {
+      status: 'unverified',
+      summary: `已提交市民${wantLocked ? '锁定' : '解锁'} (${tx}, ${ty})，但读回状态未确认变化，保留未核验`,
+      evidence: { city_id: cid, x: tx, y: ty, want_locked: wantLocked, observed: afterTile || null },
+    }
+  }
+
   if (
     actionCode === 'build_improvement' ||
     actionCode === 'repair_improvement' ||
+    actionCode === 'remove_feature' ||
+    actionCode === 'harvest_resource' ||
     actionCode === 'rush_wonder' ||
     actionCode === 'rush_district'
   ) {
@@ -682,7 +792,11 @@ export function evaluateActionEvidence(
           ? !aTask.can_build_here.includes('REPAIR')
           : actionCode === 'build_improvement'
             ? !aTask.can_build_here.includes(String(params.item || ''))
-            : false)
+            : actionCode === 'remove_feature'
+              ? Boolean(bTask.can_remove_feature && !aTask.can_remove_feature) || Boolean(bTask.feature && !aTask.feature)
+              : actionCode === 'harvest_resource'
+                ? Boolean(bTask.can_harvest_resource && !aTask.can_harvest_resource) || Boolean(bTask.resource && !aTask.resource)
+                : false)
     )
     const movesDropped = Boolean(bUnit && (!aUnit || aUnit.moves < bUnit.moves))
     if (!aUnit || chargesDropped || canHereCleared || movesDropped) {
@@ -691,11 +805,15 @@ export function evaluateActionEvidence(
         summary:
           actionCode === 'repair_improvement'
             ? `已确认完成地块改良设施修复`
-            : actionCode === 'rush_wonder'
-              ? `已确认消耗建造者劳力加速奇观建造（剩余劳力 ${aTask?.charges ?? 0}）`
-              : actionCode === 'rush_district'
-                ? `已确认消耗建造者劳力加速区域建造（剩余劳力 ${aTask?.charges ?? 0}）`
-                : `已确认修建改良 ${String(params.item || '')}（剩余劳力 ${aTask?.charges ?? 0}）`,
+            : actionCode === 'remove_feature'
+              ? `已确认清除地块地貌/砍树（剩余劳力 ${aTask?.charges ?? 0}）`
+              : actionCode === 'harvest_resource'
+                ? `已确认收获地块加成资源（剩余劳力 ${aTask?.charges ?? 0}）`
+                : actionCode === 'rush_wonder'
+                  ? `已确认消耗建造者劳力加速奇观建造（剩余劳力 ${aTask?.charges ?? 0}）`
+                  : actionCode === 'rush_district'
+                    ? `已确认消耗建造者劳力加速区域建造（剩余劳力 ${aTask?.charges ?? 0}）`
+                    : `已确认修建改良 ${String(params.item || '')}（剩余劳力 ${aTask?.charges ?? 0}）`,
         evidence: {
           unit_id: uid,
           charges_before: bTask?.charges ?? null,

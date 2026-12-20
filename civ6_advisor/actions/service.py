@@ -709,6 +709,76 @@ class ActionService:
                     "favor": int(float(wc[1])) if wc[1] else 0,
                     "resolutions": resolutions,
                 }
+        if len(extra) >= 37 and extra[36]:
+            city_tiles = {}
+            for row in filter(None, extra[36].split(";")):
+                parts_t = row.split("~", 3)
+                if len(parts_t) >= 4 and parts_t[0]:
+                    worked = []
+                    for entry in filter(None, parts_t[1].split("/")):
+                        wp = entry.split("_")
+                        if len(wp) >= 3:
+                            worked.append({"x": int(wp[0]), "y": int(wp[1]), "locked": wp[2] == "1"})
+                    purchasable = []
+                    for entry in filter(None, parts_t[2].split("/")):
+                        pp = entry.split("_")
+                        if len(pp) >= 3:
+                            purchasable.append({"x": int(pp[0]), "y": int(pp[1]), "cost": int(float(pp[2]))})
+                    swappable = []
+                    for entry in filter(None, parts_t[3].split("/")):
+                        sp = entry.split("_")
+                        if len(sp) >= 3:
+                            swappable.append({"x": int(sp[0]), "y": int(sp[1]), "owner_city_id": int(sp[2])})
+                    city_tiles[parts_t[0]] = {
+                        "worked_tiles": worked,
+                        "purchasable_plots": purchasable,
+                        "swappable_plots": swappable,
+                    }
+            if city_tiles:
+                result["city_tiles"] = city_tiles
+        if len(extra) >= 38 and extra[37]:
+            by_unit = {bt["unit_id"]: bt for bt in result["builder_tasks"]}
+            builder_chops = []
+            for row in filter(None, extra[37].split(";")):
+                parts_b = row.split("~", 5)
+                if len(parts_b) >= 6 and parts_b[0].isdigit():
+                    uid = int(parts_b[0])
+                    can_rf = parts_b[1] == "1"
+                    can_hr = parts_b[2] == "1"
+                    feat = parts_b[3] or None
+                    res = parts_b[4] or None
+                    nearby_chops = []
+                    for entry in filter(None, parts_b[5].split("/")):
+                        # Format: x_y_kind_code_dist_ownerCityId (code may contain underscores like FEATURE_FOREST)
+                        cp = entry.split("_")
+                        if len(cp) >= 6:
+                            nearby_chops.append({
+                                "x": int(cp[0]),
+                                "y": int(cp[1]),
+                                "kind": cp[2],
+                                "code": "_".join(cp[3:-2]),
+                                "distance": int(cp[-2]),
+                                "owner_city_id": int(cp[-1]),
+                            })
+                    chop_info = {
+                        "unit_id": uid,
+                        "can_remove_feature": can_rf,
+                        "can_harvest_resource": can_hr,
+                        "feature": feat,
+                        "resource": res,
+                        "nearby_chops": nearby_chops,
+                    }
+                    builder_chops.append(chop_info)
+                    if uid in by_unit:
+                        by_unit[uid].update({
+                            "can_remove_feature": can_rf,
+                            "can_harvest_resource": can_hr,
+                            "feature": feat,
+                            "resource": res,
+                            "nearby_chops": nearby_chops,
+                        })
+            if builder_chops:
+                result["builder_chops"] = builder_chops
         return result
 
     def inspect_map(self, game):

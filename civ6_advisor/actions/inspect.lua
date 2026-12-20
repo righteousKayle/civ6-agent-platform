@@ -160,6 +160,31 @@ local function inspect()
                 end
             end
         end
+        local okCh, charges = pcall(targetUnit.GetBuildCharges, targetUnit)
+        if okCh and type(charges) == "number" and charges > 0 then
+            local ux, uy = targetUnit:GetX(), targetUnit:GetY()
+            local xyParams = {}
+            if UnitOperationTypes.PARAM_X ~= nil and UnitOperationTypes.PARAM_Y ~= nil then
+                xyParams[UnitOperationTypes.PARAM_X] = ux
+                xyParams[UnitOperationTypes.PARAM_Y] = uy
+            end
+            for _, entry in ipairs({{"remove_feature", "REMOVE_FEATURE"}, {"harvest_resource", "HARVEST_RESOURCE"}}) do
+                local op = UnitOperationTypes[entry[2]]
+                if not op and GameInfo.UnitOperations then
+                    local row = GameInfo.UnitOperations["UNITOPERATION_" .. entry[2]]
+                    op = row and row.Hash
+                end
+                if op then
+                    local okOp, canOp = pcall(UnitManager.CanStartOperation, targetUnit, op, nil, xyParams)
+                    if not (okOp and canOp) then
+                        okOp, canOp = pcall(UnitManager.CanStartOperation, targetUnit, op, nil, {})
+                    end
+                    if okOp and canOp then
+                        table.insert(acts, entry[1])
+                    end
+                end
+            end
+        end
         return acts
     end
     local readyUnit = player:GetUnits():GetFirstReadyUnit()
@@ -2191,6 +2216,321 @@ local function inspect()
         }, "~")
     end)
 
+    -- Extra[36]: Per-city citizen worked/locked tiles, purchasable plots, and swappable plots
+    local cityTileMgmtRows = {}
+    pcall(function()
+        local function queryFlag(citizens, names, plot)
+            if not citizens then return nil end
+            local px, py = plot:GetX(), plot:GetY()
+            local pid = plot.GetIndex and plot:GetIndex() or nil
+            for _, name in ipairs(names) do
+                local fn = citizens[name]
+                if type(fn) == "function" then
+                    local ok, val = pcall(fn, citizens, px, py)
+                    if ok and type(val) == "boolean" then return val end
+                    if pid ~= nil then
+                        ok, val = pcall(fn, citizens, pid)
+                        if ok and type(val) == "boolean" then return val end
+                    end
+                end
+            end
+            return nil
+        end
+
+        local function ownerCityIdOf(plot)
+            if Cities and Cities.GetPlotPurchaseCity then
+                local okC, ownerCity = pcall(Cities.GetPlotPurchaseCity, plot)
+                if okC and ownerCity and ownerCity.GetID then
+                    return ownerCity:GetID()
+                end
+            end
+            if plot.GetWorkingCity then
+                local okW, wCity = pcall(plot.GetWorkingCity, plot)
+                if okW and wCity and wCity.GetID then
+                    return wCity:GetID()
+                end
+            end
+            return nil
+        end
+
+        local purchaseCmd = CityCommandTypes and CityCommandTypes.PURCHASE or nil
+        local swapCmd = CityCommandTypes and CityCommandTypes.SWAP_TILE_OWNER or nil
+        local balance = 0
+        if player.GetTreasury then
+            local okB, bal = pcall(player:GetTreasury().GetGoldBalance, player:GetTreasury())
+            if okB and type(bal) == "number" then balance = bal end
+        end
+
+        local function canPurchasePlot(city, plot)
+            if not purchaseCmd then return false end
+            local px, py = plot:GetX(), plot:GetY()
+            local pid = plot:GetIndex()
+            local candidates = {}
+            if CityCommandTypes.PARAM_PLOT_PURCHASE ~= nil then
+                if CityCommandTypes.PARAM_X ~= nil and CityCommandTypes.PARAM_Y ~= nil then
+                    table.insert(candidates, {[CityCommandTypes.PARAM_PLOT_PURCHASE] = true, [CityCommandTypes.PARAM_X] = px, [CityCommandTypes.PARAM_Y] = py})
+                    table.insert(candidates, {[CityCommandTypes.PARAM_PLOT_PURCHASE] = 1, [CityCommandTypes.PARAM_X] = px, [CityCommandTypes.PARAM_Y] = py})
+                end
+                table.insert(candidates, {[CityCommandTypes.PARAM_PLOT_PURCHASE] = pid})
+            end
+            if CityCommandTypes.PARAM_PLOT_ID ~= nil then
+                table.insert(candidates, {[CityCommandTypes.PARAM_PLOT_ID] = pid})
+            end
+            if CityCommandTypes.PARAM_X ~= nil and CityCommandTypes.PARAM_Y ~= nil then
+                table.insert(candidates, {[CityCommandTypes.PARAM_X] = px, [CityCommandTypes.PARAM_Y] = py})
+            end
+            for _, cand in ipairs(candidates) do
+                local okS, canS = pcall(CityManager.CanStartCommand, city, purchaseCmd, false, cand, true)
+                if okS and canS then return true end
+            end
+            return false
+        end
+
+        local function canSwapPlot(city, plot)
+            if not swapCmd then return false end
+            local px, py = plot:GetX(), plot:GetY()
+            local pid = plot:GetIndex()
+            local candidates = {}
+            if CityCommandTypes.PARAM_PLOT_ID ~= nil then
+                table.insert(candidates, {[CityCommandTypes.PARAM_PLOT_ID] = pid})
+            end
+            if CityCommandTypes.PARAM_X ~= nil and CityCommandTypes.PARAM_Y ~= nil then
+                table.insert(candidates, {[CityCommandTypes.PARAM_X] = px, [CityCommandTypes.PARAM_Y] = py})
+            end
+            for _, cand in ipairs(candidates) do
+                local okS, canS = pcall(CityManager.CanStartCommand, city, swapCmd, false, cand, true)
+                if okS and canS then return true end
+            end
+            return false
+        end
+
+        for _, city in player:GetCities():Members() do
+            local cid = city:GetID()
+            local cx, cy = city:GetX(), city:GetY()
+            local citizens = city.GetCitizens and city:GetCitizens() or nil
+            local cityGold = city.GetGold and city:GetGold() or nil
+            local workedList, purchList, swapList = {}, {}, {}
+
+            local seenPlot = {}
+            for dx = -3, 3 do
+                for dy = -3, 3 do
+                    local px, py = cx + dx, cy + dy
+                    if Map.GetPlot then
+                        local plot = Map.GetPlot(px, py)
+                        if plot then
+                            local pid = plot:GetIndex()
+                            if not seenPlot[pid] and Map.GetPlotDistance(cx, cy, plot:GetX(), plot:GetY()) <= 3 then
+                                seenPlot[pid] = true
+                                local rx, ry = plot:GetX(), plot:GetY()
+                                local owner = plot:GetOwner()
+                                if owner == me then
+                                    local oCityId = ownerCityIdOf(plot)
+                                    if (rx ~= cx or ry ~= cy) and (oCityId == nil or oCityId == cid) then
+                                        local isWorked = queryFlag(citizens, {"IsPlotWorked"}, plot)
+                                        local isLocked = queryFlag(citizens, {"IsPlotLocked", "IsForcedWorking", "IsPlotForced"}, plot)
+                                        if isWorked == true or isLocked == true then
+                                            table.insert(workedList, table.concat({rx, ry, isLocked == true and "1" or "0"}, "_"))
+                                        end
+                                    elseif oCityId ~= nil and oCityId ~= cid and canSwapPlot(city, plot) then
+                                        table.insert(swapList, table.concat({rx, ry, oCityId}, "_"))
+                                    end
+                                elseif owner == -1 and canPurchasePlot(city, plot) then
+                                    local cost = 0
+                                    if cityGold and cityGold.GetPlotPurchaseCost then
+                                        local okC, cVal = pcall(cityGold.GetPlotPurchaseCost, cityGold, pid)
+                                        if okC and type(cVal) == "number" then cost = math.floor(cVal + 0.5) end
+                                    end
+                                    if cost > 0 and (balance >= cost or #purchList < 18) then
+                                        table.insert(purchList, {x = rx, y = ry, cost = cost})
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+
+            table.sort(purchList, function(a, b)
+                if a.cost ~= b.cost then return a.cost < b.cost end
+                if a.x ~= b.x then return a.x < b.x end
+                return a.y < b.y
+            end)
+            local purchStrs = {}
+            for i = 1, math.min(#purchList, 18) do
+                table.insert(purchStrs, table.concat({purchList[i].x, purchList[i].y, purchList[i].cost}, "_"))
+            end
+
+            if #workedList > 0 or #purchStrs > 0 or #swapList > 0 then
+                table.insert(cityTileMgmtRows, table.concat({
+                    cid,
+                    table.concat(workedList, "/"),
+                    table.concat(purchStrs, "/"),
+                    table.concat(swapList, "/"),
+                }, "~"))
+            end
+        end
+    end)
+
+    -- Extra[37]: Builder chop / harvest / clear capabilities and nearby chop/harvest targets
+    local builderExtraRows = {}
+    pcall(function()
+        local removeFeatOp = UnitOperationTypes and UnitOperationTypes.REMOVE_FEATURE or nil
+        if not removeFeatOp and GameInfo.UnitOperations and GameInfo.UnitOperations.UNITOPERATION_REMOVE_FEATURE then
+            removeFeatOp = GameInfo.UnitOperations.UNITOPERATION_REMOVE_FEATURE.Hash
+        end
+        local harvestOp = UnitOperationTypes and UnitOperationTypes.HARVEST_RESOURCE or nil
+        if not harvestOp and GameInfo.UnitOperations and GameInfo.UnitOperations.UNITOPERATION_HARVEST_RESOURCE then
+            harvestOp = GameInfo.UnitOperations.UNITOPERATION_HARVEST_RESOURCE.Hash
+        end
+
+        local function canOpAtCurrent(unit, op)
+            if not op then return false end
+            local ux, uy = unit:GetX(), unit:GetY()
+            local xyParams = {}
+            if UnitOperationTypes.PARAM_X ~= nil and UnitOperationTypes.PARAM_Y ~= nil then
+                xyParams[UnitOperationTypes.PARAM_X] = ux
+                xyParams[UnitOperationTypes.PARAM_Y] = uy
+            end
+            local ok1, can1 = pcall(UnitManager.CanStartOperation, unit, op, nil, xyParams)
+            if ok1 and can1 then return true end
+            local ok2, can2 = pcall(UnitManager.CanStartOperation, unit, op, nil, {})
+            return ok2 and can2
+        end
+
+        local function ownerCityIdOf(plot)
+            if Cities and Cities.GetPlotPurchaseCity then
+                local okC, c = pcall(Cities.GetPlotPurchaseCity, plot)
+                if okC and c and c.GetID then return c:GetID() end
+            end
+            return -1
+        end
+
+        local playerTechs = player:GetTechs()
+        local playerResources = player.GetResources and player:GetResources() or nil
+        local chopCandidates = {}
+        local seenChop = {}
+        local removableFeatures = {
+            FEATURE_FOREST = true,
+            FEATURE_JUNGLE = true,
+            FEATURE_MARSH = true,
+        }
+        local ownCivilians = {}
+        for _, u in player:GetUnits():Members() do
+            local uInfo = GameInfo.Units and GameInfo.Units[u:GetType()]
+            if uInfo and (uInfo.FormationClass == "FORMATION_CLASS_CIVILIAN" or uInfo.BuildCharges and uInfo.BuildCharges > 0) then
+                ownCivilians[u:GetX() .. "," .. u:GetY()] = u:GetID()
+            end
+        end
+
+        for _, city in player:GetCities():Members() do
+            local cx, cy = city:GetX(), city:GetY()
+            for dx = -3, 3 do
+                for dy = -3, 3 do
+                    local plot = Map.GetPlot and Map.GetPlot(cx + dx, cy + dy) or nil
+                    if plot and plot:GetOwner() == me then
+                        local pid = plot:GetIndex()
+                        if not seenChop[pid] then
+                            seenChop[pid] = true
+                            local px, py = plot:GetX(), plot:GetY()
+                            local hasDist = (plot.GetDistrictType and plot:GetDistrictType() >= 0) or false
+                            local hasWonder = (plot.GetWonderType and plot:GetWonderType() >= 0) or false
+                            if not hasDist and not hasWonder then
+                                local oCityId = ownerCityIdOf(plot)
+                                local fIdx = plot.GetFeatureType and plot:GetFeatureType() or -1
+                                local fRow = (fIdx >= 0 and GameInfo.Features) and GameInfo.Features[fIdx] or nil
+                                if fRow and removableFeatures[fRow.FeatureType] then
+                                    local techReq = fRow.RemoveTech
+                                    local unlocked = not techReq or techReq == ""
+                                    if not unlocked and GameInfo.Technologies and GameInfo.Technologies[techReq] then
+                                        local okT, hasT = pcall(playerTechs.HasTech, playerTechs, GameInfo.Technologies[techReq].Index)
+                                        unlocked = okT and hasT == true
+                                    end
+                                    if unlocked then
+                                        table.insert(chopCandidates, {
+                                            x = px, y = py, kind = "FEATURE", code = fRow.FeatureType, ownerCityId = oCityId
+                                        })
+                                    end
+                                end
+                                local rIdx = plot.GetResourceType and plot:GetResourceType() or -1
+                                local rRow = (rIdx >= 0 and GameInfo.Resources) and GameInfo.Resources[rIdx] or nil
+                                if rRow and rRow.ResourceClassType == "RESOURCECLASS_BONUS" then
+                                    local resVis = true
+                                    if playerResources and playerResources.IsResourceVisible then
+                                        local okV, vis = pcall(playerResources.IsResourceVisible, playerResources, rIdx)
+                                        if okV then resVis = vis end
+                                    end
+                                    local harvestTech = rRow.HarvestTech
+                                    local unlocked = not harvestTech or harvestTech == ""
+                                    if not unlocked and GameInfo.Technologies and GameInfo.Technologies[harvestTech] then
+                                        local okT, hasT = pcall(playerTechs.HasTech, playerTechs, GameInfo.Technologies[harvestTech].Index)
+                                        unlocked = okT and hasT == true
+                                    end
+                                    if resVis and unlocked then
+                                        table.insert(chopCandidates, {
+                                            x = px, y = py, kind = "RESOURCE", code = rRow.ResourceType, ownerCityId = oCityId
+                                        })
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        for _, u in player:GetUnits():Members() do
+            local okC, charges = pcall(u.GetBuildCharges, u)
+            if okC and type(charges) == "number" and charges > 0 then
+                local ux, uy = u:GetX(), u:GetY()
+                local curPlot = Map.GetPlot and Map.GetPlot(ux, uy) or nil
+                local featCode, resCode = "", ""
+                if curPlot then
+                    local fIdx = curPlot.GetFeatureType and curPlot:GetFeatureType() or -1
+                    local fRow = (fIdx >= 0 and GameInfo.Features) and GameInfo.Features[fIdx] or nil
+                    if fRow then featCode = fRow.FeatureType or "" end
+                    local rIdx = curPlot.GetResourceType and curPlot:GetResourceType() or -1
+                    local rRow = (rIdx >= 0 and GameInfo.Resources) and GameInfo.Resources[rIdx] or nil
+                    if rRow then resCode = rRow.ResourceType or "" end
+                end
+                local canRF = canOpAtCurrent(u, removeFeatOp)
+                local canHR = canOpAtCurrent(u, harvestOp)
+                local nearby = {}
+                local uid = u:GetID()
+                for _, cand in ipairs(chopCandidates) do
+                    local occ = ownCivilians[cand.x .. "," .. cand.y]
+                    if not (cand.x == ux and cand.y == uy) and (occ == nil or occ == uid) then
+                        local dist = Map.GetPlotDistance(ux, uy, cand.x, cand.y)
+                        table.insert(nearby, {
+                            x = cand.x, y = cand.y, kind = cand.kind, code = cand.code,
+                            dist = dist, ownerCityId = cand.ownerCityId,
+                        })
+                    end
+                end
+                table.sort(nearby, function(a, b)
+                    if a.dist ~= b.dist then return a.dist < b.dist end
+                    if a.kind ~= b.kind then return a.kind < b.kind end
+                    if a.x ~= b.x then return a.x < b.x end
+                    return a.y < b.y
+                end)
+                local nearStrs = {}
+                for i = 1, math.min(#nearby, 12) do
+                    local t = nearby[i]
+                    table.insert(nearStrs, table.concat({
+                        t.x, t.y, t.kind, t.code, t.dist, t.ownerCityId
+                    }, "_"))
+                end
+                table.insert(builderExtraRows, table.concat({
+                    uid,
+                    canRF and "1" or "0",
+                    canHR and "1" or "0",
+                    featCode,
+                    resCode,
+                    table.concat(nearStrs, "/"),
+                }, "~"))
+            end
+        end
+    end)
+
     return table.concat({"observed", tostring(player:IsTurnActive()), blocking, tostring(UI.CanEndTurn()),
         tostring(finished),
         tech and tech.TechnologyType or "", civic and civic.CivicType or "",
@@ -2214,7 +2554,8 @@ local function inspect()
         table.concat(activeWonderSitesList, ";"), mapInfoStr,
         table.concat(activeDistrictSitesList, ";"), table.concat(victoryRows, ";"), militaryStrength, terminal, techCount, civicCount, table.concat(buildOptionRows, ";"), table.concat(researchDetails, ";"),
         table.concat(cityStatusRows, ";"), table.concat(strategicCtxParts, ","),
-        religionExtrasStr, table.concat(spyTasksList, ";"), congressStr}, "|")
+        religionExtrasStr, table.concat(spyTasksList, ";"), congressStr,
+        table.concat(cityTileMgmtRows, ";"), table.concat(builderExtraRows, ";")}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end

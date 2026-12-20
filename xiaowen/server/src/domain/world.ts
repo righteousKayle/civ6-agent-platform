@@ -93,6 +93,8 @@ export interface WorldState {
   visibleHostiles: NonNullable<LiveInspectResult['visible_hostiles']>
   attackOptions: NonNullable<LiveInspectResult['attack_options']>
   builderTasks: NonNullable<LiveInspectResult['builder_tasks']>
+  builderChops?: NonNullable<LiveInspectResult['builder_chops']>
+  cityTiles?: LiveInspectResult['city_tiles']
   placementCandidates?: NonNullable<LiveInspectResult['placement_candidates']>
   cityDistricts?: Record<string, string[]>
   builtWonders?: NonNullable<LiveInspectResult['built_wonders']>
@@ -327,6 +329,8 @@ export function buildWorldStateFromBridge(
     visibleHostiles: Array.isArray(inspect.visible_hostiles) ? [...inspect.visible_hostiles] : [],
     attackOptions: Array.isArray(inspect.attack_options) ? [...inspect.attack_options] : [],
     builderTasks: Array.isArray(inspect.builder_tasks) ? [...inspect.builder_tasks] : [],
+    builderChops: Array.isArray(inspect.builder_chops) ? [...inspect.builder_chops] : undefined,
+    cityTiles: inspect.city_tiles || undefined,
     placementCandidates: Array.isArray(inspect.placement_candidates) ? [...inspect.placement_candidates] : [],
     cityDistricts: inspect.city_districts || {},
     builtWonders: Array.isArray(inspect.built_wonders) ? [...inspect.built_wonders] : [],
@@ -480,6 +484,8 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     available_policies: w.availablePolicies,
     available_governments: w.availableGovernments,
     builder_tasks: w.builderTasks,
+    builder_chops: w.builderChops,
+    city_tiles: w.cityTiles,
     placement_candidates: w.placementCandidates,
     city_districts: w.cityDistricts,
     built_wonders: w.builtWonders,

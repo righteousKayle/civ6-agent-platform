@@ -149,9 +149,13 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - needs_research=true 时输出 research，parameters={"item":"TECH_..."}；
    - needs_civic=true 时输出 civic，parameters={"item":"CIVIC_..."}；
    - needs_production=true 或需要切换城市生产队列（包括抢建世界奇观、拍专业区域、或临时切换回已放置未完成的奇观/区域再切回原项目）时输出 set_production：
-     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项；注意 available_production 仅列可切换项，故意不包含城市当前正在建造的项目，看到当前项目不在列表中属正常现象，非数据不一致）；
+     * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项；若希望追加到队列末尾而非替换当前项目，可附加 "append": true；注意 available_production 仅列可切换项，故意不包含城市当前正在建造的项目，看到当前项目不在列表中属正常现象，非数据不一致）；
      * 新拍世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
      * 恢复已拍下但暂停施工的奇观或专业区域：从 resumable_sites（或 active_wonder_sites / active_district_sites）挑选对应城市的 item 及真实坐标，parameters={"city_id":数字,"item":"...","x":真实x,"y":真实y}；
+   - 城市地块与市民管理（依据 city_tiles）：
+     * 购买地块：从 city_tiles[city_id].purchasable_plots 中选择且确保金币余额足够时输出 purchase_plot，parameters={"city_id":城市ID,"x":x,"y":y}（如抢关键资源/奇观格/高相邻格）；
+     * 交换地块归属（切地）：从 city_tiles[city_id].swappable_plots 中选择输出 swap_tile，parameters={"city_id":目标接收城市ID,"x":x,"y":y}（如把邻城的森林/石头切给目标城砍树加速奇观/区域）；
+     * 锁定/解锁市民：从 city_tiles[city_id].worked_tiles 调整需要锁定或释放的地块，输出 manage_citizen，parameters={"city_id":城市ID,"x":x,"y":y,"locked":true|false}。
    - 需要紧急补兵、扩张、改良地块、发展宗教或尽快获得建筑收益时，比较即时购买与排队生产。可对 purchase_options 中该城市的候选输出 purchase_item，parameters={"city_id":数字,"item":"...","currency":"gold|faith"}，按候选填写实际币种。分别核算金币和信仰余额，考虑升级、伟人赞助等开支和玩家的储备要求。正在生产的城市也可购买。跳过 blocked_actions_this_turn 中已拒绝的城市、物品和币种组合。
    - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
    - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
@@ -167,14 +171,14 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
    - 若 great_people 中有 can_recruit=true，可输出 recruit_great_person（{"individual_id":数字}）或 reject_great_person；符合赞助条件时可输出 patronize_great_person（{"individual_id":数字,"currency":"gold|faith"}）。
 7. 单位操作（只针对 actionable_units 中有剩余移动力的单位，以及 attack_options / unit_upgrades / unit_promotions）：
    - 经验晋升使用 unit_promotions 的具体选项，尽早兑现，优先于普通探索或待命。兵种换代只使用 unit_upgrades，比较金钱、战略资源和战术价值。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
-   - 仅传 unit_id（禁止额外传 x/y）：found_city / explore / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder 或 rush_district 时，可直接输出该指令消耗劳力加速在建奇观或区域；
+   - 仅传 unit_id（禁止额外传 x/y）：found_city / explore / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
    - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
    - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
    - 商人（UNIT_TRADER）发起商路不需要先 move_unit 走到目标城市：只要 trade.capacity > trade.used 且 trade.targets 中存在合法目标（legal !== false，含己方城市 domestic 内商与和平他国/城邦 foreign 外商），直接在当前起始城输出 trade_route，parameters={"unit_id":对应商人ID,"x":目标x,"y":目标y}（目标带 unit_id 时须与之一致），并结合预期产出 yields、目的城收益 dest_yields、实际路径 path_length、往返次数 trips 与预计总耗时 turns 权衡选择；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标格距离大于移动力就误判无法发起商路而跳过；仅当无合法商路目标或商路槽已满时才使用 skip_unit。
 8. 建造者（UNIT_BUILDER）禁止输出 explore，必须查看 builder_tasks 与 decision_hints 中的安全状态：
    - 安全优先：若当前暴露在敌方 2 格威胁范围内（或本回合护卫将离开），优先 move_unit 撤回可达己方城市或静止护卫格；若已在城内/受护卫格且所有改良目标都处于威胁范围，应直接输出 skip_unit 原地待命，不要冒险出城。
-   - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets 输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
+   - 安全时先执行 leader_plan：若 available_inplace_actions 含 rush_wonder / rush_district 优先原地加速；若 leader_plan.active 给出已开工奇观真实坐标 site 且工人不在该格，优先输出 move_unit 前往该 site（即使当前格可建农田）；需要砍树/清地貌/收资源加速奇观、开拓者或关键项目时，可先配合 swap_tile / set_production（设 defer_end_turn=true）切地或切队列，下一阶段再对 can_remove_feature=true 的格输出 remove_feature，或对 can_harvest_resource=true 的格输出 harvest_resource（亦可从 nearby_chops 挑选目标 move_unit 前往）；预留劳力可 skip_unit 并注明复核条件。没有专项任务时按以下顺序安排：can_build_here 含 "REPAIR" → repair_improvement；can_build_here 非空 → build_improvement；否则挑选安全的 nearby_targets（或高价值 nearby_chops）输出 move_unit；无安全任务时输出 skip_unit 并说明恢复条件。
 9. 开拓者优先在可建城时建城，否则从安全的 settler_sites 选择地点并输出 move_unit；若附近候选地均处于敌军威胁范围且无护航，应保留 skip_unit 或撤回安全区域。
 10. 回合结束与同回合分步：
    - 如果本批步骤执行完即可结束本回合，在 steps 最后追加一条 action_code="end_turn"、parameters={}，并设 "defer_end_turn": false；
@@ -204,7 +208,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
     {
       "kind": "dialogue | diplomacy | government | policy | research | civic | production | envoy | governor | great_person | religion | unit | end_turn",
       "unit_id": 0,
-      "action_code": "respond_to_dialogue | open_diplomacy | respond_to_deal | propose_exchange | change_government | set_policy_slot | research | civic | set_production | purchase_item | send_envoy | appoint_governor | assign_governor | promote_governor | recruit_great_person | choose_pantheon | choose_dedication | found_city | build_improvement | repair_improvement | rush_wonder | rush_district | move_unit | melee_attack | ranged_attack | city_ranged_attack | upgrade_unit | promote_unit | trade_route | explore | skip_unit | end_turn ...",
+      "action_code": "respond_to_dialogue | open_diplomacy | respond_to_deal | propose_exchange | change_government | set_policy_slot | research | civic | set_production | purchase_item | purchase_plot | swap_tile | manage_citizen | send_envoy | appoint_governor | assign_governor | promote_governor | recruit_great_person | choose_pantheon | choose_dedication | found_city | build_improvement | repair_improvement | remove_feature | harvest_resource | rush_wonder | rush_district | move_unit | melee_attack | ranged_attack | city_ranged_attack | upgrade_unit | promote_unit | trade_route | explore | skip_unit | end_turn ...",
       "action_label": "简明中文动作，例如：建造世界奇观金字塔于(12,18) / 向马其顿派遣代表团 / 任命总督马格努斯 / 研发炼铁术 / 结束本回合",
       "parameters": {},
       "target": "目标说明",
@@ -644,6 +648,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     religion: inspect.religion || null,
     ...(inspect.spy_tasks?.length ? { spy_tasks: inspect.spy_tasks } : {}),
     ...(inspect.world_congress ? { world_congress: inspect.world_congress } : {}),
+    ...(inspect.city_tiles && Object.keys(inspect.city_tiles).length > 0 ? { city_tiles: inspect.city_tiles } : {}),
     trade: inspect.trade || null,
     visible_hostiles: inspect.visible_hostiles || [],
     ...(params.userInstruction ? { user_instruction: params.userInstruction } : {}),
@@ -1528,9 +1533,97 @@ export function normalizeTurnAdviceFromModelStream(
       continue
     }
 
+    if (actionCode === 'purchase_plot') {
+      const cid = Number(rawParams.city_id || 0)
+      const tx = Number(rawParams.x)
+      const ty = Number(rawParams.y)
+      if (!cid || !Number.isInteger(tx) || !Number.isInteger(ty)) continue
+      const plotKey = `purchase_plot:${cid}:${tx}:${ty}`
+      if (seenKeys.has(plotKey)) continue
+      const cityTileInfo = inspect.city_tiles?.[String(cid)]
+      const candidate = cityTileInfo?.purchasable_plots.find((p) => p.x === tx && p.y === ty)
+      if (cityTileInfo && !candidate) continue
+      const gold = inspect.economy?.gold
+      if (candidate && typeof gold === 'number' && gold < candidate.cost) continue
+      const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
+      seenKeys.add(plotKey)
+      addModelStep({
+        unit_id: cid,
+        unit_name: cityName,
+        unit_type: '城市地块',
+        coords: `(${tx}, ${ty})`,
+        action_code: 'purchase_plot',
+        action_label: String(obj.action_label || `${cityName} 购买地块 (${tx}, ${ty})`),
+        parameters: { city_id: cid, x: tx, y: ty },
+        target: `${cityName} @ (${tx}, ${ty})`,
+        urgency,
+        reason: String(
+          obj.reason ||
+            (candidate ? `花费 ${candidate.cost} 金币为 ${cityName} 购入地块 (${tx}, ${ty})` : `为 ${cityName} 购买地块 (${tx}, ${ty})`),
+        ),
+      })
+      continue
+    }
+
+    if (actionCode === 'swap_tile') {
+      const cid = Number(rawParams.city_id || 0)
+      const tx = Number(rawParams.x)
+      const ty = Number(rawParams.y)
+      if (!cid || !Number.isInteger(tx) || !Number.isInteger(ty)) continue
+      const swapKey = `swap_tile:${cid}:${tx}:${ty}`
+      if (seenKeys.has(swapKey)) continue
+      const cityTileInfo = inspect.city_tiles?.[String(cid)]
+      const candidate = cityTileInfo?.swappable_plots.find((p) => p.x === tx && p.y === ty)
+      if (cityTileInfo && !candidate) continue
+      const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
+      seenKeys.add(swapKey)
+      addModelStep({
+        unit_id: cid,
+        unit_name: cityName,
+        unit_type: '城市地块',
+        coords: `(${tx}, ${ty})`,
+        action_code: 'swap_tile',
+        action_label: String(obj.action_label || `将 (${tx}, ${ty}) 划归 ${cityName}`),
+        parameters: { city_id: cid, x: tx, y: ty },
+        target: `${cityName} @ (${tx}, ${ty})`,
+        urgency,
+        reason: String(obj.reason || `交换地块归属至 ${cityName} 以配合工作、砍树或建设`),
+      })
+      continue
+    }
+
+    if (actionCode === 'manage_citizen') {
+      const cid = Number(rawParams.city_id || 0)
+      const tx = Number(rawParams.x)
+      const ty = Number(rawParams.y)
+      const locked = rawParams.locked
+      if (!cid || !Number.isInteger(tx) || !Number.isInteger(ty) || typeof locked !== 'boolean') continue
+      const lockKey = `manage_citizen:${cid}:${tx}:${ty}`
+      if (seenKeys.has(lockKey)) continue
+      const cityTileInfo = inspect.city_tiles?.[String(cid)]
+      const existing = cityTileInfo?.worked_tiles.find((p) => p.x === tx && p.y === ty)
+      if (existing && existing.locked === locked) continue
+      const cityName = params.cities.find((c) => c.id === cid)?.name || `城市 ${cid}`
+      seenKeys.add(lockKey)
+      addModelStep({
+        unit_id: cid,
+        unit_name: cityName,
+        unit_type: '市民管理',
+        coords: `(${tx}, ${ty})`,
+        action_code: 'manage_citizen',
+        action_label: String(obj.action_label || `${cityName} ${locked ? '锁定' : '解锁'}市民 (${tx}, ${ty})`),
+        parameters: { city_id: cid, x: tx, y: ty, locked },
+        target: `${cityName} @ (${tx}, ${ty})`,
+        urgency,
+        reason: String(obj.reason || `${locked ? '锁定' : '解锁'} ${cityName} 在 (${tx}, ${ty}) 的市民工作分配`),
+      })
+      continue
+    }
+
     if (actionCode === 'set_production') {
       const cid = Number(rawParams.city_id || params.cities[0]?.id || 0)
-      if (!cid || seenKeys.has(`prod:${cid}`)) continue
+      const append = rawParams.append === true
+      if (!cid || (!append && seenKeys.has(`prod:${cid}`))) continue
       const avail = inspect.available_production?.[String(cid)] || []
       const placementCity = (inspect.placement_candidates || []).find((p) => p.city_id === cid)
       const chosen = String(rawParams.item || '').trim()
@@ -1539,7 +1632,7 @@ export function normalizeTurnAdviceFromModelStream(
         cityInspect?.production_type && cityInspect.production_type !== '-'
           ? cityInspect.production_type
           : ''
-      if (chosen && currentProd && chosen === currentProd) continue
+      if (!append && chosen && currentProd && chosen === currentProd) continue
       const matchedPlacement = placementCity?.items.find((p) => p.item === chosen)
       const matchedResumable = resumableSites.find((s) => s.city_id === cid && s.item === chosen)
 
@@ -1550,7 +1643,7 @@ export function normalizeTurnAdviceFromModelStream(
         const tile =
           matchedPlacement.valid_tiles.find((t) => t.x === reqX && t.y === reqY) ||
           matchedPlacement.valid_tiles[0]
-        seenKeys.add(`prod:${cid}`)
+        if (!append) seenKeys.add(`prod:${cid}`)
         const kindLabel = matchedPlacement.kind === 'WONDER' ? '世界奇观' : '专业区域'
         addModelStep({
           unit_id: cid,
@@ -1559,9 +1652,11 @@ export function normalizeTurnAdviceFromModelStream(
           coords: `(${tile.x}, ${tile.y})`,
           action_code: 'set_production',
           action_label: String(
-            obj.action_label || `在 (${tile.x}, ${tile.y}) 建造${kindLabel} ${translateCode(matchedPlacement.item)}`
+            obj.action_label || `${append ? '队列追加' : '在 (' + tile.x + ', ' + tile.y + ') 建造'}${kindLabel} ${translateCode(matchedPlacement.item)}`
           ),
-          parameters: { city_id: cid, item: matchedPlacement.item, x: tile.x, y: tile.y },
+          parameters: append
+            ? { city_id: cid, item: matchedPlacement.item, x: tile.x, y: tile.y, append: true }
+            : { city_id: cid, item: matchedPlacement.item, x: tile.x, y: tile.y },
           target: `${translateCode(matchedPlacement.item)} @ (${tile.x}, ${tile.y})`,
           urgency: 'high',
           reason: String(obj.reason || `按合法选址建造${kindLabel}${translateCode(matchedPlacement.item)}`),
@@ -1570,7 +1665,7 @@ export function normalizeTurnAdviceFromModelStream(
       }
 
       if (matchedResumable) {
-        seenKeys.add(`prod:${cid}`)
+        if (!append) seenKeys.add(`prod:${cid}`)
         const kindLabel = matchedResumable.kind === 'WONDER' ? '世界奇观' : '专业区域'
         addModelStep({
           unit_id: cid,
@@ -1580,14 +1675,22 @@ export function normalizeTurnAdviceFromModelStream(
           action_code: 'set_production',
           action_label: String(
             obj.action_label ||
-              `切回${kindLabel} ${translateCode(matchedResumable.item)} @ (${matchedResumable.x}, ${matchedResumable.y})`
+              `${append ? '队列追加' : '切回'}${kindLabel} ${translateCode(matchedResumable.item)} @ (${matchedResumable.x}, ${matchedResumable.y})`
           ),
-          parameters: {
-            city_id: cid,
-            item: matchedResumable.item,
-            x: matchedResumable.x,
-            y: matchedResumable.y,
-          },
+          parameters: append
+            ? {
+                city_id: cid,
+                item: matchedResumable.item,
+                x: matchedResumable.x,
+                y: matchedResumable.y,
+                append: true,
+              }
+            : {
+                city_id: cid,
+                item: matchedResumable.item,
+                x: matchedResumable.x,
+                y: matchedResumable.y,
+              },
           target: `${translateCode(matchedResumable.item)} @ (${matchedResumable.x}, ${matchedResumable.y})`,
           urgency: 'high',
           reason: String(obj.reason || `切回已放置的${kindLabel}${translateCode(matchedResumable.item)}继续施工`),
@@ -1601,15 +1704,15 @@ export function normalizeTurnAdviceFromModelStream(
           ? avail[0]
           : undefined
       if (!validItem) continue
-      seenKeys.add(`prod:${cid}`)
+      if (!append) seenKeys.add(`prod:${cid}`)
       addModelStep({
         unit_id: cid,
         unit_name: cityName,
         unit_type: '城市生产',
         coords: `ID ${cid}`,
         action_code: 'set_production',
-        action_label: String(obj.action_label || `生产 ${translateCode(validItem)}`),
-        parameters: { city_id: cid, item: validItem },
+        action_label: String(obj.action_label || `${append ? '队列追加' : '生产'} ${translateCode(validItem)}`),
+        parameters: append ? { city_id: cid, item: validItem, append: true } : { city_id: cid, item: validItem },
         target: translateCode(validItem),
         urgency: 'high',
         reason: String(obj.reason || '安排城市生产队列'),
@@ -1689,6 +1792,8 @@ export function normalizeTurnAdviceFromModelStream(
       'heal_unit',
       'sleep_unit',
       'found_city',
+      'remove_feature',
+      'harvest_resource',
       'rush_wonder',
       'rush_district',
     ]
@@ -1747,10 +1852,18 @@ export function normalizeTurnAdviceFromModelStream(
       const safeNearbyTargets = (bt?.nearby_targets || []).filter(
         (t) => !exposed(safetyWorld, t, plannedDeparting),
       )
+      const safeNearbyChops = (bt?.nearby_chops || []).filter(
+        (t) => !exposed(safetyWorld, t, plannedDeparting),
+      )
       const canSafelyBuildHere = Boolean(
         bt &&
           bt.can_build_here.length > 0 &&
           (!builderExposedNow || (bt.charges === 1 && bt.can_build_here[0] !== 'REPAIR')),
+      )
+      const canSafelyChopHere = Boolean(
+        bt &&
+          (bt.can_remove_feature || bt.can_harvest_resource || unitAvail?.includes('remove_feature') || unitAvail?.includes('harvest_resource')) &&
+          (!builderExposedNow || bt.charges === 1),
       )
       if (actionCode === 'skip_unit' && !params.userInstruction) {
         if (builderExposedNow) {
@@ -1761,7 +1874,8 @@ export function normalizeTurnAdviceFromModelStream(
           if (hasRetreat) continue
         } else if (
           !reviewingRisk &&
-          !reserved(uid) && (canSafelyBuildHere || safeNearbyTargets.length > 0)
+          !reserved(uid) &&
+          (canSafelyBuildHere || canSafelyChopHere || safeNearbyTargets.length > 0 || safeNearbyChops.length > 0)
         ) {
           continue
         }
@@ -1803,6 +1917,44 @@ export function normalizeTurnAdviceFromModelStream(
         })
         continue
       }
+      if (actionCode === 'remove_feature') {
+        const canChop = bt?.can_remove_feature === true || Boolean(unitAvail?.includes('remove_feature'))
+        if (!canChop) continue
+        seenKeys.add(`unit:${uid}`)
+        const featLabel = bt?.feature ? translateCode(bt.feature) : '地貌'
+        addModelStep({
+          unit_id: uid,
+          unit_name: unit.name,
+          unit_type: unit.type,
+          coords: `(${unit.x}, ${unit.y})`,
+          action_code: 'remove_feature',
+          action_label: String(obj.action_label || `清除 ${featLabel}`),
+          parameters: { unit_id: uid },
+          target: `${featLabel} (${unit.x}, ${unit.y})`,
+          urgency: 'high',
+          reason: String(obj.reason || `清除当前地块${featLabel}以获取一次性产能/粮食收益`),
+        })
+        continue
+      }
+      if (actionCode === 'harvest_resource') {
+        const canHarvest = bt?.can_harvest_resource === true || Boolean(unitAvail?.includes('harvest_resource'))
+        if (!canHarvest) continue
+        seenKeys.add(`unit:${uid}`)
+        const resLabel = bt?.resource ? translateCode(bt.resource) : '加成资源'
+        addModelStep({
+          unit_id: uid,
+          unit_name: unit.name,
+          unit_type: unit.type,
+          coords: `(${unit.x}, ${unit.y})`,
+          action_code: 'harvest_resource',
+          action_label: String(obj.action_label || `收获 ${resLabel}`),
+          parameters: { unit_id: uid },
+          target: `${resLabel} (${unit.x}, ${unit.y})`,
+          urgency: 'high',
+          reason: String(obj.reason || `收获当前地块${resLabel}以获取一次性产出收益`),
+        })
+        continue
+      }
       if (actionCode === 'move_unit') {
         const tx = Number(rawParams.x)
         const ty = Number(rawParams.y)
@@ -1813,12 +1965,16 @@ export function normalizeTurnAdviceFromModelStream(
           plan?.active.some((a) => a.site && a.site.x === tx && a.site.y === ty) ||
           (inspect.active_wonder_sites || []).some((s) => s.x === tx && s.y === ty)
         )
+        const isChopTarget = Boolean(
+          (bt?.nearby_chops || []).some((c) => c.x === tx && c.y === ty)
+        )
         if (
           !params.userInstruction &&
           !reviewingRisk &&
           canSafelyBuildHere &&
           !isOwnCityTile(safetyWorld, { x: tx, y: ty }) &&
-          !isActiveWonderSite
+          !isActiveWonderSite &&
+          !isChopTarget
         ) {
           continue
         }
@@ -2576,7 +2732,7 @@ export async function invokeLocalModelForQuestion(params: {
     turn: params.turnNumber,
     match_info: params.matchInfo || undefined,
     my_identity: identityHit?.identity || undefined,
-    supported_builder_actions: ['build_improvement', 'repair_improvement', 'remove_feature', 'rush_wonder', 'rush_district'],
+    supported_builder_actions: ['build_improvement', 'repair_improvement', 'remove_feature', 'harvest_resource', 'rush_wonder', 'rush_district'],
     leader_plan: params.leaderPlan || undefined,
     active_wonder_sites: params.activeWonderSites?.length ? params.activeWonderSites : undefined,
     builder_tasks: params.builderTasks?.length ? params.builderTasks : undefined,

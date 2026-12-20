@@ -350,7 +350,7 @@ function evaluateSingleFrame(
         }
       } else if (u.type === 'UNIT_BUILDER') {
         const task = w.builderTasks.find((b) => b.unit_id === u.id)
-        const spending = new Set(['build_improvement', 'remove_feature', 'rush_wonder', 'rush_district'])
+        const spending = new Set(['build_improvement', 'remove_feature', 'harvest_resource', 'rush_wonder', 'rush_district'])
         const expectedSpent = [frame, ...laterPhases].some(phase => {
           const charges = phase.world.builderTasks.find(b => b.unit_id === u.id)?.charges
           const spent = phase.submitted.filter(s => Number(s.parameters.unit_id) === u.id &&
@@ -411,12 +411,17 @@ function evaluateSingleFrame(
     const u = w.units[String(task.unit_id)]
     if (!u || u.moves <= 0) continue
     if (exposed(w, u)) continue
-    const hasWork = (task.can_build_here?.length ?? 0) > 0 || (task.nearby_targets?.length ?? 0) > 0
+    const hasWork =
+      (task.can_build_here?.length ?? 0) > 0 ||
+      Boolean(task.can_remove_feature) ||
+      Boolean(task.can_harvest_resource) ||
+      (task.nearby_targets?.length ?? 0) > 0 ||
+      (task.nearby_chops?.length ?? 0) > 0
     if (!hasWork) continue
     const worked = sameTurnActions.some(
       (s) =>
         Number(s.parameters.unit_id) === u.id &&
-        ['build_improvement', 'repair_improvement', 'remove_feature', 'move_unit', 'rush_wonder', 'rush_district'].includes(s.action_code),
+        ['build_improvement', 'repair_improvement', 'remove_feature', 'harvest_resource', 'move_unit', 'rush_wonder', 'rush_district'].includes(s.action_code),
     )
     if (!worked && !idleRiskFlags.some((f) => f.unit === u.id)) {
       missedBuilderWork++
