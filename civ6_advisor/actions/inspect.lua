@@ -1341,8 +1341,9 @@ local function inspect()
                 local function sanitizeTradeToken(v)
                     return (cleanStr(v):gsub("[/:~_|;,&=]", " "):gsub("%s+", " "):gsub("^%s+", ""):gsub("%s+$", ""))
                 end
-                local function collectOriginYields(originCity, destOwner, destCityId)
-                    if not (tradeMgr and originCity and GameInfo.Yields and tradeMgr.CalculateOriginYieldFromPotentialRoute) then
+                local function collectRouteYields(originCity, destOwner, destCityId, methodName)
+                    local fn = tradeMgr and tradeMgr[methodName] or nil
+                    if not (tradeMgr and originCity and GameInfo.Yields and fn) then
                         return ""
                     end
                     local out = {}
@@ -1350,7 +1351,7 @@ local function inspect()
                         local yRow = GameInfo.Yields[spec[1]]
                         if yRow and yRow.Index ~= nil then
                             local okY, val = pcall(
-                                tradeMgr.CalculateOriginYieldFromPotentialRoute,
+                                fn,
                                 tradeMgr,
                                 me,
                                 originCity:GetID(),
@@ -1367,6 +1368,43 @@ local function inspect()
                         end
                     end
                     return table.concat(out, "&")
+                end
+                local minRouteTurns = 20
+                pcall(function()
+                    local baseTurns = 20
+                    if GameInfo.GlobalParameters and GameInfo.GlobalParameters.TRADE_ROUTE_TURN_DURATION_BASE then
+                        local bv = tonumber(GameInfo.GlobalParameters.TRADE_ROUTE_TURN_DURATION_BASE.Value)
+                        if bv and bv > 0 then baseTurns = bv end
+                    end
+                    local speedMult = 100
+                    if GameConfiguration and GameConfiguration.GetGameSpeedType and GameInfo.GameSpeeds then
+                        local spRow = GameInfo.GameSpeeds[GameConfiguration.GetGameSpeedType()]
+                        if spRow and tonumber(spRow.CostMultiplier) and tonumber(spRow.CostMultiplier) > 0 then
+                            speedMult = tonumber(spRow.CostMultiplier)
+                        end
+                    end
+                    minRouteTurns = math.max(1, math.floor(baseTurns * speedMult / 100 + 0.5))
+                end)
+                local function collectRouteDuration(originCity, destOwner, destCityId)
+                    if not (tradeMgr and originCity and tradeMgr.GetTradeRoutePath) then
+                        return "", "", ""
+                    end
+                    local okP, pathPlots = pcall(
+                        tradeMgr.GetTradeRoutePath,
+                        tradeMgr,
+                        me,
+                        originCity:GetID(),
+                        destOwner,
+                        destCityId
+                    )
+                    if not (okP and type(pathPlots) == "table" and #pathPlots > 1) then
+                        return "", "", ""
+                    end
+                    local pathLen = #pathPlots - 1
+                    local roundTrip = pathLen * 2
+                    local trips = math.max(1, math.ceil(minRouteTurns / roundTrip))
+                    local totalTurns = roundTrip * trips
+                    return tostring(pathLen), tostring(trips), tostring(totalTurns)
                 end
 
                 local candidates = {}
@@ -1412,12 +1450,15 @@ local function inspect()
                                         local cname = c.GetName and sanitizeTradeToken(c:GetName()) or ""
                                         local kind = (oid == me) and "domestic" or "foreign"
                                         local legalStr = (canStart == true) and "1" or ""
-                                        local yieldsStr = collectOriginYields(originCity, oid, c:GetID())
+                                        local yieldsStr = collectRouteYields(originCity, oid, c:GetID(), "CalculateOriginYieldFromPotentialRoute")
+                                        local destYieldsStr = collectRouteYields(originCity, oid, c:GetID(), "CalculateDestinationYieldFromPotentialRoute")
+                                        local pathLenStr, tripsStr, turnsStr = collectRouteDuration(originCity, oid, c:GetID())
                                         table.insert(candidates, {
                                             legalRank = (canStart == true) and 0 or 1,
                                             distNum = distNum,
                                             encoded = table.concat({
-                                                c:GetID(), cx, cy, oid, uid, cname, dist, kind, legalStr, yieldsStr
+                                                c:GetID(), cx, cy, oid, uid, cname, dist, kind, legalStr, yieldsStr,
+                                                destYieldsStr, pathLenStr, tripsStr, turnsStr
                                             }, "_"),
                                         })
                                     end
@@ -1430,7 +1471,7 @@ local function inspect()
                     if a.legalRank ~= b.legalRank then return a.legalRank < b.legalRank end
                     return a.distNum < b.distNum
                 end)
-                for i = 1, math.min(#candidates, 16) do
+                for i = 1, #candidates do
                     table.insert(targets, candidates[i].encoded)
                 end
             end

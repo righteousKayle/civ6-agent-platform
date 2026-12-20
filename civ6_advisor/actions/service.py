@@ -438,6 +438,23 @@ class ActionService:
                                                 pass
                                     if yields:
                                         target["yields"] = yields
+                                if len(t_parts) >= 11 and t_parts[10]:
+                                    dest_yields = {}
+                                    for pair in filter(None, t_parts[10].split("&")):
+                                        k, sep, v = pair.partition("=")
+                                        if sep and k and v:
+                                            try:
+                                                dest_yields[k] = float(v)
+                                            except ValueError:
+                                                pass
+                                    if dest_yields:
+                                        target["dest_yields"] = dest_yields
+                                if len(t_parts) >= 12 and t_parts[11]:
+                                    target["path_length"] = int(t_parts[11])
+                                if len(t_parts) >= 13 and t_parts[12]:
+                                    target["trips"] = int(t_parts[12])
+                                if len(t_parts) >= 14 and t_parts[13]:
+                                    target["turns"] = int(t_parts[13])
                                 targets.append(target)
                     result["trade"] = {
                         "used": int(float(tp[0])) if tp[0] else 0,
