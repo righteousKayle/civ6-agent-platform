@@ -392,7 +392,7 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
         : []),
       {
         key: 'strategy_loaded',
-        label: '策略加载',
+        label: '策略采用',
         color: '#F59E0B',
         axis: 'right',
         kind: 'line',
@@ -554,6 +554,7 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
     : 0
 
   const latestStrategyCount = latestThoughtTurn?.strategy_loaded_count ?? 0
+  const latestStrategyCandidateCount = latestThoughtTurn?.strategy_candidate_count ?? 0
   const latestLessonCount = latestThoughtTurn?.lesson_loaded_count ?? 0
 
   const totalTokens = slicedTurns.reduce((sum, t) => sum + getTotalTokens(t), 0)
@@ -594,7 +595,7 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
           <p className="mt-0.5 text-[12px] text-muted">
             {activeTab === 'game'
               ? '悬停指标卡或图例高亮曲线，点击显隐、双击单看，拖动底部滑块缩放回合范围'
-              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、API 调用次数、Token 速度、上下文峰值与策略/经验加载数'}
+              : '与游戏内数据共享回合范围，跟踪回合总耗时、思考耗时、API 调用次数、Token 速度、上下文峰值、策略采用数与经验加载数'}
           </p>
         </div>
 
@@ -811,14 +812,14 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
                 onMouseLeave={hasTokenSpeed ? () => setFocusedKeys([]) : undefined}
               />
               <StatCell
-                label="策略 / 经验加载"
+                label="策略采用 / 经验加载"
                 accent="#A78BFA"
                 active={isAnyFocused(['strategy_loaded', 'lesson_loaded', 'lesson_applied'])}
                 onMouseEnter={() => setFocusedKeys(['strategy_loaded', 'lesson_loaded'])}
                 onMouseLeave={() => setFocusedKeys([])}
                 valueNode={
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-mono text-[13.5px] font-semibold num">
-                    <span className="text-[#F59E0B]">策略 {latestStrategyCount}</span>
+                    <span className="text-[#F59E0B]">策略 {latestStrategyCount}{latestStrategyCandidateCount > 0 ? `/${latestStrategyCandidateCount}` : ''}</span>
                     <span className="text-[#A78BFA]">经验 {latestLessonCount}</span>
                   </div>
                 }
@@ -1055,7 +1056,7 @@ export function TurnTrendsPanel({ turns, truncations, onSelectTurn }: TurnTrends
                     ) : null}
                     {(stratCount > 0 || candCount > 0 || lessonCount > 0) && (
                       <div className="flex justify-between gap-2">
-                        <span className="text-faint">加载明细</span>
+                        <span className="text-faint">采用 / 加载</span>
                         <span>
                           策略 {stratCount}
                           {candCount > 0 ? `/${candCount}` : ''} · 经验 {lessonCount}

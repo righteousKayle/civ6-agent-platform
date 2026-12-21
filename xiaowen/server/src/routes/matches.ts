@@ -1309,14 +1309,10 @@ export async function handleMatchesRoutes(
     END AS context_usage_json
   `
 
+  // The review trace records adopted strategy IDs separately from all prompt candidates.
   const TURN_AGENT_METRICS_SQL = `
     CASE WHEN jsonb_typeof(thinking_chain_json) = 'array' THEN
       COALESCE(
-        (SELECT jsonb_array_length(el->'payload'->'providedStrategies')
-         FROM jsonb_array_elements(thinking_chain_json) WITH ORDINALITY AS t(el, ord)
-         WHERE el->>'tool_name' = 'review_turn_memory'
-           AND jsonb_typeof(el->'payload'->'providedStrategies') = 'array'
-         ORDER BY ord DESC LIMIT 1),
         (SELECT jsonb_array_length(el->'payload'->'strategies')
          FROM jsonb_array_elements(thinking_chain_json) WITH ORDINALITY AS t(el, ord)
          WHERE el->>'tool_name' = 'review_turn_memory'
@@ -1335,6 +1331,11 @@ export async function handleMatchesRoutes(
     ELSE 0 END AS strategy_loaded_count,
     CASE WHEN jsonb_typeof(thinking_chain_json) = 'array' THEN
       COALESCE(
+        (SELECT jsonb_array_length(el->'payload'->'providedStrategies')
+         FROM jsonb_array_elements(thinking_chain_json) WITH ORDINALITY AS t(el, ord)
+         WHERE el->>'tool_name' = 'review_turn_memory'
+           AND jsonb_typeof(el->'payload'->'providedStrategies') = 'array'
+         ORDER BY ord DESC LIMIT 1),
         (SELECT (el->'payload'->>'candidateCount')::int
          FROM jsonb_array_elements(thinking_chain_json) WITH ORDINALITY AS t(el, ord)
          WHERE el->>'tool_name' = 'select_turn_strategies'

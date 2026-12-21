@@ -111,7 +111,7 @@ The screenshot shows a sample import. Installed content and available caches det
 
 [![Ten runs from the same save compared through T50 showing +1.1 empire strength, +2.5 decision score, +1 city and +2.5 production](./assets/readme/gallery/compare.en.webp)](./assets/readme/compare.png)
 
-Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed (`117.7 tok/s` mean, `179.2 tok/s` peak), loaded strategies/lessons, context peaks (`33k`) and clickable per-turn truncation and reasoning-budget diagnostics (`0` truncations and only `4` budget hits across 50 turns).
+Each match also records an **Agent Performance** timeline tracking total wall-clock turn duration, thinking time, API call count, token speed (`117.7 tok/s` mean, `179.2 tok/s` peak), adopted strategies and loaded lessons, context peaks (`33k`) and clickable per-turn truncation and reasoning-budget diagnostics (`0` truncations and only `4` budget hits across 50 turns).
 
 [![Per-match Agent performance trends over 50 turns showing wall-clock duration, token speed, 10 direct strategies and 0 truncations](./assets/readme/gallery/trends.en.webp)](./assets/readme/trends.png)
 
