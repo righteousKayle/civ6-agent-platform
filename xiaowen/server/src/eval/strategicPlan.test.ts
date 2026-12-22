@@ -239,6 +239,7 @@ test('ongoing movement and stationary units are not mislabeled as having already
       const inactive = new Map<number, Record<string, unknown>>(prompt.inactive_units.map((u: { id: number }) => [u.id, u]))
       assert.equal(inactive.get(10)?.activity_state, 'following_route')
       assert.deepEqual(inactive.get(10)?.route_target, { x: 8, y: 9 })
+      assert.deepEqual(inactive.get(10)?.recent_positions, [{ turn: w.turn - 1, x: 5, y: 5 }])
       assert.equal(inactive.get(10)?.movement_exhausted, false)
       assert.equal(inactive.get(11)?.activity_state, 'fortified')
       assert.equal(inactive.get(12)?.movement_exhausted, true)

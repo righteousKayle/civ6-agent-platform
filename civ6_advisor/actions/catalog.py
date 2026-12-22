@@ -48,7 +48,7 @@ ACTIONS = {
     "air_attack": unit("Air attack against a map tile.", "AIR_ATTACK", **XY),
     "fortify_unit": unit("Fortify an owned unit.", "FORTIFY"),
     "heal_unit": unit("Fortify until the unit is healed.", "HEAL"),
-    "skip_unit": Action("unit", "Skip an owned unit for this turn.", UNIT, {"skip": True}),
+    "skip_unit": Action("unit", "Hold an owned unit in place for this turn, interrupting an active movement order.", UNIT, {"skip": True}),
     "sleep_unit": unit("Put an owned unit to sleep.", "SLEEP"),
     "alert_unit": unit("Set an owned unit on alert.", "ALERT"),
     "explore": unit("Enable auto-explore for an owned unit.", "AUTOMATE_EXPLORE"),

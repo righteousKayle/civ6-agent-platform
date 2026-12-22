@@ -189,6 +189,35 @@ test('buildUnitMovementHistories extracts trail, heading, visited_tiles and dete
   assert.equal(fort.oscillation_detected, false)
 })
 
+test('movement history preserves confirmed excursions hidden by the last planning snapshot', () => {
+  const warrior = (x: number, y: number) => ({ '196608': { id: 196608, type: 'UNIT_WARRIOR', x, y } })
+  const outward = makeFrame(28, warrior(42, 23))
+  outward.submitted = [{ status: 'confirmed', action_code: 'move_unit', parameters: { unit_id: 196608, x: 41, y: 24 },
+    evidence: { from: [42, 23], to: [41, 24] } }]
+  const returning = makeFrame(29, warrior(41, 24))
+  returning.submitted = [{ status: 'confirmed', action_code: 'move_unit', parameters: { unit_id: 196608, x: 42, y: 23 },
+    evidence: { from: [41, 24], to: [42, 23] } }]
+  const current = makeFrame(30, warrior(42, 23)).world
+  const input = {
+    world: current, units: Object.values(current.units),
+    history: [makeFrame(27, warrior(42, 23)), outward, returning, makeFrame(29, warrior(42, 23))],
+  }
+  const h = buildUnitMovementHistories(input).get(196608)!
+  assert.equal(h.turns_stationary, 0)
+  assert.equal(h.oscillation_detected, true)
+  assert.deepEqual(h.previous_position, [41, 24])
+  assert.ok(h.recent_positions.some(p => p.x === 41 && p.y === 24))
+  assert.ok(!h.oscillation_note?.includes('请'))
+
+  const sameTurn = buildUnitMovementHistories({ ...input, history: [], sameTurnExecutedSteps: [
+    ...outward.submitted, ...returning.submitted,
+    { status: 'unverified', action_code: 'move_unit', parameters: { unit_id: 196608, x: 40, y: 24 },
+      evidence: { from: [42, 23], to: [40, 24] } },
+  ] }).get(196608)!
+  assert.equal(sameTurn.oscillation_detected, true)
+  assert.deepEqual(sameTurn.visited_tiles, [[41, 24]])
+})
+
 test('buildUnitExplorationContext finds frontier targets, goody huts, blocked directions, and routes around obstacles', () => {
   // Build a small revealed patch around (10, 10):
   // - West (9, 10) is coast (blocked for land scout)

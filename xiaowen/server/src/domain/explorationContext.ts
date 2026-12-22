@@ -257,22 +257,34 @@ function isWater(t: string): boolean {
   return t === 'c' || t === 'o'
 }
 
-function extractSameTurnFromPositions(
-  executedSteps?: Array<{ action_code: string; parameters: Record<string, unknown>; summary?: string }>,
+type ObservedUnitStep = {
+  action_code: string
+  parameters: Record<string, unknown>
+  status?: string
+  summary?: string
+  evidence?: Record<string, unknown>
+}
+
+function extractMovePositions(
+  executedSteps?: ObservedUnitStep[],
 ): Map<number, Array<[number, number]>> {
   const map = new Map<number, Array<[number, number]>>()
   if (!executedSteps?.length) return map
   for (const step of executedSteps) {
-    if (step.action_code !== 'move_unit') continue
+    if (step.action_code !== 'move_unit' || (step.status !== undefined && step.status !== 'confirmed')) continue
     const uid = Number(step.parameters?.unit_id)
     if (!Number.isFinite(uid)) continue
-    const m = step.summary?.match(/\((\d+)\s*,\s*(\d+)\)\s*→/)
-    if (!m) continue
-    const fx = Number(m[1])
-    const fy = Number(m[2])
-    if (!Number.isInteger(fx) || !Number.isInteger(fy)) continue
     const list = map.get(uid) ?? []
-    list.push([fx, fy])
+    const validPosition = (p: unknown): p is [number, number] =>
+      Array.isArray(p) && p.length === 2 && p.every(Number.isInteger)
+    if (validPosition(step.evidence?.from) && validPosition(step.evidence?.to)) {
+      list.push(step.evidence.from, step.evidence.to)
+    } else {
+      // Older same-turn records may only have the human-readable verification summary.
+      const match = step.summary?.match(/\((\d+)\s*,\s*(\d+)\)\s*→\s*\((\d+)\s*,\s*(\d+)\)/)
+      if (match) list.push([Number(match[1]), Number(match[2])], [Number(match[3]), Number(match[4])])
+    }
+    if (list.length === 0) continue
     map.set(uid, list)
   }
   return map
@@ -293,14 +305,14 @@ export function buildUnitMovementHistories(params: {
   }
   units: Array<{ id: number; x: number; y: number }>
   history: Frame[]
-  sameTurnExecutedSteps?: Array<{ action_code: string; parameters: Record<string, unknown>; summary?: string }>
+  sameTurnExecutedSteps?: ObservedUnitStep[]
   maxTurns?: number
 }): Map<number, UnitMovementHistory> {
   const { world, units, history, sameTurnExecutedSteps, maxTurns = 12 } = params
   const wrapWidth = world.mapInfo?.wrap_x ? world.mapInfo.width : undefined
 
-  // Deduplicate prior turns in the same branch (keep last frame per turn, ascending order).
-  const byTurn = new Map<number, Frame>()
+  // Retain all planning observations and confirmed movements within each prior turn.
+  const byTurn = new Map<number, Frame[]>()
   for (const f of history) {
     const p = f.world
     if (
@@ -312,24 +324,29 @@ export function buildUnitMovementHistories(params: {
       continue
     }
     if (p.turn >= world.turn) continue
-    byTurn.set(p.turn, f)
+    const frames = byTurn.get(p.turn) ?? []
+    frames.push(f)
+    byTurn.set(p.turn, frames)
   }
   const priorFrames = [...byTurn.entries()]
     .sort(([a], [b]) => a - b)
     .slice(-maxTurns)
-    .map(([, f]) => f)
+    .flatMap(([, frames]) => frames.map(frame => ({ frame, moves: extractMovePositions(frame.submitted) })))
 
-  const sameTurnFrom = extractSameTurnFromPositions(sameTurnExecutedSteps)
+  const sameTurnMoves = extractMovePositions(sameTurnExecutedSteps)
   const result = new Map<number, UnitMovementHistory>()
 
   for (const u of units) {
     const rawTrail: UnitPositionRecord[] = []
-    for (const f of priorFrames) {
+    for (const { frame: f, moves } of priorFrames) {
       const pu = f.world.units[String(u.id)]
       if (!pu) continue
       rawTrail.push({ turn: f.world.turn, x: pu.x, y: pu.y })
+      for (const [x, y] of moves.get(u.id) || []) {
+        rawTrail.push({ turn: f.world.turn, x, y })
+      }
     }
-    const extraSameTurn = sameTurnFrom.get(u.id) || []
+    const extraSameTurn = sameTurnMoves.get(u.id) || []
     for (const [fx, fy] of extraSameTurn) {
       const last = rawTrail.at(-1)
       if (!last || last.x !== fx || last.y !== fy) {
@@ -339,13 +356,16 @@ export function buildUnitMovementHistories(params: {
 
     if (rawTrail.length === 0) continue
 
-    // Count trailing consecutive prior turns at current position.
+    // A turn with a recorded excursion is not stationary, even if its final
+    // observation is back at the starting position. Missing turns break the count.
     let turnsStationary = 0
-    for (let i = rawTrail.length - 1; i >= 0; i--) {
-      if (rawTrail[i].x === u.x && rawTrail[i].y === u.y && rawTrail[i].turn < world.turn) {
+    const atCurrent = (p: { x: number; y: number }) => p.x === u.x && p.y === u.y
+    const movedThisTurn = rawTrail.some(p => p.turn === world.turn && !atCurrent(p))
+    if (!movedThisTurn) {
+      for (let turn = world.turn - 1; turn >= world.turn - maxTurns; turn--) {
+        const positions = rawTrail.filter(p => p.turn === turn)
+        if (positions.length === 0 || !positions.every(atCurrent)) break
         turnsStationary++
-      } else {
-        break
       }
     }
 
@@ -400,9 +420,8 @@ export function buildUnitMovementHistories(params: {
       const earlier = recentWp.slice(0, -1)
       const revisitedIdx = earlier.findIndex(([wx, wy]) => wx === u.x && wy === u.y)
       if (revisitedIdx >= 0 && revisitedIdx <= earlier.length - 2) {
-        const bounce = earlier[earlier.length - 1]
         oscillationDetected = true
-        oscillationNote = `近期在 (${u.x},${u.y}) 与 (${bounce[0]},${bounce[1]}) 之间往返折返，除非遇敌撤退/回防/治疗/升级/死路掉头，请改向未探索方向持续推进`
+        oscillationNote = `近期记录的位移出现往返折返，${earlier.length - revisitedIdx} 次位移后再次到达 (${u.x},${u.y})`
       }
     }
     // Pattern 2: Reversal ping-pong across >=3 moves ending within distance <=1 of starting waypoint.
@@ -422,7 +441,7 @@ export function buildUnitMovementHistories(params: {
       )
       if (netDist <= 1 && isOppositeDir(d1, d2)) {
         oscillationDetected = true
-        oscillationNote = `近 ${recentWp.length - 1} 次移动方向相反且净位移仅 ${netDist} 格，疑似原地打转，请沿新方向推进至迷雾边界`
+        oscillationNote = `最近两次记录的位移方向相反，近 ${recentWp.length - 1} 次位移的净距离为 ${netDist} 格`
       }
     }
 

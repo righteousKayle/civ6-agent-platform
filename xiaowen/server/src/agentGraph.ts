@@ -1152,10 +1152,11 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       action_code: string
       parameters_json: Record<string, unknown>
       verification_summary: string
+      verification_evidence_json: Record<string, unknown>
       status: string
       player_override_detected: boolean
     }>(
-      `SELECT plan_id, action_code, parameters_json, verification_summary, status, player_override_detected
+      `SELECT plan_id, action_code, parameters_json, verification_summary, verification_evidence_json, status, player_override_detected
        FROM action_executions
        WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
          AND ($4::boolean OR status = 'confirmed')
@@ -1180,6 +1181,10 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
               action_code: row.action_code,
               parameters: row.parameters_json || {},
               summary: row.verification_summary || undefined,
+              ...(row.action_code === 'move_unit' ? { evidence: {
+                from: row.verification_evidence_json?.from,
+                to: row.verification_evidence_json?.to,
+              } } : {}),
             })),
             previousContinuationNote: state.turnContinuationNote || undefined,
             turnUserInstruction: effectiveTurnUserInstruction || undefined,

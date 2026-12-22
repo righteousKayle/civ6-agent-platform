@@ -29,7 +29,11 @@ export async function frames(matchId: string, current?: WorldState): Promise<Fra
       AND o.session=p.session AND o.turn_number=p.turn_number AND o.quality='trusted'
     LEFT JOIN LATERAL (
       SELECT jsonb_agg(jsonb_build_object('action_code',action_code,'parameters',parameters_json,
-        'status',status,'result',verification_summary) ORDER BY step_index) FILTER(WHERE submit_status='submitted') AS submitted,
+        'status',status,'result',verification_summary) ||
+        CASE WHEN action_code='move_unit' AND status='confirmed'
+          THEN jsonb_build_object('evidence',jsonb_build_object(
+            'from',verification_evidence_json->'from','to',verification_evidence_json->'to')) ELSE '{}'::jsonb END
+        ORDER BY step_index) FILTER(WHERE submit_status='submitted') AS submitted,
         jsonb_agg(verification_summary) FILTER(WHERE status IN ('blocked','unresolved','failed','overridden_by_player')) AS failures,
         COUNT(*) FILTER(WHERE status = 'overridden_by_player') AS overridden_count,
         COUNT(*) FILTER(WHERE status IN ('blocked','failed')) AS blocked_count

@@ -32,7 +32,7 @@ export const lessons = {
   ],
 } as const
 export type Rule = keyof typeof lessons
-export type Step = { status?: string; action_code: string; parameters: Record<string, unknown>; reason?: string }
+export type Step = { status?: string; action_code: string; parameters: Record<string, unknown>; reason?: string; evidence?: Record<string, unknown> }
 export type Frame = {
   id: string
   matchId?: string

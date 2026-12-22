@@ -87,6 +87,7 @@ export interface SameTurnExecutedStep {
   action_label?: string
   parameters: Record<string, unknown>
   summary?: string
+  evidence?: Record<string, unknown>
 }
 
 export interface SameTurnContext {
@@ -185,11 +186,10 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 7. 单位操作（针对 actionable_units、inactive_units 中 can_reorder=true 的持续指令单位，以及 attack_options / unit_upgrades / unit_promotions）：
    - 经验晋升使用 unit_promotions 的具体选项，兵种换代只使用 unit_upgrades；请结合金钱、战略资源、战术价值与当前局势自行权衡时机。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
    - 仅传 unit_id（禁止额外传 x/y）：found_city / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
-   - **禁止使用自动探索（explore）**：所有开图、侦察、寻村与巡逻均由你直接输出 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。请结合全图客观边界 map_overview.fog_boundary（所有已揭露可通行且紧邻黑雾的陆地边界格；涉水单位看 water_fog_boundary）、map_overview.pois（已揭露的部落村庄/蛮族哨站）、tile_base["x,y"]（含地形、产出与相邻黑雾数 fog）、各单位在 actionable_units 中的轨迹与局部障碍（recent_positions、last_direction、oscillation_detected、adjacent_blocked、nearby_impassable），不确定某目标通行性、绕障回合数或首步坐标时直接调用 check_unit_path / inspect_tile_area / check_tile_distance 自行决定目标：
-     * 优先前往安全可达的部落村庄（goody_hut）或紧邻黑雾的未访问边界/高地格；
-     * **严禁无故来回走/原地折返**：除非遇敌撤退、回城防御/治疗/升级、护送平民或遇到海岸/山脉/国境死路掉头，否则不要移回 recent_positions 中刚经过的地块；若某单位出现 oscillation_detected=true，必须改向未访问的迷雾边界持续推进；
-     * 多个探索单位应向不同方向的迷雾边界展开，避免扎堆走同一方向；
-     * 若想每回合保持精细控制、避免游戏跨回合自动寻路托管，可先调 check_unit_path 获取首步或选择本回合可达格，也可直接传目标边界坐标让游戏自动寻路；跳过 blocked_actions_this_turn 中本回合已被拒绝的 (unit_id, x, y) 目标格；
+   - 持续指令的动作语义：skip_unit 表示让该单位本回合原地待命，会中断正在执行的移动路线；sleep_unit 也会中断路线。如果决定维持现有移动指令，本批 steps 中省略该单位的动作，正常 end_turn 即可让游戏继续寻路。can_reorder=true 表示仍可主动改派或中断指令，needs_order=false 表示游戏当前无需为该单位补发指令。
+   - 本助手的开图、侦察、寻村和巡逻使用 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。可指定相邻格，也可指定远处目标交由游戏跨回合寻路。map_overview.fog_boundary 是紧邻黑雾的已揭露陆地边界，water_fog_boundary 是水域边界，map_overview.pois 包含已揭露的部落村庄和蛮族哨站，tile_base["x,y"].fog 为相邻黑雾格数。
+     * recent_positions 来自真实规划快照及已确认移动的起止坐标，visited_tiles 是近期已观测到单位到达过的格子。这些记录可能省略途中经过的格子。oscillation_detected 仅描述近期记录的位置重复或方向折返，不能判断折返是否有战术或地形原因。
+     * check_unit_path / inspect_tile_area / check_tile_distance 提供基于已揭露地图的路线估算、周边信息及距离，路线和耗时仍以游戏实际核验为准。blocked_actions_this_turn 记录当前实机状态下已经拒绝的操作。结合这些信息自行决定探索、护送、驻防或其他目标。
    - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
    - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；坐标系为 +x=东、+y=北，结合各单位的 adjacent_blocked / nearby_impassable 及 tile_base["x,y"].pass，严禁将山脉/浮冰/不可通行地貌（pass:false）设为 move_unit 目标！
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
@@ -205,7 +205,7 @@ const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于�
 11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
 12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
 
-13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险。inactive_units 包含当前无待办的持续指令单位和无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力已经耗尽，两者独立。can_reorder=true 表示该持续指令仍可由你主动改派。skip_unit 和 sleep_unit 会中断当前自动寻路，结束回合则可以续行；结合实际局势自行决定是否改变原指令。生产时评估近期损失。
+13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险。inactive_units 包含当前无待办的持续指令单位和无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力已经耗尽，两者独立。route_target 是从最近已确认的移动指令推断的目标。生产时评估近期损失。
 14. active_strategies 是供参考的全部候选策略。结合当前实机状态核对触发、放弃条件和玩家约束，在 strategy_ids 中列出本批决策实际采用的策略 ID（必须来自 active_strategies，无适用策略返回 []）。策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 16. 长期战略与跨回合连续性：
@@ -473,6 +473,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const needsEnvoys = envoysAvail > 0 && metCityStates.length > 0
 
   const safetyWorld = resolveSafetyWorld(params)
+  const actionableIdSet = new Set(actionableUnits.map(u => u.id))
+  const spatialUnits = params.units.filter(u => actionableIdSet.has(u.id) || canReorderUnit(u, inspect))
   const fullWorld = params.world as
     | (SafetyWorld & { host?: string; player?: number; ruleset?: string })
     | undefined
@@ -487,7 +489,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
             turn: inspect.turn,
             mapInfo: inspect.map_info,
           },
-          units: actionableUnits,
+          units: spatialUnits,
           history: params.history || [],
           sameTurnExecutedSteps: params.sameTurnContext?.executedSteps,
         })
@@ -495,7 +497,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const spatialBase = buildSpatialBase({
     rawMap: params.rawMap,
     inspect,
-    actionableUnits,
+    actionableUnits: spatialUnits,
   })
   const exposedBuilderIds = new Set<number>([
     ...(params.learning?.memory.atRisk || []),
@@ -510,7 +512,6 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const hasProductionOptions = Boolean(
     inspect.production_options && Object.keys(inspect.production_options).length > 0,
   )
-  const actionableIdSet = new Set(actionableUnits.map((u) => u.id))
   const inactiveUnits = params.units.filter((u) => !actionableIdSet.has(u.id))
   const confirmedUnitActions = [
     ...(params.history || []).filter(f => f.world.session === inspect.session && f.world.turn <= inspect.turn)
@@ -531,6 +532,20 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       needs_order: u.id === inspect.ready_unit || (u.mp > 0 && unitAwaitingOrder(raw?.activity, raw?.auto_explore)),
       can_reorder: canReorderUnit(u, inspect),
       ...(hasRoute ? { route_target: { x, y }, status: '正在自动寻路' } : {}),
+    }
+  }
+  const describeMovement = (u: TurnPlanningInput['units'][number]) => {
+    const hist = movementHistories.get(u.id)
+    const spatialRel = spatialBase?.unit_relations.get(u.id)
+    return {
+      ...(hist?.recent_positions?.length ? { recent_positions: hist.recent_positions } : {}),
+      ...(hist?.visited_tiles?.length ? { visited_tiles: hist.visited_tiles } : {}),
+      ...(hist?.last_direction ? { last_direction: hist.last_direction } : {}),
+      ...(hist && hist.turns_stationary > 0 ? { turns_stationary: hist.turns_stationary } : {}),
+      ...(hist?.oscillation_detected
+        ? { oscillation_detected: true, oscillation_note: hist.oscillation_note } : {}),
+      ...(spatialRel?.adjacent_blocked?.length ? { adjacent_blocked: spatialRel.adjacent_blocked } : {}),
+      ...(spatialRel?.nearby_impassable?.length ? { nearby_impassable: spatialRel.nearby_impassable } : {}),
     }
   }
   const derivedDecisionHints: Record<string, unknown> = {
@@ -614,28 +629,20 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         inspect.unit_actions?.[String(u.id)] ??
         (u.id === inspect.ready_unit ? inspect.ready_unit_actions : undefined)
       const avail = rawAvail?.filter((a) => a !== 'explore')
-      const hist = movementHistories.get(u.id)
-      const spatialRel = spatialBase?.unit_relations.get(u.id)
       const isExposed = exposed(safetyWorld, u)
       return {
         ...u,
         ...describeActivity(u),
         ...(isExposed ? { exposed_to_hostiles: true } : {}),
         ...(avail ? { available_inplace_actions: avail } : {}),
-        ...(hist?.recent_positions?.length ? { recent_positions: hist.recent_positions } : {}),
-        ...(hist?.last_direction ? { last_direction: hist.last_direction } : {}),
-        ...(hist && hist.turns_stationary > 0 ? { turns_stationary: hist.turns_stationary } : {}),
-        ...(hist?.oscillation_detected
-          ? { oscillation_detected: true, oscillation_note: hist.oscillation_note }
-          : {}),
-        ...(spatialRel?.adjacent_blocked?.length ? { adjacent_blocked: spatialRel.adjacent_blocked } : {}),
-        ...(spatialRel?.nearby_impassable?.length ? { nearby_impassable: spatialRel.nearby_impassable } : {}),
+        ...describeMovement(u),
       }
     }),
     ...(params.blockedActions?.length ? { blocked_actions_this_turn: params.blockedActions } : {}),
     ...(inactiveUnits.length > 0 ? { inactive_units: inactiveUnits.map(u => ({
       ...u,
       ...describeActivity(u),
+      ...(canReorderUnit(u, inspect) ? describeMovement(u) : {}),
       ...(exposed(safetyWorld, u) ? { exposed_to_hostiles: true } : {}),
       ...(canReorderUnit(u, inspect) && inspect.unit_actions?.[String(u.id)]
         ? { available_inplace_actions: inspect.unit_actions[String(u.id)].filter(a => a !== 'explore') }
@@ -825,7 +832,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   })
   const userContent = buildUserContent(tier)
   const hasSpatialDecision =
-    actionableUnits.length > 0 ||
+    spatialUnits.length > 0 ||
     idleProductionCityIds.length > 0 ||
     Object.keys(inspect.city_tiles || {}).length > 0 ||
     (inspect.placement_candidates?.length ?? 0) > 0
