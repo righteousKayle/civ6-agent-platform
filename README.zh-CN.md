@@ -2,6 +2,8 @@
 
 # civ6-agent-platform · 《文明 VI》AI 智能体平台
 
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+
 **在《文明 VI》（文明 6 / Civ 6）单人实机对局中使用 AI 智能体。** 游戏模组和 MCP 服务连接本地模型或云端 API。你可以让内置 Agent「小文」规划回合，在 Web 控制台介入并调整行动，查看游戏实机回读，再把经过验证的经验用于后续对局。
 
 **9 个 MCP 工具 · 54 种原生动作 · 1,488 个代码映射 · 跨局学习**
@@ -247,4 +249,4 @@ npm --prefix xiaowen run build
   <img src="./assets/readme/qq-group.jpg" alt="QQ 交流群：文明6 AI平台交流（群号 1001204179）" width="260">
 </p>
 
-代码采用 [MIT 许可](./LICENSE)。另见[字体授权说明](./xiaowen/ASSETS.md)。十张截图取自《文明 VI》实机画面与小文控制台，标题栏标注了对应的回合或统计数据。点击截图可查看无标题栏的高清 PNG。
+代码采用 [MIT + NO CLAUDE 许可（MITNC-1.0）](./LICENSE)（源代码可用许可，排除 Anthropic, PBC 及其相关系统）。另见[字体授权说明](./xiaowen/ASSETS.md)。十张截图取自《文明 VI》实机画面与小文控制台，标题栏标注了对应的回合或统计数据。点击截图可查看无标题栏的高清 PNG。

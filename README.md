@@ -2,7 +2,9 @@
 
 # civ6-agent-platform · AI Agent Platform for Civilization VI
 
-**An open-source AI agent platform for Civilization VI (Civ 6).** The Civilization VI mod and MCP server connect local models or hosted APIs to live single-player games. Use the built-in agent Xiaowen to plan turns, redirect moves in the web console, verify what happened in-game, and test lessons before reusing them across matches.
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
+
+**A source-available AI agent platform for Civilization VI (Civ 6).** The Civilization VI mod and MCP server connect local models or hosted APIs to live single-player games. Use the built-in agent Xiaowen to plan turns, redirect moves in the web console, verify what happened in-game, and test lessons before reusing them across matches.
 
 **9 MCP tools · 54 native actions · 1,488 game code mappings · Cross-match learning**
 
@@ -247,4 +249,4 @@ Join the QQ group **文明6 AI平台交流** (Group ID: `1001204179`) to discuss
   <img src="./assets/readme/qq-group.jpg" alt="QQ Group: 文明6 AI平台交流 (ID: 1001204179)" width="260">
 </p>
 
-Code is available under the [MIT License](./LICENSE). See [font licenses](./xiaowen/ASSETS.md). The ten screenshots show live Civilization VI gameplay and recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
+Code is available under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE) (source-available; excludes Anthropic, PBC and its systems). See [font licenses](./xiaowen/ASSETS.md). The ten screenshots show live Civilization VI gameplay and recorded console data. Each caption highlights the turn or a key metric. Click a screenshot to open the full-resolution PNG without the caption.
