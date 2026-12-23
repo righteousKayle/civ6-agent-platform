@@ -56,7 +56,7 @@ const SINGLE_SPATIAL_TOOL_DEFINITIONS: LlmToolDefinition[] = [
     function: {
       name: 'check_unit_path',
       description:
-        '检查任意己方单位能否通行并到达目标坐标 (x, y)，按文明VI真实地形（丘陵/树林/雨林/道路/河流/山脉/水域/边境）计算是否可达、实际绕障步数、预计到达回合数(path_turns, 1=本回合到达)、第一脚坐标，以及目标格与整条路径距最近可见敌军的距离(target_min_hostile_dist / path_min_hostile_dist)。',
+        '检查任意己方单位能否通行并到达目标坐标 (x, y)，按地形（丘陵/树林/雨林/道路/河流/山脉/水域/边境）估算绕障步数、到达回合数(path_turns, 1=本回合到达)、第一脚坐标、本回合能否迈出首步(starts_this_turn)及到达时剩余移动力(arrival_mp)，以及目标格与整条路径距最近可见敌军的距离(target_min_hostile_dist / path_min_hostile_dist)。',
       parameters: {
         type: 'object',
         properties: {
@@ -267,7 +267,9 @@ export function executeSpatialToolCall(
       return { name, args, result, summary: `${name}(#${unitId} -> (${rx},${ry}): 越界)` }
     }
     const hostiles = inspect?.visible_hostiles || []
-    const estimate = checkUnitPath(rawMap, unit, target.x, target.y, 12, hostiles)
+    const estimate = checkUnitPath(rawMap, {
+      ...unit, current_move_options: inspect?.unit_move_options?.[String(unit.id)],
+    }, target.x, target.y, 12, hostiles)
     const hexDist = hexDistance(unit, target, wrapWidth)
     const region = queryMapRegion(rawMap, target.x, target.y, 1)
     const targetTile = region[spatialTileKey(target.x, target.y)] ?? null

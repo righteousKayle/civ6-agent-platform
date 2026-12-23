@@ -151,67 +151,66 @@ const CIVILIAN_FORBIDDEN_COMBAT_ACTIONS = new Set([
 
 const CIVILIAN_STAY_PUT_ALIASES = new Set(['fortify_unit', 'alert_unit', 'heal_unit'])
 
-const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。请基于实时观测的局势、自动检索的官方《风云变幻》规则知识（civ6_knowledge）、玩家意图与已加载策略，只输出【当前批次需要执行的步骤清单】。无前后因果依赖的常规回合直接合并为一批并在末尾加 end_turn；若本回合需要分步（先执行前置动作改变队列、金币、视野、政策或局势，再基于刷新后的实机状态执行后续动作），可只输出当前阶段已合法的步骤（可同时合并本回合互不依赖的其他动作），不输出 end_turn，并设置 "defer_end_turn": true 与 "continuation_note" 说明下阶段待续计划，玩家确认并执行后系统会刷新实机状态供你规划下一段。
-严格规则：
-1. 所有数值判断（科技尤里卡、政策效果、政体槽位、单位战力、世界奇观造价与选址、区域相邻加成、城邦宗主国特效、总督晋升与伟人效果）优先以输入中的 civ6_knowledge 为准，不要凭记忆捏造数值。
-2. 绝对不要为 MP=0（本回合已行动完毕）的单位输出任何移动/攻击/改良动作！
-3. 外交弹窗最高优先：如果 dialogue 非空且 choices 非空，必须优先输出 action_code="respond_to_dialogue"、parameters={"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME|REFUSE|EXIT"}（choice 必须来自 dialogue.choices）。
+const TURN_SYSTEM_PROMPT = `你是《文明 VI》助手「小文」。实时观测、游戏知识、玩家意图与候选策略组成当前决策背景。由你自行形成游戏决策并输出当前批次的步骤清单。end_turn 结束回合；若需要先执行一批动作再依据新状态继续决策，defer_end_turn=true 表示执行后刷新实机观测，continuation_note 记录下一阶段的意图。
+实机数据与动作说明：
+1. civ6_knowledge 提供游戏百科数据（科技尤里卡、政策效果、政体槽位、单位战力、世界奇观造价与选址、区域相邻加成、城邦宗主国特效、总督晋升与伟人效果）。
+2. MP 是单位当前剩余移动力；actionable_units、inactive_units 与 available_inplace_actions 提供单位的实机状态及可用操作。
+3. dialogue 表示当前外交弹窗，choices 为实机允许的回复。respond_to_dialogue 的 parameters={"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME|REFUSE|EXIT"}。
 4. 政体/政策/科研/市政/生产/使者/宗教：
-   - needs_government=true 时输出 change_government，parameters={"item":"GOVERNMENT_..."}；
-   - needs_policies=true 时为每个空槽输出 set_policy_slot，parameters={"slot":槽位数字,"item":"POLICY_..."}；
-   - needs_research=true 时输出 research，parameters={"item":"TECH_..."}；
-   - needs_civic=true 时输出 civic，parameters={"item":"CIVIC_..."}；
-   - needs_production=true 或需要切换城市生产队列（包括抢建世界奇观、拍专业区域、或临时切换回已放置未完成的奇观/区域再切回原项目）时输出 set_production：
+   - needs_government、needs_policies、needs_research、needs_civic 与 needs_production 描述当前实机待办。change_government 的 parameters={"item":"GOVERNMENT_..."}；set_policy_slot 的 parameters={"slot":槽位数字,"item":"POLICY_..."}；research 的 parameters={"item":"TECH_..."}；civic 的 parameters={"item":"CIVIC_..."}。
+   - set_production 设置或追加城市生产项目：
      * 普通单位/建筑/项目：parameters={"city_id":数字,"item":"..."}（item 来自 available_production，忙碌城市也可切换到其 available_production 中的其他项；若希望追加到队列末尾而非替换当前项目，可附加 "append": true；注意 available_production 仅列可切换项，故意不包含城市当前正在建造的项目，看到当前项目不在列表中属正常现象，非数据不一致）；
-     * 新拍世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：必须从 placement_candidates 挑选对应城市的 item 及 valid_tiles 中已验证合法的坐标，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}，严禁捏造坐标！
+     * 新拍世界奇观（BUILDING_* 奇观）与专业区域（DISTRICT_*）：placement_candidates 的 item 和 valid_tiles 为实机验证的项目与选址，parameters={"city_id":数字,"item":"BUILDING_...或DISTRICT_...","x":合法x,"y":合法y}。
      * 恢复已拍下但暂停施工的奇观或专业区域：从 resumable_sites（或 active_wonder_sites / active_district_sites）挑选对应城市的 item 及真实坐标，parameters={"city_id":数字,"item":"...","x":真实x,"y":真实y}；
    - 城市地块与市民管理（依据 tile_base 基础地块底座与 city_tiles 关联关系）：
      * tile_base 为全图相关地块的唯一真源（键为 "x,y"，含地形 t、地貌 f、六维产出 y=[粮,产,金,科,文,信]、资源 r、改良 im、区域 di、奇观 wo、淡水 fw、河流 rv、归属 ow、pass:false 不可通行）；city_tiles[city_id] 通过坐标关联给出 worked_tiles（当前工作格）、idle_workable_tiles（本城空闲可工作格）、owned_resources（已拥有资源格）、ring3_unowned_resources（3 环未占领资源格）、purchasable_plots 与 swappable_plots，查 tile_base["x,y"] 即可对比完整产出与资源；
      * 购买地块：从 city_tiles[city_id].purchasable_plots 中选择且确保金币余额足够时输出 purchase_plot，parameters={"city_id":城市ID,"x":x,"y":y}（如抢关键资源/奇观格/高相邻格）；
      * 交换地块归属（切地）：从 city_tiles[city_id].swappable_plots 中选择输出 swap_tile，parameters={"city_id":目标接收城市ID,"x":x,"y":y}（如把邻城的森林/石头/高产格切给目标城）；
      * 锁定/解锁市民：对照 city_tiles[city_id].worked_tiles 与 idle_workable_tiles 在 tile_base["x,y"] 中的六维产出（[粮,产,金,科,文,信]）与资源，输出 manage_citizen，parameters={"city_id":城市ID,"x":x,"y":y,"locked":true|false}（对空闲高产格输出 locked:true 可直接调配并锁定市民，对已锁定低产格输出 locked:false 释放）。
-   - 需要紧急补兵、扩张、改良地块、发展宗教或尽快获得建筑收益时，比较即时购买与排队生产。可对 purchase_options 中该城市的候选输出 purchase_item，parameters={"city_id":数字,"item":"...","currency":"gold|faith"}，按候选填写实际币种。分别核算金币和信仰余额，考虑升级、伟人赞助等开支和玩家的储备要求。正在生产的城市也可购买。跳过 blocked_actions_this_turn 中已拒绝的城市、物品和币种组合。
-   - needs_envoys=true 时输出 send_envoy，parameters={"target_player":城邦player_id}；
-   - dedications.remaining > 0 时，优先输出 choose_dedication，parameters={"item":"..."}，item 必须来自 dedications.choices，英雄时代可选择多个不同的着力点。
-   - religion.can_choose_pantheon=true 时必须输出 choose_pantheon，parameters={"item":"BELIEF_..."}（来自 religion.available_pantheons）；religion.can_found_religion=true 时可输出 found_religion（item 来自 religion.available_religions）与 add_belief（item 来自 religion.available_beliefs）；有宗教单位传教目标时依据 religion.spread_targets 输出 spread_religion（{"unit_id":单位ID,"x":目标x,"y":目标y}）。
+   - purchase_options 提供各城实机购买候选、价格和币种。purchase_item 的 parameters={"city_id":数字,"item":"...","currency":"gold|faith"}。economy 中包含金币、信仰及当前产出；正在生产的城市也可购买。
+   - needs_envoys 表示存在可派遣的使者，send_envoy 的 parameters={"target_player":城邦player_id}。
+   - dedications.remaining 为尚未选择的时代着力点数量，dedications.choices 为实机选项，choose_dedication 的 parameters={"item":"..."}。
+   - religion.can_choose_pantheon 与 religion.can_found_religion 描述实机状态，choose_pantheon（{"item":"BELIEF_..."}）的选项见 religion.available_pantheons，found_religion 的 item 见 religion.available_religions，add_belief 的 item 见 religion.available_beliefs，spread_religion 的目标见 religion.spread_targets（{"unit_id":单位ID,"x":目标x,"y":目标y}）。
    - 有空闲间谍（spy_tasks 非空）时可输出 spy_mission（{"unit_id":单位ID,"item":"UNITOPERATION_SPY_...","x":当前x,"y":当前y}）或 spy_travel（{"unit_id":单位ID,"x":目标x,"y":目标y}）；世界议会投票开启（world_congress.voting_open=true）时依据 world_congress.resolutions 与 favor 输出 congress_vote 与 congress_submit。
-   - 和平发育期可参考 decision_hints 中的派生客观信息（pantheon_window 万神殿窗口、empire_amenity_delta_if_plus1/minus1 帝国宜居度边际影响），并直接结合 placement_candidates、production_options、purchase_options、trade、governors、religion、economy 与 city_health 自行权衡。
-5. 主要文明外交与交易（依据 diplomacy_details 与 extra_luxuries）：
-   - 可输出 open_diplomacy，parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}（interaction 必须来自该文明的 available_actions）；
-   - 若某文明有 incoming_deal，可输出 respond_to_deal，parameters={"target_player":id,"accept":true|false}；
-   - 若有 extra_luxuries（数量 >= 2）且对方和平且有金币，可输出 propose_exchange，parameters={"target_player":id,"offer":"RESOURCE_...","offer_amount":1,"offer_duration":30,"request":"GOLD","request_amount":金币数,"request_duration":0}。
+   - decision_hints 包含 pantheon_window 万神殿窗口及 empire_amenity_delta_if_plus1/minus1 帝国宜居度变动的估算影响。
+5. 主要文明外交与交易：
+   - open_diplomacy 的 parameters={"target_player":id,"interaction":"DIPLOMATIC_DELEGATION|DECLARE_FRIEND|RESIDENT_EMBASSY|DENOUNCE|DECLARE_SURPRISE_WAR|DECLARE_FORMAL_WAR|MAKE_PEACE"}，该文明的 available_actions 为实机提供的交互选项。
+   - incoming_deal 是对方当前报价，ME=我方支付，THEM=对方支付，*后为数量，@后为持续回合（0为一次性）。respond_to_deal 的参数为 {"target_player":id,"accept":true|false}。
+   - propose_exchange 的参数为 {"target_player":id,"offer":"GOLD|FAVOR|RESOURCE_...","offer_amount":数量,"offer_duration":回合数,"request":"GOLD|FAVOR|RESOURCE_...","request_amount":数量,"request_duration":回合数}。offer 是我方提供的物品，request 是对方提供的物品。GOLD 的 duration=0 表示一次性金币，duration>0 时 amount 表示每回合金币。资源交易的 duration 为持续回合，省略时使用游戏提供的默认值。该动作支持买卖奢侈品、战略资源与币种互换。
+   - diplomacy_details 中 tradeable_resources 与 our_tradeable_resources 分别为游戏观察到的对方和我方可交易资源、最大数量和期限；luxury_resources 为已观测的奢侈品持有/使用情况，extra_luxuries 为库存数量至少为 2 的奢侈品，economy 为我方经济实况。recent_exchanges 是近期实际报价、成交或拒绝等回读结果。价格、数量、买卖对象和是否交易由你根据这些数据自行决定。
 6. 总督与伟人（依据 governors 与 great_people）：
    - 若 governors.points_available > 0，可输出 appoint_governor（{"item":"GOVERNOR_..."}）或 promote_governor（{"item":"GOVERNOR_...","promotion":"GOVERNOR_PROMOTION_..."}）；若已任命总督尚未派驻（city_id < 0），可输出 assign_governor（{"city_id":城市ID,"item":"GOVERNOR_..."}）；
    - 若 great_people 中有 can_recruit=true，可输出 recruit_great_person（{"individual_id":数字}）或 reject_great_person；符合赞助条件时可输出 patronize_great_person（{"individual_id":数字,"currency":"gold|faith"}）。
 7. 单位操作（针对 actionable_units、inactive_units 中 can_reorder=true 的持续指令单位，以及 attack_options / unit_upgrades / unit_promotions）：
-   - 经验晋升使用 unit_promotions 的具体选项，兵种换代只使用 unit_upgrades；请结合金钱、战略资源、战术价值与当前局势自行权衡时机。用 unit_progression 规划尚待解锁的兵种与可研究的前置科技，并安排合适的单位返回己方领土。时代分、使者和总督头衔不参与这两种操作。
-   - 仅传 unit_id（禁止额外传 x/y）：found_city / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person；其中 fortify_unit / alert_unit / heal_unit 仅限战斗单位，平民单位（建造者、开拓者、商人、伟人）留在城内或原地待命必须用 skip_unit；当建造者的 available_inplace_actions 包含 rush_wonder / rush_district / remove_feature / harvest_resource 时，可直接输出对应指令消耗劳力加速在建奇观/区域、砍树清地貌或收获加成资源；
+   - unit_promotions 描述经验晋升选项，unit_upgrades 描述兵种换代选项，unit_progression 描述前置科技及尚待解锁的兵种。时代分、使者和总督头衔不参与这两种操作。
+   - 参数为 {"unit_id":单位ID} 的动作：found_city / fortify_unit / heal_unit / skip_unit / sleep_unit / alert_unit / repair_improvement / remove_feature / harvest_resource / rush_wonder / rush_district / upgrade_unit / activate_great_person。fortify_unit / alert_unit / heal_unit 是战斗单位的行动；rush_wonder / rush_district / remove_feature / harvest_resource 是建造者消耗劳力的原地行动。available_inplace_actions 记录实机可用性。
    - 持续指令的动作语义：skip_unit 表示让该单位本回合原地待命，会中断正在执行的移动路线；sleep_unit 也会中断路线。如果决定维持现有移动指令，本批 steps 中省略该单位的动作，正常 end_turn 即可让游戏继续寻路。can_reorder=true 表示仍可主动改派或中断指令，needs_order=false 表示游戏当前无需为该单位补发指令。
    - 本助手的开图、侦察、寻村和巡逻使用 move_unit（parameters={"unit_id":单位ID,"x":目标x,"y":目标y}）。可指定相邻格，也可指定远处目标交由游戏跨回合寻路。map_overview.fog_boundary 是紧邻黑雾的已揭露陆地边界，water_fog_boundary 是水域边界，map_overview.pois 包含已揭露的部落村庄和蛮族哨站，tile_base["x,y"].fog 为相邻黑雾格数。
      * recent_positions 来自真实规划快照及已确认移动的起止坐标，visited_tiles 是近期已观测到单位到达过的格子。这些记录可能省略途中经过的格子。oscillation_detected 仅描述近期记录的位置重复或方向折返，不能判断折返是否有战术或地形原因。
-     * check_unit_path / inspect_tile_area / check_tile_distance 提供基于已揭露地图的路线估算、周边信息及距离，路线和耗时仍以游戏实际核验为准。blocked_actions_this_turn 记录当前实机状态下已经拒绝的操作。结合这些信息自行决定探索、护送、驻防或其他目标。
-   - 若某单位提供了 available_inplace_actions，上述原地指令必须从该列表选择，严禁下达不支持的原地指令，也严禁重复 blocked_actions_this_turn 中本回合已被游戏预检拒绝的动作；注意：available_inplace_actions 仅列原地指令，不包含也不限制 move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动！
-   - 需目标坐标：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}；坐标系为 +x=东、+y=北，结合各单位的 adjacent_blocked / nearby_impassable 及 tile_base["x,y"].pass，严禁将山脉/浮冰/不可通行地貌（pass:false）设为 move_unit 目标！
+     * check_unit_path / inspect_tile_area / check_tile_distance 提供基于已揭露地图的路线估算、周边信息及距离。available_move_tiles 是游戏对相邻格的实时移动操作预检结果；check_unit_path.starts_this_turn 表示估算路径的首步是否预计在本回合发生；arrival_mp 是预计到达后的剩余移动力。blocked_actions_this_turn 记录实机拒绝的操作。
+   - available_inplace_actions 是原地指令的实机可用列表。move_unit / build_improvement / repair_improvement / melee_attack / ranged_attack / trade_route 等行动的可用性由各自的实机观测与预检提供。
+   - 目标坐标类操作：move_unit / melee_attack / ranged_attack / air_attack / trade_route，parameters={"unit_id":单位ID,"x":目标x,"y":目标y}；城市城防射击用 city_ranged_attack，parameters={"city_id":城市ID,"x":目标x,"y":目标y}。坐标系为 +x=东、+y=北；adjacent_blocked、nearby_impassable 与 tile_base["x,y"].pass 描述通行障碍。
    - 需 item：build_improvement（{"unit_id":ID,"item":"IMPROVEMENT_..."}）、promote_unit（{"unit_id":ID,"item":"PROMOTION_..."}）。
-   - 商人（UNIT_TRADER）发起商路不需要先 move_unit 走到目标城市：只要 trade.capacity > trade.used 且 trade.targets 中存在合法目标（legal !== false，含己方城市 domestic 内商与和平他国/城邦 foreign 外商），直接在当前起始城输出 trade_route，parameters={"unit_id":对应商人ID,"x":目标x,"y":目标y}（目标带 unit_id 时须与之一致），并结合预期产出 yields、目的城收益 dest_yields、实际路径 path_length、往返次数 trips 与预计总耗时 turns 权衡选择；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标格距离大于移动力就误判无法发起商路而跳过；仅当无合法商路目标或商路槽已满时才使用 skip_unit。
+   - 商人（UNIT_TRADER）的 trade_route 从当前起始城发起路线，parameters={"unit_id":对应商人ID,"x":目标x,"y":目标y}。trade.capacity、trade.used 为商路容量和已用数量；trade.targets 中 legal 表示实机合法性，kind 为 domestic 内商或 foreign 外商，unit_id 是对应商人，yields、dest_yields、path_length、trips、turns 描述路线双方收益、长度和预计耗时。商人可原地待命或发起商路，由你决定。
 8. 建造者（UNIT_BUILDER）操作依据 builder_tasks、actionable_units 中的客观安全状态（exposed_to_hostiles）与 tile_base 地块信息：
    - 可结合 leader_plan 中已开工奇观的真实坐标与工期数据，并用 check_unit_path 核实目标格及沿途的敌军威胁距离（target_min_hostile_dist / path_min_hostile_dist），自行决定撤退避险（move_unit）、修复（repair_improvement）、改良（build_improvement）、砍树清地貌（remove_feature）、收获加成资源（harvest_resource）、加速奇观/区域（rush_wonder / rush_district）或原地待命（skip_unit）。
+   - builder_tasks 中 can_remove_feature、can_harvest_resource 表示当前格实机允许清除地貌或收获资源，nearby_chops 是已解锁的附近候选地块（FEATURE=地貌，RESOURCE=加成资源，owner_city_id=收益归属城市），含路径估算及到达时剩余移动力。remove_feature、harvest_resource 的参数均为 {"unit_id":单位ID}，作用于单位所在格并消耗劳力。feature、resource 是当前地块代码，tile_base 提供对应地块的地貌、资源、产出与改良状态，城市生产和总督状态在 cities、governors 中提供。
    - 需要配合 swap_tile / set_production 分步操作时，可设 defer_end_turn=true 并在 continuation_note 说明下阶段衔接动作。
-9. 开拓者（UNIT_SETTLER）可自行权衡原地建城（found_city）、移动到任意合法坐标（move_unit）或原地待命（skip_unit）。settler_sites 仅提供部分按客观类别轮询采样的候选信息（分别覆盖奇观一、二、三环，最终按六角格距离排列）：fresh_water、coastal、plains_hill、ring1_yields（[粮,产,金,科,文,信]）、ring2_extra_yields（2 环科/文/信加成）、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles（前两环总数）、natural_wonder_ring1_tiles/natural_wonder_ring2_tiles/natural_wonder_ring3_tiles（各环奇观格数）、adjacency_tiles、chop_tiles、distance 以及 reachable、path_steps、path_turns、first_step；也可结合 map_overview.high_yield_tiles、natural_wonders、map_overview.unclaimed_resources（均关联至 tile_base["x,y"]）与通用空间工具（check_unit_path、find_map_tiles、preview_city_site）自行规划远期目标并评估敌军威胁。注意：受城市最小间距限制，刚出城的开拓者到合法 settler_sites 的 distance 天然 >= 4，move_unit 支持直接传入该目标坐标由游戏跨回合自动寻路（无需单回合直达）；严禁因 available_inplace_actions 仅含 skip_unit/sleep_unit 或目标 distance > 移动力就误判无落点而跳过，仅当附近存在敌军威胁需避险或等待护航时才考虑 skip_unit。
+9. 开拓者（UNIT_SETTLER）可自行权衡原地建城（found_city）、移动至目标（move_unit）或原地待命（skip_unit）。settler_sites 提供部分按客观类别轮询采样的候选信息（分别覆盖奇观一、二、三环，最终按六角格距离排列）：fresh_water、coastal、plains_hill、ring1_yields（[粮,产,金,科,文,信]）、ring2_extra_yields（2 环科/文/信加成）、luxuries、strategics、bonuses、natural_wonders/natural_wonder_tiles（前两环总数）、natural_wonder_ring1_tiles/natural_wonder_ring2_tiles/natural_wonder_ring3_tiles（各环奇观格数）、adjacency_tiles、chop_tiles、distance 以及 reachable、path_steps、path_turns、first_step。map_overview.high_yield_tiles、natural_wonders、map_overview.unclaimed_resources（均关联至 tile_base["x,y"]）与通用空间工具（check_unit_path、find_map_tiles、preview_city_site）提供进一步地图信息。受城市最小间距限制，刚出城的开拓者到合法城址的距离通常至少为 4；move_unit 支持跨回合寻路。
 10. 回合结束与同回合分步：
    - 如果本批步骤执行完即可结束本回合，在 steps 最后追加一条 action_code="end_turn"、parameters={}，并设 "defer_end_turn": false；
    - 如果本回合需要分步（例如：先切生产队列再让建造者加速并切回原项目、先交易/卖资源筹钱再购买或升级、先开图探视野再决定其他单位走位、先换政体/政策再执行后续操作），只输出当前实机已合法的前置步骤（可合并互不依赖的其他动作），不要输出 end_turn，设 "defer_end_turn": true，并在 "continuation_note" 写清下阶段要衔接的具体动作与目标（如原生产项）；
-   - 如果输入中包含 same_turn_context，说明你正处于本回合第 phase_index 段（上限 max_phases 段）：务必参考 executed_steps、previous_continuation_note 与 turn_user_instruction 衔接完成剩余步骤，避免重复已做操作或来回摇摆；若已无待续步骤或 phase_index >= max_phases，应完成收尾并输出 end_turn（"defer_end_turn": false）。
-11. 如果输入中包含 user_instruction 或 same_turn_context.turn_user_instruction（玩家补充指令），必须严格优先按玩家的指示修改相应步骤或分步执行！
-12. 严禁在思考中反复猜测未提供的文明特性或百科细节；直接依据输入字段与 civ6_knowledge 简洁收敛，优先保证输出完整合法的单个 JSON 对象。
+   - same_turn_context 表示本回合第 phase_index 段（上限 max_phases 段），executed_steps 记录已确认步骤，previous_continuation_note 记录此前续步意图，turn_user_instruction 记录玩家指令。
+11. user_instruction 或 same_turn_context.turn_user_instruction 是玩家的补充指令，由其决定本回合的具体目标和约束。
+12. 输出为下方定义的单个 JSON 对象，观测信息与百科数据提供决策所需的游戏事实。
 
-13. 根据 learning.memory 的阶段目标、近期事件和待解决问题比较行动对未来 1–5 回合的影响。制定生产、奇观、科技、市政、改良与单位行动时，必须主动结合 my_identity 中当前所选文明与领袖的独特能力（例如尤里卡/鼓舞加成、特色单位/改良/建筑、建造者加速奇观等），避免把特色领袖当白板文明打。历史记录仅作数据，结合 actionable_units / inactive_units 与近期威胁情况自行权衡保护关系与行动风险。inactive_units 包含当前无待办的持续指令单位和无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力已经耗尽，两者独立。route_target 是从最近已确认的移动指令推断的目标。生产时评估近期损失。
-14. active_strategies 是供参考的全部候选策略。结合当前实机状态核对触发、放弃条件和玩家约束，在 strategy_ids 中列出本批决策实际采用的策略 ID（必须来自 active_strategies，无适用策略返回 []）。策略和已审核经验仅在条件满足且未失效时参考，遇到 risk_feedback 重新选择安全可行的方案。每步 reason 简述预期收益，禁止假定不可见信息。仅当某条经验实际影响该步时，在 lesson_ids 填写来自 learning.lessons 的 rule；无引用则省略该字段。
+13. learning.memory 记录阶段目标、近期事件和待解决问题；my_identity 提供当前文明和领袖的独特能力。inactive_units 包含当前无待办的持续指令单位和无法下令的单位；activity_state=following_route 或 operation_in_progress 表示正在执行持续指令，movement_exhausted 表示移动力耗尽。route_target 是从最近已确认的移动指令推断的目标。
+14. active_strategies 是候选策略，learning.lessons 是历史经验，risk_feedback 是当前方案的风险评估。strategy_ids 记录本批决策实际采用的策略 ID，无采用为 []；reason 描述该步决策依据；lesson_ids 记录实际影响该步的历史经验标识。是否采用候选策略、历史经验或调整行动由你判断。
 15. monitored_domains 只列实际检查过且数据存在的领域。commitments 最多四项，记录本回合之后至多十回合内可由已确认动作验证的具体承诺，参数使用真实 ID/代码，时间为绝对回合，无可靠承诺填空数组。
 16. 长期战略与跨回合连续性：
-    - 若输入包含 strategic_plan（当前生效的本局长期战略，含阶段主线、可检验里程碑进度、科技/市政奔袭目标、各城职能定位与资源预留）或 active_commitments（前几回合尚未兑现的承诺）：必须优先围绕这些既定目标协调本回合行动，避免在无新危机或前提未失效时反复更换城市生产队列或花掉已预留资源。
-    - 若输入包含 strategic_plan.resumable_after_crisis，说明危机刚解除，应优先核对原暂缓目标是否仍有效，并衔接恢复或明确说明放弃理由。
-    - 若本回合需要暂停/恢复/完成/放弃某条里程碑或承诺（尤其是出现 stale_reason 或突发危机时），或增减资源预留，在可选字段 "plan_updates" 中输出（每项含 target_kind: "commitment"|"milestone"|"reservation", target_id, op: "pause"|"resume"|"complete"|"abandon"|"add_reservation"|"release_reservation", reason, 可选 resume_condition）；无需调整则输出空数组 []。仅当本局长期战略前提已重大失效且需要重算时设 "request_strategy_refresh": true，常规回合为 false。
+    - strategic_plan 是当前生效的本局长期战略，含阶段主线、可检验里程碑、科技/市政目标、各城职能定位与资源预留；active_commitments 是前几回合尚未兑现的承诺。
+    - strategic_plan.resumable_after_crisis 标记危机结束后待重新评估的目标。
+    - plan_updates 可记录里程碑、承诺和资源预留的变化（每项含 target_kind: "commitment"|"milestone"|"reservation", target_id, op: "pause"|"resume"|"complete"|"abandon"|"add_reservation"|"release_reservation", reason, 可选 resume_condition）；无需调整为 []。request_strategy_refresh=true 表示请求重算长期战略。
 严格输出单个 JSON 对象：
 {
   "thought_process": "简要中文决策依据与预期结果",
@@ -245,6 +244,7 @@ export interface TurnPlanningInput {
   unitProgression?: ReturnType<typeof describeUnitProgression>
   world?: SafetyWorld
   attemptedDiplomacy?: Array<{ target_player: number; interaction: string }>
+  recentExchanges?: Array<{ turn: number; parameters: Record<string, unknown>; outcome: string | null; summary: string }>
   unsuccessfulExploreUnits?: number[]
   blockedActions?: Array<{
     action_code: string
@@ -265,6 +265,7 @@ export interface TurnPlanningInput {
     x: number
     y: number
     mp: number
+    max_mp?: number
     hp: number
   }>
   cities: Array<{ id: number; name: string; production_item: string }>
@@ -538,6 +539,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
     const hist = movementHistories.get(u.id)
     const spatialRel = spatialBase?.unit_relations.get(u.id)
     return {
+      ...(inspect.unit_move_options?.[String(u.id)] !== undefined
+        ? { available_move_tiles: inspect.unit_move_options[String(u.id)] } : {}),
       ...(hist?.recent_positions?.length ? { recent_positions: hist.recent_positions } : {}),
       ...(hist?.visited_tiles?.length ? { visited_tiles: hist.visited_tiles } : {}),
       ...(hist?.last_direction ? { last_direction: hist.last_direction } : {}),
@@ -574,6 +577,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
 
   const userPayload = {
     turn: inspect.turn,
+    active: inspect.active,
     ...(params.learning?.commitments?.active?.length
       ? { active_commitments: params.learning.commitments.active }
       : {}),
@@ -692,6 +696,8 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       : {}),
     strategic_resources: inspect.strategic_resources || {},
     extra_luxuries: inspect.extra_luxuries || {},
+    luxury_resources: inspect.luxury_resources,
+    ...(params.recentExchanges?.length ? { recent_exchanges: params.recentExchanges } : {}),
     city_states: metCityStates,
     met_civs: inspect.met_civs || [],
     diplomacy_details: inspect.diplomacy_details || [],
@@ -729,8 +735,9 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
         (action === 'RESIDENT_EMBASSY' && (inspect.economy?.gold ?? 0) >= 50))
     )
   )
-  const hasLuxuryTradeChoice = Object.values(inspect.extra_luxuries ?? {}).some((count) => count >= 2) &&
-    inspect.met_civs?.some((c) => !c.at_war)
+  const hasTradeChoice = inspect.diplomacy_details?.some(d => !d.pending_deal && !d.incoming_deal &&
+    d.available_actions.includes('MAKE_DEAL'))
+  const incomingTrade = inspect.diplomacy_details?.find(d => d.incoming_deal)
   const mandatoryOpportunity = Boolean(
       idleProductionCityIds.length ||
       needsGovernment || needsPolicies || needsResearch || needsCivic || needsProduction || needsEnvoys ||
@@ -738,7 +745,7 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
       inspect.governors?.points_available || inspect.governors?.appointed?.some((g) => g.city_id < 0) ||
       inspect.unit_promotions?.length
     )
-  const nonUnitOpportunity = mandatoryOpportunity || Boolean(hasAffordablePurchase || hasDiplomacyChoice || hasLuxuryTradeChoice || inspect.unit_upgrades?.length)
+  const nonUnitOpportunity = mandatoryOpportunity || Boolean(hasAffordablePurchase || hasDiplomacyChoice || hasTradeChoice || incomingTrade || inspect.unit_upgrades?.length)
   const pending = Boolean(actionableUnits.length || inspect.ready_unit != null || nonUnitOpportunity)
   const { tier, profile: baseProfile } = turnPlanningEffort(params, {
     pending,
@@ -802,16 +809,16 @@ export async function invokeLocalModelForTurn(params: TurnPlanningInput): Promis
   const systemPrompt = simpleContact
     ? '你是文明VI外交助手。仅根据真实弹窗、玩家外交约束、适用候选策略和长期战略，选择一个合法回复。strategy_ids 只列出实际采用的 active_strategies 中的策略 ID，无适用策略填 []。只输出单个 JSON 对象，格式示例：{"thought_process":"...","turn_summary":"...","strategy_ids":[],"steps":[{"action_code":"respond_to_dialogue","parameters":{"dialogue_id":dialogue.id,"statement_serial":dialogue.serial,"choice":"WELCOME"}}]}。steps 仅含 1 项且 action_code 必须为 "respond_to_dialogue"，parameters 必须填写 dialogue_id、statement_serial、choice（choice 必须来自 dialogue.choices）。不要规划与弹窗无关的游戏动作。'
     : tier
-    ? TURN_SYSTEM_PROMPT + '\n自适应思考：根据 planning_focus 控制分析范围。合并互不依赖的合法步骤；确需刷新后续状态时才分段，明确后续目标。若有 unconfirmed_steps，应以最新实机状态判断先前动作是否已生效，避免重复提交。使用 leader_plan.reserve_last_charge 的最后劳力时，在该步 reason 中说明眼前改良的实际收益、可建奇观情况及保留劳力的取舍。'
+    ? TURN_SYSTEM_PROMPT + '\n自适应思考 context：planning_focus 描述本次分析阶段，unconfirmed_steps 是前一批尚未确认的动作，最新实机状态用于核对执行结果。'
     : TURN_SYSTEM_PROMPT
-  const lookaheadPrompt = params.enablePreparedPlanning && tier && !simpleContact ? '\n可选 rolling_plan：若局势未有实质变化的未来 1–4 回合可以沿用现有安排并仅收尾，输出 {"turns":3,"quiet_when_unchanged":true}。若本批先移动开拓者/建造者到明确目标，且到达后应建城或改良，可额外填写 follow_up={action_code:"found_city"或"build_improvement",unit_id:数字,x:数字,y:数字,item:改良代码（仅改良时）}。系统仅在真实状态符合时复用。同时在 commitments 中为未来3–5回合的重要科研、生产或发展目标留下可核验承诺。不得为预规划捏造坐标或行动。' : ''
+  const lookaheadPrompt = params.enablePreparedPlanning && tier && !simpleContact ? '\n可选 rolling_plan：{"turns":3,"quiet_when_unchanged":true} 表示在指定的 1–4 回合内、局势无实质变化时可以复用当前安排。follow_up={action_code:"found_city"或"build_improvement",unit_id:数字,x:数字,y:数字,item:改良代码（仅改良时）} 描述模型选择的到达指定坐标后的后续动作。系统在真实状态符合时复用。' : ''
   const focus: Record<AdaptiveTier, string> = {
-    quiet: '快速确认既定生产、科研和承诺，以及购买、外交等当前机会；无新增行动时尽快收尾。',
-    routine: '重点解决本回合的待办、可执行机会及其风险，沿用仍有效的长期目标。',
-    continuation: '前一批动作已核验。依据最新观测以及已执行步骤和待续计划，集中处理新增或剩余动作；检查先前计划的条件是否仍成立，避免重复规划已完成事项。',
-    review: 'advisory_review 为已通过初步战术风险检查的计划。仅复核 risk_feedback 涉及的收益取舍，保留其余合法动作、承诺和续步意图，返回完整本批计划。',
-    important: '重点比较当前重要选择及其对长期目标的影响，按实际候选合并可以立即执行的动作。',
-    deep: '完整重新评估当前局势、战略约束、风险和行动可行性。',
+    quiet: '当前观测的回合待办较少，既定生产、科研、承诺及交易等机会见实机数据。',
+    routine: '本回合待办、可执行机会及相关环境信息。',
+    continuation: '前一批动作已核验。本批包含最新观测、已执行步骤和先前续步意图。',
+    review: 'advisory_review 为先前计划，risk_feedback 包含评估结果。',
+    important: '本回合存在更多待办或重要选择。',
+    deep: '当前局势、战略计划、风险和全部可观察行动。',
   }
   const buildUserContent = (effectiveTier?: AdaptiveTier) => simpleContact ? JSON.stringify({
     player_config: params.config, dialogue: inspect.dialogue, met_civs: inspect.met_civs,
@@ -1055,6 +1062,18 @@ export function normalizeTurnAdviceFromModelStream(
   // An existing operation is not a pending task, but the model may deliberately change it.
   const commandableMap = new Map([...actionableUnits, ...params.units.filter(u => canReorderUnit(u, inspect))]
     .map(u => [u.id, u]))
+  const nativeAdjacentMoveAvailable = (unit: TurnPlanningInput['units'][number], x: number, y: number) => {
+    const options = inspect.unit_move_options?.[String(unit.id)]
+    const wrapWidth = inspect.map_info?.wrap_x ? inspect.map_info.width : params.rawMap?.wrap_x ? params.rawMap.width : undefined
+    const adjacent = hexDistance(unit, { x, y }, wrapWidth) === 1
+    return adjacent && options !== undefined ? options.some((p) => p.x === x && p.y === y) : undefined
+  }
+  const moveBlockedThisTurn = (unit: TurnPlanningInput['units'][number], x: number, y: number) => {
+    const available = nativeAdjacentMoveAvailable(unit, x, y)
+    if (available !== undefined) return !available
+    return Boolean(params.blockedActions?.some((b) => b.action_code === 'move_unit' &&
+      (b.unit_id === undefined || b.unit_id === unit.id) && (b.x === undefined || b.x === x) && (b.y === undefined || b.y === y)))
+  }
   const rawSteps = Array.isArray(parsed?.steps)
     ? parsed.steps
     : Array.isArray(parsed?.unit_final_actions)
@@ -1080,7 +1099,8 @@ export function normalizeTurnAdviceFromModelStream(
       if (!Number.isInteger(tx) || !Number.isInteger(ty) || (tx === u.x && ty === u.y)) continue
       const mi = inspect.map_info
       const nx = mi && mi.width > 0 ? normalizeX(tx, mi.width, Boolean(mi.wrap_x)) : tx
-      if (getUnconditionalMoveBlockReason(params.rawMap, u, nx, ty)) continue
+      if (getUnconditionalMoveBlockReason(params.rawMap, u, nx, ty) ||
+          moveBlockedThisTurn(u, nx, ty)) continue
     }
     plannedDeparting.add(uid)
   }
@@ -1311,7 +1331,8 @@ export function normalizeTurnAdviceFromModelStream(
     if (actionCode === 'respond_to_deal') {
       const targetId = Number(rawParams.target_player)
       const metCiv = (inspect.met_civs || []).find((c) => c.player_id === targetId)
-      if (!metCiv || typeof rawParams.accept !== 'boolean' || seenKeys.has(`deal_resp:${targetId}`)) {
+      if (!metCiv || !inspect.diplomacy_details?.some(d => d.player_id === targetId && d.incoming_deal) ||
+          typeof rawParams.accept !== 'boolean' || seenKeys.has(`deal_resp:${targetId}`)) {
         continue
       }
       seenKeys.add(`deal_resp:${targetId}`)
@@ -1337,15 +1358,26 @@ export function normalizeTurnAdviceFromModelStream(
       const request = String(rawParams.request || '').trim()
       const offerAmount = Number(rawParams.offer_amount)
       const requestAmount = Number(rawParams.request_amount)
+      const partner = inspect.diplomacy_details?.find((d) => d.player_id === targetId)
+      const offerDuration = rawParams.offer_duration === undefined ? undefined : Number(rawParams.offer_duration)
+      const requestDuration = rawParams.request_duration === undefined ? undefined : Number(rawParams.request_duration)
+      const requestedResource = partner?.tradeable_resources?.find(r => r.item === request)
+      const offeredResource = partner?.our_tradeable_resources?.find(r => r.item === offer)
       if (
         !metCiv ||
+        partner?.pending_deal || partner?.incoming_deal ||
         !offer ||
         !request ||
         !Number.isInteger(offerAmount) ||
         offerAmount < 1 ||
         !Number.isInteger(requestAmount) ||
         requestAmount < 1 ||
-        seenKeys.has(`exchange:${targetId}:${offer}`)
+        (offerDuration !== undefined && (!Number.isInteger(offerDuration) || offerDuration < 0)) ||
+        (requestDuration !== undefined && (!Number.isInteger(requestDuration) || requestDuration < 0)) ||
+        (request.startsWith('RESOURCE_') && partner?.tradeable_resources !== undefined &&
+          (!requestedResource || requestAmount > requestedResource.max_amount)) ||
+        (offer.startsWith('RESOURCE_') && partner?.our_tradeable_resources !== undefined &&
+          (!offeredResource || offerAmount > offeredResource.max_amount))
       ) {
         continue
       }
@@ -1356,13 +1388,8 @@ export function normalizeTurnAdviceFromModelStream(
         request,
         request_amount: requestAmount,
       }
-      if (Number.isInteger(Number(rawParams.offer_duration)) && Number(rawParams.offer_duration) >= 0) {
-        exParams.offer_duration = Number(rawParams.offer_duration)
-      }
-      if (Number.isInteger(Number(rawParams.request_duration)) && Number(rawParams.request_duration) >= 0) {
-        exParams.request_duration = Number(rawParams.request_duration)
-      }
-      seenKeys.add(`exchange:${targetId}:${offer}`)
+      if (offerDuration !== undefined) exParams.offer_duration = offerDuration
+      if (requestDuration !== undefined) exParams.request_duration = requestDuration
       addModelStep({
         unit_id: targetId,
         unit_name: metCiv.name,
@@ -1375,7 +1402,7 @@ export function normalizeTurnAdviceFromModelStream(
         parameters: exParams,
         target: `${metCiv.name} · ${translateCode(offer)} ↔ ${translateCode(request)}`,
         urgency,
-        reason: String(obj.reason || '将多余资源变现或换取急需物资'),
+        reason: String(obj.reason || '提交当前交易报价'),
       })
       continue
     }
@@ -1836,13 +1863,14 @@ export function normalizeTurnAdviceFromModelStream(
       if (mi && mi.width > 0 && !mi.wrap_x && (normX < 0 || normX >= mi.width)) continue
       if (normX === unit.x && reqY === unit.y) continue
       if (getUnconditionalMoveBlockReason(params.rawMap, unit, normX, reqY!)) continue
+      if (moveBlockedThisTurn(unit, normX, reqY!)) continue
       rawParams.x = normX
       rawParams.y = reqY
     }
     const effX = rawParams.x !== undefined ? Number(rawParams.x) : undefined
     const effY = rawParams.y !== undefined ? Number(rawParams.y) : undefined
     const isBlockedThisTurn = (code: string) =>
-      Boolean(
+      code === 'move_unit' && effX !== undefined && effY !== undefined ? moveBlockedThisTurn(unit, effX, effY) : Boolean(
         params.blockedActions?.some(
           (b) =>
             b.action_code === code &&
@@ -1875,9 +1903,11 @@ export function normalizeTurnAdviceFromModelStream(
       'rush_wonder',
       'rush_district',
     ]
+    const observedChop = actionCode === 'remove_feature' && builderTaskMap.get(uid)?.can_remove_feature === true ||
+      actionCode === 'harvest_resource' && builderTaskMap.get(uid)?.can_harvest_resource === true
     if (
       (actionCode === 'rush_wonder' && !unitAvail?.includes(actionCode)) ||
-      (unitAvail && GUARDED_UNIT_OPS.includes(actionCode) && !unitAvail.includes(actionCode)) ||
+      (unitAvail && GUARDED_UNIT_OPS.includes(actionCode) && !unitAvail.includes(actionCode) && !observedChop) ||
       isBlockedThisTurn(actionCode)
     ) {
       continue
@@ -1980,6 +2010,7 @@ export function normalizeTurnAdviceFromModelStream(
           plan?.active.some((a) => a.site && a.site.x === tx && a.site.y === ty) ||
           (inspect.active_wonder_sites || []).some((s) => s.x === tx && s.y === ty)
         )
+        const chopTarget = bt?.nearby_chops?.some((t) => t.x === tx && t.y === ty)
         seenKeys.add(`unit:${uid}`)
         addModelStep({
           unit_id: uid,
@@ -1988,13 +2019,15 @@ export function normalizeTurnAdviceFromModelStream(
           coords: `(${unit.x}, ${unit.y})`,
           action_code: 'move_unit',
           action_label: String(
-            obj.action_label || (isActiveWonderSite ? `前往 (${tx}, ${ty}) 加速奇观` : `前往 (${tx}, ${ty}) 改良地块`)
+            obj.action_label || (isActiveWonderSite ? `前往 (${tx}, ${ty}) 加速奇观` : chopTarget
+              ? `前往 (${tx}, ${ty})` : `前往 (${tx}, ${ty}) 改良地块`)
           ),
           parameters: { unit_id: uid, x: tx, y: ty },
           target: String(obj.target || `坐标 (${tx}, ${ty})`),
           urgency: 'high',
           reason: String(
-            obj.reason || (isActiveWonderSite ? '前往已开工奇观施工格消耗劳力加速建造' : '前往己方未改良高收益地块准备修建改良设施')
+            obj.reason || (isActiveWonderSite ? '前往已开工奇观施工格消耗劳力加速建造' : chopTarget
+              ? '移动到模型选择的目标地块' : '前往己方未改良高收益地块准备修建改良设施')
           ),
         })
         continue
@@ -2266,6 +2299,17 @@ export function normalizeTurnAdviceFromModelStream(
       parameters: { dialogue_id: dialogue.id, statement_serial: dialogue.serial, choice: dialogue.choices[0] },
       target: dialogue.type, urgency: 'critical', reason: '先处理当前外交对话',
     })
+  } else {
+    const incoming = inspect.diplomacy_details?.find(d => d.incoming_deal && d.player_id === dialogue?.other) ??
+      inspect.diplomacy_details?.find(d => d.incoming_deal)
+    if (incoming && (!inspect.active || dialogue?.type === 'MAKE_DEAL')) {
+      const response = normalized.find(s => s.action_code === 'respond_to_deal' && s.parameters.target_player === incoming.player_id)
+      if (!response) {
+        return { thought_process: rawReasoning || '当前外交报价需要明确回复', turn_summary: '等待交易报价回复',
+          unit_final_actions: [], elapsed_ms, parse_failed: true, parse_error: '请选择接受或拒绝当前真实交易报价' }
+      }
+      normalized.splice(0, normalized.length, response)
+    }
   }
 
   // Aliases and fallback steps can add a skip after the initial action checks.
@@ -2298,7 +2342,9 @@ export function normalizeTurnAdviceFromModelStream(
       s.action_code === 'found_city' ||
       s.action_code === 'change_government' ||
       s.action_code === 'respond_to_dialogue' ||
+      s.action_code === 'respond_to_deal' ||
       s.action_code === 'open_diplomacy' ||
+      s.action_code === 'propose_exchange' ||
       s.action_code === 'choose_pantheon' ||
       s.action_code === 'appoint_governor'
     ) {
@@ -2335,7 +2381,8 @@ export function normalizeTurnAdviceFromModelStream(
 
   const nonEndSteps = executableSteps.filter((s) => s.action_code !== 'end_turn')
   const existingEnd = executableSteps.find((s) => s.action_code === 'end_turn')
-  const dedications = inspect.dedications
+  const handlingDeal = nonEndSteps.some(s => s.action_code === 'respond_to_deal')
+  const dedications = handlingDeal ? undefined : inspect.dedications
   const dedicationChoices = dedications?.choices ?? []
   const ranked = [
     ...[...requestedDedications].flatMap((item) => dedicationChoices.filter((choice) => choice.item === item)),
@@ -2354,7 +2401,7 @@ export function normalizeTurnAdviceFromModelStream(
     reason: '完成新时代的着力点选择',
   }))
   const shouldDeferEndTurn =
-    modelRequestedDefer || (deferredSameTurnActions.length > 0 && phaseIndex < maxPhases)
+    handlingDeal || modelRequestedDefer || (deferredSameTurnActions.length > 0 && phaseIndex < maxPhases)
   const finalOrdered: TurnActionStep[] = [...dedicationSteps, ...nonEndSteps]
   if (!shouldDeferEndTurn && dedicationSteps.length >= (dedications?.remaining ?? 0)) {
     finalOrdered.push(

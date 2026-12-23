@@ -63,6 +63,8 @@ export interface ActionableUnitBrief {
   x: number
   y: number
   mp: number
+  max_mp?: number
+  current_move_options?: Array<{ x: number; y: number }>
   type: string
   raw_type?: string
   category?: string

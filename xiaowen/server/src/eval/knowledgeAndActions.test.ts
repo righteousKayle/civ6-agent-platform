@@ -962,7 +962,8 @@ test('city tile management, builder chop/harvest, and queue append normalize and
   }
   inspect.available_production = { '65536': ['UNIT_SCOUT', 'UNIT_BUILDER'] }
   inspect.unit_actions = {
-    '196608': ['skip_unit', 'remove_feature'],
+    // The dedicated builder capability observation can still prove the chop is legal.
+    '196608': ['skip_unit'],
     '196609': ['skip_unit', 'harvest_resource'],
   }
   inspect.builder_tasks = [
@@ -1111,6 +1112,97 @@ test('city tile management, builder chop/harvest, and queue append normalize and
     evaluateActionEvidence('harvest_resource', { unit_id: 196609 }, beforeRes.world, afterRes.world, true).status,
     'confirmed',
   )
+})
+
+test('trade observations preserve model-selected prices, quantities, durations, and repeat offers', async () => {
+  const inspect = makeRichInspect()
+  inspect.dialogue = undefined
+  inspect.luxury_resources = { RESOURCE_SILK: 2, RESOURCE_COFFEE: 1 }
+  inspect.diplomacy_details![0].luxury_resources = { RESOURCE_COFFEE: 2, RESOURCE_WINE: 2, RESOURCE_DIAMONDS: 3 }
+  // A civilization may own resources which the game does not allow it to sell to us.
+  inspect.diplomacy_details![0].tradeable_resources = [
+    { item: 'RESOURCE_COFFEE', kind: 'LUXURY', max_amount: 1, duration: 30 },
+    { item: 'RESOURCE_WINE', kind: 'LUXURY', max_amount: 3, duration: 30 },
+  ]
+  const valid = { action_code: 'propose_exchange', parameters: {
+    target_player: 1, offer: 'GOLD', offer_amount: 3, offer_duration: 30,
+    request: 'RESOURCE_WINE', request_amount: 1,
+  } }
+  const params = {
+    inspect, units: [], cities: [], strategies: [],
+    config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: 'standard', thinking_scope: [], action_mode: 'auto' },
+  }
+  const invalid = [
+    { ...valid, parameters: { ...valid.parameters, request: 'RESOURCE_DIAMONDS' } },
+    { ...valid, parameters: { ...valid.parameters, request_amount: 4 } },
+  ]
+  const buyingOwned = { ...valid, parameters: { ...valid.parameters, request: 'RESOURCE_COFFEE' } }
+  const revised = { ...valid, parameters: { ...valid.parameters, offer_amount: 13, request_amount: 2, request_duration: 20 } }
+  const recentExchanges = [{ turn: inspect.turn, parameters: valid.parameters, outcome: 'refused', summary: '对方拒绝报价' }]
+  let payload: Pick<LiveInspectResult, 'diplomacy_details' | 'luxury_resources'> & { recent_exchanges?: unknown } = {}
+  let prompt = ''
+  const result = await invokeLocalModelForTurn({
+    ...params,
+    recentExchanges,
+    completionFn: async (args) => {
+      payload = JSON.parse(args.messages[1].content)
+      prompt = args.messages[0].content
+      return { content: JSON.stringify({ steps: [...invalid, buyingOwned, revised, valid] }), reasoning: '', elapsed_ms: 0 }
+    },
+  })
+  assert.deepEqual(payload.diplomacy_details?.[0].tradeable_resources, inspect.diplomacy_details![0].tradeable_resources)
+  assert.deepEqual(payload.luxury_resources, inspect.luxury_resources)
+  assert.deepEqual(payload.recent_exchanges, recentExchanges)
+  assert.ok(!('luxury_purchase_options' in payload))
+  assert.doesNotMatch(prompt, /每种买一份|避免购买已拥有|报价须在预算内|优先把劳力/)
+  assert.deepEqual(result.unit_final_actions.filter(s => s.action_code === 'propose_exchange').map(s => s.parameters), [
+    buyingOwned.parameters, revised.parameters, valid.parameters,
+  ])
+  assert.equal(result.defer_end_turn, true)
+  const repeated = normalizeTurnAdviceFromModelStream({ ...params, recentExchanges }, {
+    content: JSON.stringify({ steps: [valid] }), reasoning: '', elapsed_ms: 0,
+  })
+  assert.deepEqual(repeated.unit_final_actions.find(s => s.action_code === 'propose_exchange')?.parameters, valid.parameters)
+})
+
+test('trade verification distinguishes actual acceptance, refusal and an open deal screen', () => {
+  const inspect = makeRichInspect()
+  inspect.dialogue = undefined
+  inspect.luxury_resources = {}
+  const state: LiveGameStateResult = {
+    host: 'civ6-windows', connection: 'connected', game: {
+      session: inspect.session, turn: inspect.turn, player: 0, ruleset: 'RULESET_EXPANSION_2', units: {}, cities: [], control_token: 'tok',
+    },
+  }
+  const before = buildWorldStateFromBridge(state, inspect)
+  assert.ok(before.ok)
+  const params = { target_player: 1, offer: 'GOLD', offer_amount: 3, offer_duration: 30, request: 'RESOURCE_WINE', request_amount: 1, request_duration: 30 }
+  const verdict = (phase: string) => {
+    const next = structuredClone(inspect)
+    next.dialogue = { id: 10, other: 1, type: 'MAKE_DEAL', phase, serial: 3, choices: ['EXIT'] }
+    const after = buildWorldStateFromBridge(state, next)
+    assert.ok(after.ok)
+    return evaluateActionEvidence('propose_exchange', params, before.world, after.world, true)
+  }
+  assert.equal(verdict('AI_ACCEPT_DEAL').status, 'confirmed')
+  assert.equal(verdict('AI_REFUSE_DEAL').evidence.deal_outcome, 'refused')
+  assert.equal(verdict('AI_REFUSE_DEAL').status, 'unverified')
+  assert.equal(verdict('NONE').status, 'unverified')
+})
+
+test('incoming deals can be resolved during the other civilization’s turn before other actions', () => {
+  const inspect = makeRichInspect()
+  inspect.active = false
+  inspect.dialogue = { id: 10, other: 1, type: 'MAKE_DEAL', phase: 'NONE', serial: 1, choices: [] }
+  inspect.diplomacy_details![0].incoming_deal = 'ME=GOLD*20@0+THEM=RESOURCE_WINE*1@30'
+  const params = { inspect, units: [], cities: [], strategies: [], config: {
+    victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: 'standard', thinking_scope: [], action_mode: 'auto',
+  } }
+  const answer = normalizeTurnAdviceFromModelStream(params, { content: JSON.stringify({ steps: [
+    { action_code: 'respond_to_deal', parameters: { target_player: 1, accept: true } }, { action_code: 'end_turn', parameters: {} },
+  ] }), reasoning: '', elapsed_ms: 0 })
+  assert.deepEqual(answer.unit_final_actions.map(s => s.action_code), ['respond_to_deal'])
+  assert.equal(answer.defer_end_turn, true)
 })
 
 test('settler allows safe moves toward revealed natural wonders and resources beyond candidate list', () => {

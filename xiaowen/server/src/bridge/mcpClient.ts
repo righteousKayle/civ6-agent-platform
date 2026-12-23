@@ -12,6 +12,13 @@ export interface LiveInspectDialogue {
   choices: string[]
 }
 
+export interface TradeableResource {
+  item: string
+  kind: 'LUXURY' | 'STRATEGIC'
+  max_amount: number
+  duration?: number
+}
+
 export interface LiveGameMode {
   id: string
   name: string
@@ -125,6 +132,7 @@ export interface LiveInspectResult {
   ready_unit?: number | null
   ready_unit_actions?: string[]
   unit_actions?: Record<string, string[]>
+  unit_move_options?: Record<string, Array<{ x: number; y: number }>>
   settler_sites?: Array<{
     unit_id: number
     x: number
@@ -249,8 +257,13 @@ export interface LiveInspectResult {
     gold: number
     gold_per_turn: number
     incoming_deal: string | null
+    luxury_resources?: Record<string, number>
+    pending_deal?: boolean
+    tradeable_resources?: TradeableResource[]
+    our_tradeable_resources?: TradeableResource[]
   }>
   extra_luxuries?: Record<string, number>
+  luxury_resources?: Record<string, number>
   strategic_resources?: Record<string, { amount: number; per_turn: number }>
   governors?: {
     points_available: number

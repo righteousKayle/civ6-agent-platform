@@ -90,9 +90,13 @@ local function action()
             parameters[UnitOperationTypes.PARAM_X] = unit:GetX()
             parameters[UnitOperationTypes.PARAM_Y] = unit:GetY()
         end
-        if not UnitManager.CanStartOperation(unit, operation, nil, parameters) then
+        local ok, canStart = pcall(UnitManager.CanStartOperation, unit, operation, nil, parameters)
+        if not (ok and canStart) then
             parameters = {}
+            ok, canStart = pcall(UnitManager.CanStartOperation, unit, operation, nil, parameters)
         end
+        if not (ok and canStart) then return "blocked|The game cannot start that unit operation" end
+        return submit(function() return UnitManager.RequestOperation(unit, operation, parameters) end)
     end
     if not UnitManager.CanStartOperation(unit, operation, nil, parameters) then
         return "blocked|The game cannot start that unit operation"

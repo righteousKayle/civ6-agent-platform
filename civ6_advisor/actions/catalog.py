@@ -114,7 +114,7 @@ ACTIONS = {
                                  "DECLARE_SURPRISE_WAR", "DECLARE_FORMAL_WAR", "MAKE_DEAL", "MAKE_PEACE",
                              ]}}, {"mode": "open"}),
     "respond_to_deal": Action("diplomacy", "Accept or reject the specified player's current pending deal.",
-                              {"target_player": ID, "accept": BOOL}, {"mode": "respond"}),
+                              {"target_player": ID, "accept": BOOL}, {"mode": "respond", "allow_inactive": True}),
     "respond_to_dialogue": Action("diplomacy", "Select an observed, supported reply in the current diplomacy dialogue.",
                                   {"dialogue_id": ID, "statement_serial": ID,
                                    "choice": {"type": "string", "enum": ["WELCOME", "REFUSE", "EXIT"]}},

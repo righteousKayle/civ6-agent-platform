@@ -84,6 +84,7 @@ export interface WorldState {
   readyUnit: number | null
   readyUnitActions: string[]
   unitActions?: Record<string, string[]>
+  unitMoveOptions?: LiveInspectResult['unit_move_options']
   unitExperience?: LiveInspectResult['unit_experience']
   combatObserved: boolean
   combatError: string | null
@@ -106,6 +107,7 @@ export interface WorldState {
   naturalWonders?: NonNullable<LiveInspectResult['natural_wonders']>
   diplomacyDetails?: NonNullable<LiveInspectResult['diplomacy_details']>
   extraLuxuries?: Record<string, number>
+  luxuryResources?: Record<string, number>
   strategicResources?: Record<string, { amount: number; per_turn: number }>
   governors?: LiveInspectResult['governors']
   greatPeople?: NonNullable<LiveInspectResult['great_people']>
@@ -326,6 +328,7 @@ export function buildWorldStateFromBridge(
     readyUnit: inspect.ready_unit ?? null,
     readyUnitActions: Array.isArray(inspect.ready_unit_actions) ? [...inspect.ready_unit_actions] : [],
     unitActions: inspect.unit_actions || {},
+    unitMoveOptions: inspect.unit_move_options,
     unitExperience: inspect.unit_experience,
     combatObserved: inspect.combat_observed !== false,
     combatError: inspect.combat_observed === false ? String(inspect.combat_error || 'unknown') : null,
@@ -348,6 +351,7 @@ export function buildWorldStateFromBridge(
     naturalWonders: Array.isArray(inspect.natural_wonders) ? [...inspect.natural_wonders] : [],
     diplomacyDetails: Array.isArray(inspect.diplomacy_details) ? [...inspect.diplomacy_details] : [],
     extraLuxuries: inspect.extra_luxuries || {},
+    luxuryResources: inspect.luxury_resources,
     strategicResources: inspect.strategic_resources || {},
     governors: inspect.governors,
     greatPeople: Array.isArray(inspect.great_people) ? [...inspect.great_people] : [],
@@ -479,6 +483,7 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     ready_unit: w.readyUnit,
     ready_unit_actions: w.readyUnitActions,
     unit_actions: w.unitActions,
+    unit_move_options: w.unitMoveOptions,
     combat_observed: w.combatObserved,
     visible_hostiles: w.visibleHostiles,
     attack_options: w.attackOptions,
@@ -504,6 +509,7 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     natural_wonders: w.naturalWonders,
     diplomacy_details: w.diplomacyDetails,
     extra_luxuries: w.extraLuxuries,
+    luxury_resources: w.luxuryResources,
     strategic_resources: w.strategicResources,
     governors: w.governors,
     great_people: w.greatPeople,

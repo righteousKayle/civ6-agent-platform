@@ -206,6 +206,83 @@ test('turnAdvisor rejects move_unit into impassable mountain and allows locking 
   assert.deepEqual(citizenSteps[0].parameters, { city_id: 65536, x: 39, y: 16, locked: true })
 })
 
+test('native move options prevent repeated hill moves with one MP and allow the move next turn', () => {
+  const inspect = makeInspect()
+  inspect.units['262144'].moves = 1
+  inspect.unit_move_options = { '262144': [{ x: 37, y: 16 }] }
+  const rawMap = makeMap([
+    { x: 38, y: 16, v: 2, t: 'g' },
+    { x: 39, y: 16, v: 2, t: 'gh' },
+    { x: 37, y: 16, v: 2, t: 'g' },
+  ])
+  const unit = { id: 262144, name: '开拓者', type: '开拓者', raw_type: 'UNIT_SETTLER', x: 38, y: 16, mp: 1, max_mp: 2, hp: 100 }
+  const input: TurnPlanningInput = {
+    inspect, rawMap, units: [unit], cities: [], strategies: [],
+    config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
+  }
+  const hill = { action_code: 'move_unit', parameters: { unit_id: unit.id, x: 39, y: 16 } }
+  const flat = { action_code: 'move_unit', parameters: { unit_id: unit.id, x: 37, y: 16 } }
+  const plan = (...steps: typeof hill[]) => normalizeTurnAdviceFromModelStream(input, {
+    content: JSON.stringify({ steps }), reasoning: '', elapsed_ms: 0,
+  })
+  const path = checkUnitPath(rawMap, { ...unit, current_move_options: inspect.unit_move_options['262144'] }, 39, 16)
+  assert.equal(path.path_turns, 2)
+  assert.equal(path.starts_this_turn, false)
+  assert.equal(plan(hill).unit_final_actions.find(s => s.unit_id === unit.id)?.action_code, 'skip_unit')
+  assert.ok(plan(hill).unit_final_actions.some(s => s.action_code === 'end_turn'))
+  assert.deepEqual(plan(hill, flat).unit_final_actions.find(s => s.unit_id === unit.id)?.parameters, flat.parameters)
+  delete inspect.unit_move_options
+  assert.deepEqual(plan(hill).unit_final_actions.find(s => s.unit_id === unit.id)?.parameters, hill.parameters)
+  input.blockedActions = [{ ...hill.parameters, action_code: 'move_unit' }]
+  assert.equal(plan(hill).unit_final_actions.find(s => s.unit_id === unit.id)?.action_code, 'skip_unit')
+  delete input.blockedActions
+  inspect.unit_move_options = { '262144': [] }
+  const remote = { action_code: 'move_unit', parameters: { unit_id: unit.id, x: 41, y: 16 } }
+  assert.deepEqual(plan(remote).unit_final_actions.find(s => s.unit_id === unit.id)?.parameters, remote.parameters)
+  unit.mp = 2
+  inspect.units['262144'].moves = 2
+  inspect.unit_move_options = { '262144': [{ x: 39, y: 16 }] }
+  input.blockedActions = [{ ...hill.parameters, action_code: 'move_unit' }]
+  assert.deepEqual(plan(hill).unit_final_actions.find(s => s.unit_id === unit.id)?.parameters, hill.parameters)
+})
+
+test('builder chop targets include path estimates and the model decides whether to continue this turn', () => {
+  const inspect = makeInspect()
+  inspect.units['262144'].type = 'UNIT_BUILDER'
+  inspect.units['262144'].moves = 3
+  inspect.unit_move_options = { '262144': [{ x: 39, y: 16 }] }
+  inspect.builder_tasks = [{
+    unit_id: 262144, x: 38, y: 16, charges: 3, can_build_here: [], nearby_targets: [],
+    nearby_chops: [{ x: 39, y: 16, kind: 'FEATURE', code: 'FEATURE_FOREST', distance: 1, owner_city_id: 65536 }],
+  }]
+  const unit = { id: 262144, name: '建造者', type: '建造者', raw_type: 'UNIT_BUILDER', x: 38, y: 16, mp: 3, max_mp: 3, hp: 100 }
+  const rawMap = makeMap([
+    { x: 38, y: 16, v: 2, t: 'g', ow: 0 },
+    { x: 39, y: 16, v: 2, t: 'g', f: 'for', ow: 0 },
+  ])
+  const spatial = buildSpatialBase({ rawMap, inspect, actionableUnits: [unit] })
+  const target = spatial?.builder_tasks[0].nearby_chops?.[0]
+  assert.equal(target?.starts_this_turn, true)
+  assert.equal(target?.arrival_mp, 1)
+  const input: TurnPlanningInput = {
+    inspect, rawMap, units: [unit], cities: [], strategies: [],
+    config: { victory_goal: '', intent_style: '', hard_constraints: [], thinking_intensity: '', thinking_scope: [], action_mode: 'auto' },
+  }
+  const move = { action_code: 'move_unit', parameters: { unit_id: unit.id, x: 39, y: 16 } }
+  const finish = normalizeTurnAdviceFromModelStream(input, {
+    content: JSON.stringify({ steps: [move, { action_code: 'end_turn', parameters: {} }] }),
+    reasoning: '', elapsed_ms: 0,
+  })
+  assert.equal(finish.defer_end_turn, false)
+  assert.ok(finish.unit_final_actions.some(s => s.action_code === 'end_turn'))
+  const result = normalizeTurnAdviceFromModelStream(input, {
+    content: JSON.stringify({ steps: [move], defer_end_turn: true, continuation_note: '到达后检查当前行动' }),
+    reasoning: '', elapsed_ms: 0,
+  })
+  assert.equal(result.defer_end_turn, true)
+  assert.ok(!result.unit_final_actions.some(s => s.action_code === 'end_turn'))
+})
+
 test('general spatial tools compute terrain-weighted paths, hex distances, area tiles, and city site previews for any unit', () => {
   const rawMap = makeMap([
     { x: 10, y: 10, v: 2, t: 'g', ylds: [2, 0, 0, 0, 0, 0] },

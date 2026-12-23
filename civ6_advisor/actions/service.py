@@ -17,6 +17,7 @@ OBSERVER = (SOURCE / "observe.lua").read_text(encoding="utf-8")
 DEDICATION = (SOURCE / "dedication.lua").read_text(encoding="utf-8")
 PROMOTION = (SOURCE / "promotion.lua").read_text(encoding="utf-8")
 PURCHASE = (SOURCE / "purchase.lua").read_text(encoding="utf-8")
+TRADE = (SOURCE / "trade.lua").read_text(encoding="utf-8")
 INSPECT = (SOURCE / "inspect.lua").read_text(encoding="utf-8")
 MAP_INSPECT = (SOURCE / "map.lua").read_text(encoding="utf-8")
 COMBAT = (SOURCE / "combat.lua").read_text(encoding="utf-8")
@@ -66,7 +67,7 @@ def game_script(action, parameters, game, request_id, check_only, *, settle_only
     declarations = "\n".join(f"local {name} = {lua_literal(value)}" for name, value in values.items())
     if settle_only:
         return "\n".join((declarations, GUARD, END_TURN_SETTLEMENT))
-    return "\n".join((declarations, GUARD, OBSERVER, DEDICATION, PROMOTION, PURCHASE if action.family == "city" else "", HANDLERS[action.family], """
+    return "\n".join((declarations, GUARD, OBSERVER, DEDICATION, PROMOTION, PURCHASE if action.family == "city" else "", TRADE if action.family == "diplomacy" else "", HANDLERS[action.family], """
 local ok, outcome = pcall(action)
 if ok then respond(outcome)
 else respond("unknown|The game API raised an error: " .. tostring(outcome)) end
@@ -92,7 +93,7 @@ class ActionService:
                   "expectedToken": game["control_token"], "options": {"allow_inactive": True}}
         declarations = "\n".join(f"local {name} = {lua_literal(value)}" for name, value in values.items())
         with self.lock:
-            outcome = self.tuner.run("\n".join((declarations, GUARD, OBSERVER, COMBAT, DEDICATION, PROMOTION, PURCHASE, INSPECT)))
+            outcome = self.tuner.run("\n".join((declarations, GUARD, OBSERVER, COMBAT, DEDICATION, PROMOTION, PURCHASE, TRADE, INSPECT)))
         status, _, payload = outcome.partition("|")
         if status != "observed":
             return {"error": payload or status,
@@ -330,6 +331,37 @@ class ActionService:
                             "amount": int(float(amt_s)) if amt_s else 0,
                             "per_turn": float(per_s) if per_s else 0.0,
                         }
+            def luxury_inventory(rows):
+                return {code: int(amt) for code, _, amt in
+                        (entry.partition("=") for entry in filter(None, rows.split(","))) if code and amt}
+
+            if len(dsec) >= 4 and dsec[3].startswith("observed:"):
+                result["luxury_resources"] = luxury_inventory(dsec[3][9:])
+            if len(dsec) >= 5 and dsec[4]:
+                partners = {d["player_id"]: d for d in result["diplomacy_details"]}
+                for row in filter(None, dsec[4].split(";")):
+                    player_id, pending, inventory = row.split(":", 2)
+                    if int(player_id) in partners:
+                        partner = partners[int(player_id)]
+                        partner["pending_deal"] = pending == "1"
+                        if inventory != "unknown":
+                            partner["luxury_resources"] = luxury_inventory(inventory)
+            if len(dsec) >= 6 and dsec[5]:
+                partners = {d["player_id"]: d for d in result["diplomacy_details"]}
+                for row in filter(None, dsec[5].split(";")):
+                    player_id, ours, theirs = row.split(":", 2)
+                    partner = partners.get(int(player_id))
+                    if not partner:
+                        continue
+                    for key, items in (("our_tradeable_resources", ours), ("tradeable_resources", theirs)):
+                        if items == "unknown":
+                            continue
+                        partner[key] = [
+                            {"item": item, "kind": kind, "max_amount": int(amount),
+                             **({"duration": int(duration)} if duration else {})}
+                            for item, kind, amount, duration in
+                            (entry.split(",") for entry in filter(None, items.split("/")))
+                        ]
 
         # Extra[9]: Governors state
         if len(extra) >= 10 and extra[9]:
@@ -743,7 +775,7 @@ class ActionService:
             by_unit = {bt["unit_id"]: bt for bt in result["builder_tasks"]}
             builder_chops = []
             for row in filter(None, extra[37].split(";")):
-                parts_b = row.split("~", 5)
+                parts_b = row.split("~", 6)
                 if len(parts_b) >= 6 and parts_b[0].isdigit():
                     uid = int(parts_b[0])
                     can_rf = parts_b[1] == "1"
@@ -772,6 +804,13 @@ class ActionService:
                         "nearby_chops": nearby_chops,
                     }
                     builder_chops.append(chop_info)
+                    if uid not in by_unit and len(parts_b) >= 7:
+                        unit = result["units"].get(str(uid))
+                        if unit and unit["type"] == "UNIT_BUILDER":
+                            task = {"unit_id": uid, "x": unit["x"], "y": unit["y"],
+                                    "charges": int(parts_b[6]), "can_build_here": [], "nearby_targets": []}
+                            result["builder_tasks"].append(task)
+                            by_unit[uid] = task
                     if uid in by_unit:
                         by_unit[uid].update({
                             "can_remove_feature": can_rf,
@@ -823,6 +862,14 @@ class ActionService:
                         "code": rp[3],
                         "owner": int(rp[4]),
                     })
+        if len(extra) >= 41 and extra[40]:
+            result["unit_move_options"] = {}
+            for row in filter(None, extra[40].split(";")):
+                uid, moves = row.split("~", 1)
+                result["unit_move_options"][uid] = [
+                    {"x": int(x), "y": int(y)} for x, y in
+                    (coord.split(":") for coord in filter(None, moves.split("/")))
+                ]
         return result
 
     def inspect_map(self, game):

@@ -974,20 +974,62 @@ export function evaluateActionEvidence(
     const bDip = before.diplomacyDetails?.find((d) => d.player_id === targetPlayer)
     const aDip = after.diplomacyDetails?.find((d) => d.player_id === targetPlayer)
     const goldChanged = Boolean(before.economy && after.economy && after.economy.gold !== before.economy.gold)
+    const incomeChanged = Boolean(before.economy && after.economy && after.economy.gold_per_turn !== before.economy.gold_per_turn)
     const dealCleared = Boolean(bDip?.incoming_deal && !aDip?.incoming_deal)
-    const dialogueOpened = Boolean(after.dialogue && after.dialogue.other === targetPlayer)
-    if (goldChanged || dealCleared || dialogueOpened) {
+    const dealPending = Boolean(aDip?.pending_deal && !bDip?.pending_deal)
+    const dialogue = after.dialogue
+    const newDealPhase = dialogue?.other === targetPlayer && dialogue.type === 'MAKE_DEAL' &&
+      (dialogue.id !== before.dialogue?.id || dialogue.serial !== before.dialogue?.serial || dialogue.phase !== before.dialogue?.phase)
+      ? dialogue.phase : undefined
+    const accepted = newDealPhase === 'AI_ACCEPT_DEAL' || newDealPhase === 'HUMAN_ACCEPT_DEAL'
+    const refused = newDealPhase === 'AI_REFUSE_DEAL' || newDealPhase === 'HUMAN_REFUSE_DEAL'
+    const rejecting = actionCode === 'respond_to_deal' && params.accept === false
+    const oneTimeGold = (params.request === 'GOLD' && Number(params.request_duration ?? 0) === 0 ? Number(params.request_amount) : 0) -
+      (params.offer === 'GOLD' && Number(params.offer_duration ?? 0) === 0 ? Number(params.offer_amount) : 0)
+    const exactGoldTransfer = Boolean(oneTimeGold && before.economy && after.economy && bDip && aDip &&
+      Math.abs(after.economy.gold - before.economy.gold - oneTimeGold) < 0.01 &&
+      Math.abs(aDip.gold - bDip.gold + oneTimeGold) < 0.01)
+    const resourceTransfer = ['offer', 'request'].some(side => {
+      const item = String(params[side] ?? '')
+      if (!item.startsWith('RESOURCE_')) return false
+      let delta: number | undefined
+      if (before.luxuryResources && after.luxuryResources && (item in before.luxuryResources || item in after.luxuryResources)) {
+        delta = (after.luxuryResources[item] ?? 0) - (before.luxuryResources[item] ?? 0)
+      } else if (before.strategicResources && after.strategicResources && (item in before.strategicResources || item in after.strategicResources)) {
+        delta = (after.strategicResources[item]?.amount ?? 0) - (before.strategicResources[item]?.amount ?? 0)
+      }
+      return delta === (side === 'offer' ? -1 : 1) * Number(params[`${side}_amount`])
+    })
+    const evidence = { target_player: targetPlayer, gold_changed: goldChanged, income_changed: incomeChanged,
+      exact_gold_transfer: exactGoldTransfer, resource_transfer: resourceTransfer,
+      deal_cleared: dealCleared, deal_pending: dealPending, dialogue_phase: newDealPhase }
+    if (rejecting && (refused || dealCleared)) {
       return {
         status: 'confirmed',
-        summary: `已确认与玩家 #${targetPlayer} 的交易操作（${actionCode}）产生状态反馈`,
-        evidence: { target_player: targetPlayer, gold_changed: goldChanged, deal_cleared: dealCleared },
+        summary: `已拒绝玩家 #${targetPlayer} 的交易报价`,
+        evidence: { ...evidence, deal_outcome: 'declined' },
+      }
+    }
+    if (refused) {
+      return {
+        status: 'unverified',
+        summary: `玩家 #${targetPlayer} 拒绝交易报价，未成交`,
+        evidence: { ...evidence, deal_outcome: 'refused' },
+      }
+    }
+    if (!rejecting && (accepted || exactGoldTransfer || resourceTransfer ||
+        actionCode === 'respond_to_deal' && dealCleared && (goldChanged || incomeChanged))) {
+      return {
+        status: 'confirmed',
+        summary: `已确认与玩家 #${targetPlayer} 的交易成交`,
+        evidence: { ...evidence, deal_outcome: 'accepted' },
       }
     }
     if (!isFinalAttempt) return { status: 'pending', summary: '等待外交交易反馈...', evidence: {} }
     return {
       status: 'unverified',
-      summary: `已提交交易操作 ${actionCode}，未观测到金币或报价变化，保留未核验`,
-      evidence: { target_player: targetPlayer, action_code: actionCode },
+      summary: `已提交与玩家 #${targetPlayer} 的交易请求，尚未观测到成交或拒绝`,
+      evidence: { ...evidence, deal_outcome: 'pending' },
     }
   }
 

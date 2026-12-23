@@ -246,10 +246,42 @@ local function inspect()
     local readyUnit = player:GetUnits():GetFirstReadyUnit()
     local readyActions = collectUnitActions(readyUnit)
     local allUnitActions = {}
+    local unitMoveRows = {}
     for _, unit in player:GetUnits():Members() do
         if (unit:GetMovesRemaining() or 0) > 0 then
             local acts = collectUnitActions(unit)
             table.insert(allUnitActions, tostring(unit:GetID()) .. ":" .. table.concat(acts, ","))
+            -- Query the same native operation as move_unit, including this turn's remaining movement.
+            if Map.GetGridSize and Map.GetPlotDistance and UnitOperationTypes.MOVE_TO then
+                local okMoves, moves = pcall(function()
+                    local available = {}
+                    local width, height = Map.GetGridSize()
+                    local wrap = Map.IsWrapX and Map.IsWrapX()
+                    local ux, uy = unit:GetX(), unit:GetY()
+                    for dx = -1, 1 do
+                        local x = ux + dx
+                        if wrap then x = (x + width) % width end
+                        for y = math.max(0, uy - 1), math.min(height - 1, uy + 1) do
+                            if x >= 0 and x < width and Map.GetPlotDistance(ux, uy, x, y) == 1 then
+                                local params = {[UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y}
+                                local canMove = UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, params)
+                                if canMove and UnitManager.GetMoveToPath then
+                                    local target = Map.GetPlot(x, y)
+                                    if target and target.GetIndex then
+                                        local okPath, path = pcall(UnitManager.GetMoveToPath, unit, target:GetIndex())
+                                        if okPath and type(path) == "table" and #path == 0 then canMove = false end
+                                    end
+                                end
+                                if canMove then
+                                    table.insert(available, x .. ":" .. y)
+                                end
+                            end
+                        end
+                    end
+                    return table.concat(available, "/")
+                end)
+                if okMoves then table.insert(unitMoveRows, unit:GetID() .. "~" .. moves) end
+            end
         end
     end
     local combatOK, combat, hostiles, attacks = pcall(inspectCombat, me, player)
@@ -1022,7 +1054,32 @@ local function inspect()
     pcall(function()
         local dip = player:GetDiplomacy()
         local dipCivParts = {}
-        local ownExtraRes, allStratParts = {}, {}
+        local ownExtraRes, allStratParts, partnerLuxuries, partnerTradeItems = {}, {}, {}, {}
+
+        local function luxuryInventory(owner, includeAccess)
+            if not owner.GetResources then return nil end
+            local okResources, resources = pcall(owner.GetResources, owner)
+            if not okResources or not resources or not resources.GetResourceAmount or not GameInfo.Resources then return nil end
+            local entries = {}
+            for row in GameInfo.Resources() do
+                if row.ResourceClassType == "RESOURCECLASS_LUXURY" then
+                    local ok, amount = pcall(resources.GetResourceAmount, resources, row.Index)
+                    if not ok or type(amount) ~= "number" then
+                        ok, amount = pcall(resources.GetResourceAmount, resources, row.ResourceType)
+                    end
+                    if not ok or type(amount) ~= "number" then return nil end
+                    -- Imported and city-state luxuries may already provide amenities even when not owned for resale.
+                    if includeAccess and resources.HasResource then
+                        local okAccess, hasAccess = pcall(resources.HasResource, resources, row.ResourceType)
+                        if okAccess and hasAccess == true then amount = math.max(1, amount) end
+                    end
+                    if amount > 0 then
+                        table.insert(entries, row.ResourceType .. "=" .. tostring(math.floor(amount)))
+                    end
+                end
+            end
+            return table.concat(entries, ",")
+        end
 
         local ownTreas = player.GetTreasury and player:GetTreasury() or nil
         local ownGold = safeNum(ownTreas and ownTreas.GetGoldBalance, ownTreas)
@@ -1174,21 +1231,29 @@ local function inspect()
                         local okD, inc = pcall(DealManager.GetWorkingDeal, DealDirection.INCOMING, me, oid)
                         if okD and inc and inc.GetItemCount and inc:GetItemCount() > 0 then
                             local itemsDesc = {}
-                            local okI, items = pcall(inc.Items, inc)
-                            if okI and items then
-                                for item in items do
-                                    local okFrom, fromId = pcall(item.GetFromPlayerID, item)
-                                    local okType, iType = pcall(item.GetType, item)
-                                    local okAmt, amt = pcall(item.GetAmount, item)
-                                    local okDur, dur = pcall(item.GetDuration, item)
-                                    local okVal, valName = pcall(item.GetValueTypeName, item)
-                                    local side = (okFrom and fromId == me) and "ME" or "THEM"
-                                    local label = (okVal and valName and valName ~= "") and cleanStr(valName) or tostring(okType and iType or "ITEM")
+                            local okI = pcall(function()
+                                for item in inc:Items() do
+                                    local iType = item:GetType()
+                                    local side = item:GetFromPlayerID() == me and "ME" or "THEM"
+                                    local label = "ITEM_" .. tostring(iType)
+                                    if iType == DealItemTypes.GOLD then
+                                        label = "GOLD"
+                                    elseif DealItemTypes.FAVOR and iType == DealItemTypes.FAVOR then
+                                        label = "FAVOR"
+                                    elseif iType == DealItemTypes.RESOURCES then
+                                        local row = GameInfo.Resources[item:GetValueType()]
+                                        if row then label = row.ResourceType end
+                                    elseif item.GetValueTypeNameID then
+                                        local okVal, valName = pcall(item.GetValueTypeNameID, item)
+                                        if okVal and valName and valName ~= "" then label = cleanStr(valName) end
+                                    end
                                     label = label:gsub("[:/~,;]", "_")
-                                    table.insert(itemsDesc, side .. "=" .. label .. "*" .. tostring(okAmt and amt or 1) .. "@" .. tostring(okDur and dur or 0))
+                                    table.insert(itemsDesc, side .. "=" .. label .. "*" .. tostring(item:GetAmount()) .. "@" .. tostring(item:GetDuration()))
                                 end
+                            end)
+                            if okI then
+                                dealSummary = table.concat(itemsDesc, "+")
                             end
-                            dealSummary = table.concat(itemsDesc, "+")
                         end
                     end
 
@@ -1200,6 +1265,15 @@ local function inspect()
                         hasEmb and "1" or "0",
                         oGold, oGpt, dealSummary
                     }, ":"))
+                    if not atWar then
+                        local inventory = luxuryInventory(other)
+                        table.insert(partnerLuxuries, table.concat({oid, hasPendingDeal and "1" or "0", inventory or "unknown"}, ":"))
+                        local ours = tradeableResources(me, oid)
+                        local theirs = tradeableResources(oid, me)
+                        if ours ~= nil or theirs ~= nil then
+                            table.insert(partnerTradeItems, table.concat({oid, serializeTradeableResources(ours), serializeTradeableResources(theirs)}, ":"))
+                        end
+                    end
                 end
             end
         end
@@ -1219,10 +1293,14 @@ local function inspect()
             end
         end
 
+        local ownedLuxuryInventory = luxuryInventory(player, true)
         diplomacyDetailsStr = table.concat({
             table.concat(dipCivParts, ";"),
             table.concat(ownExtraRes, ","),
             table.concat(allStratParts, ","),
+            ownedLuxuryInventory ~= nil and ("observed:" .. ownedLuxuryInventory) or "",
+            table.concat(partnerLuxuries, ";"),
+            table.concat(partnerTradeItems, ";"),
         }, "~")
     end)
 
@@ -2778,6 +2856,7 @@ local function inspect()
                     featCode,
                     resCode,
                     table.concat(nearStrs, "/"),
+                    charges,
                 }, "~"))
             end
         end
@@ -2808,7 +2887,8 @@ local function inspect()
         table.concat(cityStatusRows, ";"), table.concat(strategicCtxParts, ","),
         religionExtrasStr, table.concat(spyTasksList, ";"), congressStr,
         table.concat(cityTileMgmtRows, ";"), table.concat(builderExtraRows, ";"),
-        table.concat(settlerDetailsRows, ";"), table.concat(revealedResourceRows, ";")}, "|")
+        table.concat(settlerDetailsRows, ";"), table.concat(revealedResourceRows, ";"),
+        table.concat(unitMoveRows, ";")}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end

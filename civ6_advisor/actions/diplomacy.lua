@@ -80,24 +80,46 @@ local function action()
             return "blocked|The target has no incoming deal to respond to"
         end
         local response = args.accept and DealProposalAction.ACCEPTED or DealProposalAction.REJECTED
-        return submit(function() return DealManager.SendWorkingDeal(response, me, target) end)
+        return submit(function()
+            if args.accept and DealManager.CopyIncomingToOutgoingWorkingDeal then
+                DealManager.CopyIncomingToOutgoingWorkingDeal(me, target)
+                if DealManager.AreWorkingDealsEqual and not DealManager.AreWorkingDealsEqual(me, target) then return false end
+            end
+            return DealManager.SendWorkingDeal(response, me, target)
+        end)
     end
 
     if diplomacy:IsAtWarWith(target) or DealManager.HasPendingDeal(me, target) then
         return "blocked|An exchange requires peace and no pending deal with that player"
     end
     local function item(name, amount, duration, source)
-        if amount < 1 or duration > 99 then return nil end
-        if name == "GOLD" then return {code = DealItemTypes.GOLD, amount = amount, turns = duration, source = source} end
-        if name == "FAVOR" and duration == 0 then return {code = DealItemTypes.FAVOR, amount = amount, source = source} end
+        if amount < 1 or (duration ~= nil and duration < 0) then return nil end
+        if name == "GOLD" then
+            duration = duration or 0
+            local treasury = Players[source].GetTreasury and Players[source]:GetTreasury() or nil
+            if duration == 0 and treasury and treasury.GetGoldBalance and treasury:GetGoldBalance() < amount then
+                return nil
+            end
+            return {code = DealItemTypes.GOLD, amount = amount, turns = duration, source = source}
+        end
+        if name == "FAVOR" and (duration == nil or duration == 0) then return {code = DealItemTypes.FAVOR, amount = amount, source = source} end
         local resource = GameInfo.Resources[name]
         if resource then
+            local available = tradeableResources(source, source == me and target or me)
+            if available ~= nil then
+                local matched = nil
+                for _, entry in ipairs(available) do
+                    if entry.item == name and entry.amount >= amount then matched = entry; break end
+                end
+                if not matched then return nil end
+                if duration == nil then duration = matched.duration end
+            end
             return {code = DealItemTypes.RESOURCES, amount = amount, turns = duration, source = source, value = resource.Index}
         end
         return nil
     end
-    local give = item(args.offer, args.offer_amount, args.offer_duration or 0, me)
-    local receive = item(args.request, args.request_amount, args.request_duration or 0, target)
+    local give = item(args.offer, args.offer_amount, args.offer_duration, me)
+    local receive = item(args.request, args.request_amount, args.request_duration, target)
     if give == nil or receive == nil or give.code == nil or receive.code == nil then
         return "blocked|Unsupported exchange item or quantity"
     end
@@ -112,8 +134,18 @@ local function action()
                 return false
             end
             if entry.value ~= nil then row:SetValueType(entry.value) end
-            row:SetAmount(entry.amount)
             if entry.turns ~= nil then row:SetDuration(entry.turns) end
+            row:SetAmount(entry.amount)
+            if (row.GetAmount and row:GetAmount() ~= entry.amount) or
+                (entry.turns ~= nil and row.GetDuration and row:GetDuration() ~= entry.turns) then
+                DealManager.ClearWorkingDeal(DealDirection.OUTGOING, me, target)
+                return false
+            end
+        end
+        if deal.Validate then deal:Validate() end
+        if deal.IsValid and not deal:IsValid() then
+            DealManager.ClearWorkingDeal(DealDirection.OUTGOING, me, target)
+            return false
         end
         DiplomacyManager.RequestSession(me, target, "MAKE_DEAL")
         return DealManager.SendWorkingDeal(DealProposalAction.PROPOSED, me, target)

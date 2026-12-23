@@ -555,6 +555,111 @@ while header := sys.stdin.buffer.read(8):
         )
         self.assertEqual(inspected["builder_chops"][0]["unit_id"], 196608)
 
+    def test_inspect_parses_luxury_inventories_and_unit_move_options(self):
+        core = [
+            "true", "NONE", "false", "false", "TECH_MINING", "CIVIC_CODE_OF_LAWS",
+            "", "", "196608,UNIT_BUILDER,56,14,1,0,-1;196609,UNIT_BUILDER,55,14,1,0,-1",
+            "65536,56,14,3,0,-", "", "", "196608", "", "", "skip_unit", "observed", "", "",
+        ]
+        extra = [""] * 41
+        extra[8] = ("1:CIVILIZATION_ROME:LEADER_TRAJAN:MAKE_DEAL:0:0:0:50:7:"
+                    "~RESOURCE_SILK=2~~observed:RESOURCE_SILK=2,RESOURCE_COFFEE=1"
+                    "~1:0:RESOURCE_WINE=2~1:RESOURCE_SILK,LUXURY,1,30:RESOURCE_WINE,LUXURY,1,30/RESOURCE_IRON,STRATEGIC,20,0")
+        extra[15] = "0"
+        extra[37] = "196608~1~0~FEATURE_FOREST~~57_14_FEATURE_FEATURE_FOREST_1_65536~3"
+        extra[40] = "196608~55:14/56:13;196609~"
+        self.tuner.run.return_value = "observed|" + "|".join(core + extra)
+        inspected = self.service.inspect(GAME)
+        self.assertEqual(inspected["luxury_resources"], {"RESOURCE_SILK": 2, "RESOURCE_COFFEE": 1})
+        self.assertEqual(inspected["diplomacy_details"][0]["luxury_resources"], {"RESOURCE_WINE": 2})
+        self.assertFalse(inspected["diplomacy_details"][0]["pending_deal"])
+        self.assertEqual(inspected["diplomacy_details"][0]["tradeable_resources"], [
+            {"item": "RESOURCE_WINE", "kind": "LUXURY", "max_amount": 1, "duration": 30},
+            {"item": "RESOURCE_IRON", "kind": "STRATEGIC", "max_amount": 20, "duration": 0},
+        ])
+        self.assertEqual(inspected["diplomacy_details"][0]["our_tradeable_resources"][0]["item"], "RESOURCE_SILK")
+        self.assertEqual(inspected["unit_move_options"], {
+            "196608": [{"x": 55, "y": 14}, {"x": 56, "y": 13}], "196609": [],
+        })
+        self.assertTrue(inspected["builder_tasks"][0]["can_remove_feature"])
+        self.assertEqual(inspected["builder_tasks"][0]["charges"], 3)
+
+    def test_native_luxury_exchange_uses_tradeable_inventory_and_validates_exact_deal(self):
+        library = ctypes.util.find_library('lua5.3')
+        if not library:
+            self.skipTest('Lua 5.3 runtime unavailable')
+        lua = ctypes.CDLL(library)
+        lua.luaL_newstate.restype = ctypes.c_void_p
+        lua.luaL_openlibs.argtypes = [ctypes.c_void_p]
+        lua.luaL_loadstring.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+        lua.luaL_loadstring.restype = ctypes.c_int
+        lua.lua_pcallk.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_longlong, ctypes.c_void_p]
+        lua.lua_pcallk.restype = ctypes.c_int
+        lua.lua_close.argtypes = [ctypes.c_void_p]
+        state = lua.luaL_newstate()
+        self.addCleanup(lua.lua_close, state)
+        lua.luaL_openlibs(state)
+        trade = Path('civ6_advisor/actions/trade.lua').read_text()
+        diplomacy = Path('civ6_advisor/actions/diplomacy.lua').read_text()
+        harness = '''
+local me = 0
+local player = {GetDiplomacy=function() return {HasMet=function() return true end, IsAtWarWith=function() return false end} end,
+    GetTreasury=function() return {GetGoldBalance=function() return 50 end} end}
+Players = {[0]=player, [1]={}}
+DealItemTypes = {GOLD=1, RESOURCES=2}
+DealDirection = {OUTGOING=1}
+DealProposalAction = {PROPOSED=1}
+local wine = {ResourceType="RESOURCE_WINE", ResourceClassType="RESOURCECLASS_LUXURY", Index=10}
+local diamonds = {ResourceType="RESOURCE_DIAMONDS", ResourceClassType="RESOURCECLASS_LUXURY", Index=11}
+GameInfo = {Resources={[10]=wine, [11]=diamonds, RESOURCE_WINE=wine, RESOURCE_DIAMONDS=diamonds}}
+local sent, cleared, valid = 0, 0, true
+local rows = {}
+local deal = {
+    AddItemOfType=function(_, kind, source)
+        local row = {kind=kind, source=source, SetValueType=function(self,v) self.value=v end,
+            SetAmount=function(self,v) self.amount=v end, GetAmount=function(self) return self.amount end,
+            SetDuration=function(self,v) self.duration=v end}
+        table.insert(rows,row); return row
+    end,
+    Validate=function() end, IsValid=function() return valid end,
+}
+DealManager = {HasPendingDeal=function() return false end,
+    GetPossibleDealItems=function(source,recipient,kind)
+        if kind == 2 and source == 1 and recipient == 0 then
+            return {{ForType=10, MaxAmount=3, IsValid=true, Duration=30}, {ForType=11, MaxAmount=2, IsValid=false, Duration=30}}
+        end
+        return {}
+    end,
+    ClearWorkingDeal=function() cleared=cleared+1; rows={} end,
+    GetWorkingDeal=function() return deal end,
+    SendWorkingDeal=function(action) assert(action==1); sent=sent+1; return true end}
+DiplomacyManager = {RequestSession=function() end}
+local checkOnly = true
+local function submit(fn) if checkOnly then return "ready" end; return fn() == false and "rejected" or "submitted" end
+local options = {mode="exchange"}
+local args = {target_player=1, offer="GOLD", offer_amount=4, offer_duration=30, request="RESOURCE_WINE", request_amount=1, request_duration=30}
+''' + trade + '\n' + diplomacy + '''
+assert(action()=="ready" and sent==0 and cleared==0)
+args.request="RESOURCE_DIAMONDS"
+assert(action():match("^blocked|") and sent==0 and cleared==0)
+args.request="RESOURCE_WINE"
+checkOnly=false
+assert(action()=="submitted" and sent==1)
+assert(rows[1].source==0 and rows[1].amount==4 and rows[1].duration==30)
+assert(rows[2].source==1 and rows[2].value==10 and rows[2].amount==1 and rows[2].duration==30)
+args.request_amount=2
+args.request_duration=20
+assert(action()=="submitted" and sent==2)
+assert(rows[2].amount==2 and rows[2].duration==20)
+args.request_duration=nil
+assert(action()=="submitted" and sent==3)
+assert(rows[2].amount==2 and rows[2].duration==30)
+valid=false
+assert(action()=="rejected" and sent==3 and #rows==0)
+'''
+        self.assertEqual(lua.luaL_loadstring(state, harness.encode()), 0)
+        self.assertEqual(lua.lua_pcallk(state, 0, 0, 0, 0, None), 0)
+
     def test_lua_city_and_unit_handlers_execute_cleanly(self):
         library = ctypes.util.find_library('lua5.3')
         if not library:

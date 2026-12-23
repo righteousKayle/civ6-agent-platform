@@ -512,9 +512,9 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
   // If it's not the local player's turn yet (e.g. AI turn processing or game popup),
   // allow immediate entry into plan_and_think if an actionable diplomacy dialogue is open;
   // otherwise wait briefly instead of immediately looping.
-  const hasActionableDialogue = Boolean(
-    world.dialogue && Array.isArray(world.dialogue.choices) && world.dialogue.choices.length > 0
-  )
+  const hasActionableDiplomacy = () => Boolean(world.dialogue?.choices?.length ||
+    world.diplomacyDetails?.some(d => d.incoming_deal))
+  const hasActionableDialogue = hasActionableDiplomacy()
   if (!world.finished && !world.active && !hasActionableDialogue) {
     updateRuntime(matchId, {
       running: true,
@@ -562,14 +562,10 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
         })
         continue
       }
-      const nextHasDlg = Boolean(
-        world.dialogue && Array.isArray(world.dialogue.choices) && world.dialogue.choices.length > 0
-      )
+      const nextHasDlg = hasActionableDiplomacy()
       if (world.finished || world.active || nextHasDlg) break
     }
-    const finalHasDlg = Boolean(
-      world.dialogue && Array.isArray(world.dialogue.choices) && world.dialogue.choices.length > 0
-    )
+    const finalHasDlg = hasActionableDiplomacy()
     if (!world.finished && !world.active && !finalHasDlg) {
       const msg = `T${world.turn} 仍非本地玩家回合（active=false），可能卡在 AI 回合或游戏内弹窗，已自动暂停避免死循环。`
       updateRuntime(matchId, {
@@ -1104,27 +1100,45 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
          AND parameters_json->>'target_player' ~ '^[0-9]+$'`,
       [matchId, world.session, world.turn]
     )
-    // Only treat rejections that happened after the latest confirmed action as active blockers;
-    // once a confirmed action changes game state, previously blocked prerequisites may now succeed.
+    const recentExchanges = await queryAll<{ turn: number; parameters: Record<string, unknown>; outcome: string | null; summary: string }>(
+      `SELECT expected_turn AS turn, parameters_json AS parameters,
+              COALESCE(verification_evidence_json->>'deal_outcome', status) AS outcome, verification_summary AS summary
+       FROM action_executions
+       WHERE match_id = $1 AND expected_session = $2 AND expected_turn BETWEEN $3::int - 10 AND $3
+         AND action_code = 'propose_exchange' AND submit_status IN ('submitted', 'blocked', 'rejected')
+       ORDER BY created_at DESC LIMIT 15`,
+      [matchId, world.session, world.turn]
+    )
+    // Rejections of other actions can become stale after a confirmed action. A rejected move
+    // stays blocked while that unit's position and MP stay unchanged.
     const blockedRows = await queryAll<{
       action_code: string
       parameters_json: Record<string, unknown>
       submit_detail: string
+      unit_before: { x: number; y: number; moves: number } | null
     }>(
-      `SELECT DISTINCT action_code, parameters_json, submit_detail
-       FROM action_executions
-       WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
-         AND status = 'blocked'
-         AND updated_at > COALESCE((
+      `SELECT DISTINCT a.action_code, a.parameters_json, a.submit_detail,
+              o.world_json->'units'->(a.parameters_json->>'unit_id') AS unit_before
+       FROM action_executions a LEFT JOIN observations o ON o.id = a.before_observation_id
+       WHERE a.match_id = $1 AND a.expected_session = $2 AND a.expected_turn = $3
+         AND a.status = 'blocked'
+         AND (a.action_code = 'move_unit' OR a.updated_at > COALESCE((
            SELECT MAX(updated_at)
            FROM action_executions
            WHERE match_id = $1 AND expected_session = $2 AND expected_turn = $3
              AND status = 'confirmed'
              AND action_code <> 'end_turn'
-         ), '-infinity'::timestamptz)`,
+         ), '-infinity'::timestamptz))`,
       [matchId, world.session, world.turn]
     )
-    const blockedActions = blockedRows.map((b) => ({
+    const blockedActions = blockedRows.filter((b) => {
+      if (b.action_code !== 'move_unit') return true
+      const unit = world.units[String(b.parameters_json.unit_id)]
+      const currentlyAvailable = world.unitMoveOptions?.[String(b.parameters_json.unit_id)]?.some(p =>
+        p.x === b.parameters_json.x && p.y === b.parameters_json.y)
+      if (currentlyAvailable) return false
+      return !b.unit_before || Boolean(unit && unit.x === b.unit_before.x && unit.y === b.unit_before.y && unit.moves === b.unit_before.moves)
+    }).map((b) => ({
       action_code: b.action_code,
       unit_id:
         b.parameters_json?.unit_id !== undefined && Number.isFinite(Number(b.parameters_json.unit_id))
@@ -1251,6 +1265,7 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
         history: branchHistory,
         unitProgression: describeUnitProgression(gameState, inspect),
         attemptedDiplomacy,
+        recentExchanges,
         blockedActions,
         units: payload.units,
         cities: payload.cities,
@@ -2206,7 +2221,10 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
       broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
       scheduleAutonomousLearning(matchId)
 
-      const failSig = `${expectedSession}:${expectedTurn}:${actionCode}:${outcome.submitDetail || outcome.status}`
+      const actionDetail = actionCode === 'move_unit' ? `:${rawParams.unit_id}:${rawParams.x}:${rawParams.y}` :
+        actionCode === 'propose_exchange' ? JSON.stringify([rawParams.target_player, rawParams.offer, rawParams.offer_amount,
+          rawParams.offer_duration, rawParams.request, rawParams.request_amount, rawParams.request_duration]) : ''
+      const failSig = `${expectedSession}:${expectedTurn}:${actionCode}${actionDetail}:${outcome.submitDetail || outcome.status}`
       const repeated = Boolean(state.lastFailureSignature && state.lastFailureSignature === failSig)
 
       // In auto mode, a pure preflight rejection (submitStatus === 'blocked', zero game writes)

@@ -48,6 +48,8 @@ export interface UnitPathEstimate {
   path_steps?: number
   path_turns?: number
   first_step?: string
+  starts_this_turn?: boolean
+  arrival_mp?: number
   target_min_hostile_dist?: number
   path_min_hostile_dist?: number
   reason?: string
@@ -88,16 +90,22 @@ export interface SpatialBaseResult {
       path_steps?: number
       path_turns?: number
       first_step?: string
+      starts_this_turn?: boolean
     }
   >
   builder_tasks: Array<
-    Omit<NonNullable<LiveInspectResult['builder_tasks']>[number], 'nearby_targets'> & {
+    Omit<NonNullable<LiveInspectResult['builder_tasks']>[number], 'nearby_targets' | 'nearby_chops'> & {
       nearby_targets?: Array<
         NonNullable<NonNullable<LiveInspectResult['builder_tasks']>[number]['nearby_targets']>[number] & {
           reachable?: boolean
           path_steps?: number
           path_turns?: number
+          starts_this_turn?: boolean
+          arrival_mp?: number
         }
+      >
+      nearby_chops?: Array<
+        NonNullable<NonNullable<LiveInspectResult['builder_tasks']>[number]['nearby_chops']>[number] & Partial<UnitPathEstimate>
       >
     }
   >
@@ -357,12 +365,14 @@ interface ReachNode {
   mpLeft: number
   steps: number
   firstStep: string | null
+  firstStepTurn: number | null
   parentKey: string | null
 }
 
 function isBetterReach(a: ReachNode, b: ReachNode): boolean {
   if (a.turns !== b.turns) return a.turns < b.turns
   if (a.mpLeft !== b.mpLeft) return a.mpLeft > b.mpLeft
+  if (a.firstStepTurn !== b.firstStepTurn) return (a.firstStepTurn ?? 0) < (b.firstStepTurn ?? 0)
   return a.steps < b.steps
 }
 
@@ -373,7 +383,7 @@ function isBetterReach(a: ReachNode, b: ReachNode): boolean {
  */
 export function computeUnitReachMap(
   rawMap: LiveMapSnapshot | null | undefined,
-  unit: Pick<ActionableUnitBrief, 'x' | 'y' | 'mp' | 'type' | 'raw_type' | 'category'> & { max_mp?: number },
+  unit: Pick<ActionableUnitBrief, 'x' | 'y' | 'mp' | 'type' | 'raw_type' | 'category' | 'max_mp' | 'current_move_options'>,
   maxTurns = 12,
 ): Map<string, ReachNode> {
   const best = new Map<string, ReachNode>()
@@ -397,6 +407,7 @@ export function computeUnitReachMap(
     mpLeft: curMp > 0 ? curMp : maxMp,
     steps: 0,
     firstStep: null,
+    firstStepTurn: null,
     parentKey: null,
   }
   best.set(startKey, initial)
@@ -442,13 +453,20 @@ export function computeUnitReachMap(
       let nextTurns = cur.node.turns
       let nextMpLeft = cur.node.mpLeft
 
+      const liveFirstStep = cur.key === startKey && nextTurns === 0 && unit.current_move_options !== undefined
+      const canMoveNow = liveFirstStep && unit.current_move_options!.some((p) => p.x === n.x && p.y === n.y)
+      if (liveFirstStep && !canMoveNow) {
+        nextTurns += 1
+        nextMpLeft = maxMp
+      }
+
       if (nextMpLeft === 0) {
         nextTurns += 1
         nextMpLeft = maxMp
       }
 
       if (river) {
-        if (nextMpLeft >= stepCost || nextMpLeft >= maxMp) {
+        if (canMoveNow || nextMpLeft >= stepCost || nextMpLeft >= maxMp) {
           nextMpLeft = 0
         } else {
           nextTurns += 1
@@ -456,7 +474,7 @@ export function computeUnitReachMap(
         }
       } else if (nextMpLeft >= stepCost) {
         nextMpLeft -= stepCost
-      } else if (nextMpLeft >= maxMp) {
+      } else if (canMoveNow || nextMpLeft >= maxMp) {
         // Civ 6 rule: a unit with full movement can always enter an adjacent passable tile (e.g. 2 MP -> 3 MP hill+woods)
         nextMpLeft = 0
       } else {
@@ -472,6 +490,7 @@ export function computeUnitReachMap(
         mpLeft: nextMpLeft,
         steps: cur.node.steps + 1,
         firstStep: cur.node.firstStep ?? nk,
+        firstStepTurn: cur.node.firstStepTurn ?? nextTurns,
         parentKey: cur.key,
       }
       const prev = best.get(nk)
@@ -492,7 +511,7 @@ export function computeUnitReachMap(
  */
 export function checkUnitPath(
   rawMap: LiveMapSnapshot | null | undefined,
-  unit: Pick<ActionableUnitBrief, 'x' | 'y' | 'mp' | 'type' | 'raw_type' | 'category'> & { max_mp?: number },
+  unit: Pick<ActionableUnitBrief, 'x' | 'y' | 'mp' | 'type' | 'raw_type' | 'category' | 'max_mp' | 'current_move_options'>,
   targetX: number,
   targetY: number,
   maxTurns = 12,
@@ -524,6 +543,8 @@ export function checkUnitPath(
       reachable: true,
       path_steps: 0,
       path_turns: 0,
+      starts_this_turn: unit.mp > 0,
+      arrival_mp: unit.mp,
       ...(hDist !== undefined ? { target_min_hostile_dist: hDist, path_min_hostile_dist: hDist } : {}),
     }
   }
@@ -556,6 +577,8 @@ export function checkUnitPath(
     reachable: true,
     path_steps: hit.steps,
     path_turns: hit.turns + 1,
+    starts_this_turn: hit.firstStepTurn === 0,
+    arrival_mp: hit.mpLeft,
     ...(hit.firstStep ? { first_step: hit.firstStep } : {}),
     ...(targetHostileDist !== undefined ? { target_min_hostile_dist: targetHostileDist } : {}),
     ...(pathHostileDist !== undefined ? { path_min_hostile_dist: pathHostileDist } : {}),
@@ -957,6 +980,7 @@ export function buildSpatialBase(params: {
   for (const bt of inspect.builder_tasks || []) {
     addKey(bt.x, bt.y)
     for (const t of bt.nearby_targets || []) addKey(t.x, t.y)
+    for (const t of bt.nearby_chops || []) addKey(t.x, t.y)
   }
   for (const pc of inspect.placement_candidates || []) {
     for (const item of pc.items || []) {
@@ -979,28 +1003,31 @@ export function buildSpatialBase(params: {
     if (!u) return null
     let cached = reachMapByUnit.get(uid)
     if (!cached) {
-      cached = computeUnitReachMap(rawMap, u, 12)
+      cached = computeUnitReachMap(rawMap, { ...u, current_move_options: inspect.unit_move_options?.[String(uid)] }, 12)
       reachMapByUnit.set(uid, cached)
     }
     return cached
   }
 
-  // Enrich builder_tasks nearby_targets with terrain-weighted reachability & turns
+  // Enrich both improvement and chop destinations with the same movement estimates.
   const enrichedBuilderTasks = (inspect.builder_tasks || []).map((bt) => {
     const reachMap = getReachMap(bt.unit_id)
-    if (!reachMap || !bt.nearby_targets?.length) return bt
+    if (!reachMap) return bt
+    const estimate = (t: { x: number; y: number }): UnitPathEstimate => {
+      const hit = reachMap.get(spatialTileKey(t.x, t.y))
+      if (!hit) return { reachable: false }
+      return {
+        reachable: true,
+        path_steps: hit.steps,
+        path_turns: hit.turns + 1,
+        starts_this_turn: hit.firstStepTurn === 0,
+        arrival_mp: hit.mpLeft,
+      }
+    }
     return {
       ...bt,
-      nearby_targets: bt.nearby_targets.map((t) => {
-        const hit = reachMap.get(spatialTileKey(t.x, t.y))
-        if (!hit) return { ...t, reachable: false }
-        return {
-          ...t,
-          reachable: true,
-          path_steps: hit.steps,
-          path_turns: hit.turns + 1,
-        }
-      }),
+      nearby_targets: bt.nearby_targets.map((t) => ({ ...t, ...estimate(t) })),
+      nearby_chops: bt.nearby_chops?.map((t) => ({ ...t, ...estimate(t) })),
     }
   })
 
@@ -1051,6 +1078,7 @@ export function buildSpatialBase(params: {
               reachable: true,
               path_steps: hit.steps,
               path_turns: hit.turns + 1,
+              starts_this_turn: hit.firstStepTurn === 0,
               ...(hit.firstStep ? { first_step: hit.firstStep } : {}),
             }
           : { reachable: false }
@@ -1168,7 +1196,7 @@ export function buildSpatialBase(params: {
       y: '[粮,产,金,科,文,信]',
       pass: 'false=不可通行(山脉/浮冰/奇观)',
       fog: '相邻未探索黑雾格数(仅边界格出现)',
-      path: 'path_steps=绕障实际步数, path_turns=按地形/河流加权的到达回合数(1=本回合到达)',
+      path: 'path_steps=绕障实际步数, path_turns=按地形/河流加权的到达回合数(1=本回合到达), starts_this_turn=本回合预计能迈出首步, arrival_mp=预计到达时剩余移动力',
     },
     tile_base: tileBase,
     city_tiles: cityTilesOut,
