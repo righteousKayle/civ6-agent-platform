@@ -203,7 +203,8 @@ local function inspect()
                 end
             end
         end
-        for _, entry in ipairs({{"rush_wonder", "WONDER_PRODUCTION"}, {"rush_district", "DISTRICT_PRODUCTION"}}) do
+        for _, entry in ipairs({{"rush_wonder", "WONDER_PRODUCTION"}, {"rush_district", "DISTRICT_PRODUCTION"},
+                {"activate_great_person", "ACTIVATE_GREAT_PERSON"}}) do
             local cmd = UnitCommandTypes and UnitCommandTypes[entry[2]]
             if not cmd and GameInfo.UnitCommands then
                 local row = GameInfo.UnitCommands["UNITCOMMAND_" .. entry[2]]

@@ -284,7 +284,11 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
         )
       }
   }
-  if (block.includes('GOVERNMENT') && !block.includes('POLICY')) {
+  if (
+    block.includes('GOVERNMENT') &&
+    !block.includes('POLICY') &&
+    !m.tried.some((k) => k.startsWith('["change_government"'))
+  ) {
     for (const item of w.availableGovernments)
       if (item !== w.economy?.government) add(169, '政体', 'change_government', { item })
   }
@@ -526,7 +530,8 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       add(143, task, 'heal_unit', p)
     const builder = w.builderTasks.find((b) => b.unit_id === id)
     for (const item of builder?.can_build_here ?? []) add(142, task, 'build_improvement', { ...p, item }, 1)
-    if (unit.type.startsWith('UNIT_GREAT_')) add(139, task, 'activate_great_person', p)
+    if (unit.type.startsWith('UNIT_GREAT_') && actions.includes('activate_great_person'))
+      add(139, task, 'activate_great_person', p)
     const upgrade = w.unitUpgrades?.find((u) => u.unit_id === id)
     if (upgrade && m.alarm && upgrade.gold_cost <= (w.economy?.gold ?? 0) - (m.plan?.reserve ?? 0))
       add(144, task, 'upgrade_unit', p)
@@ -691,7 +696,13 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
   if (
     w.canEnd &&
     (ready == null || (w.units[ready]?.moves ?? 0) <= 0) &&
-    ['NO_ENDTURN_BLOCKING', 'NONE', 'ENDTURN_BLOCKING_NONE', '-1'].includes(block)
+    [
+      'NO_ENDTURN_BLOCKING',
+      'NONE',
+      'ENDTURN_BLOCKING_NONE',
+      '-1',
+      'ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE',
+    ].includes(block)
   )
     add(1, '结束回合', 'end_turn', {})
   return ranked()

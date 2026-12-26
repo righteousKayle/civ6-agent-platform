@@ -1166,3 +1166,38 @@ test('a 4-resolution world congress session submits all votes and submits turn w
     'congress_submit',
   ])
 })
+
+test('Qin T94: government change runs at most once per turn and soft blocker allows end_turn', () => {
+  const w = snap({
+    turn: 94,
+    canEnd: true,
+    blocker: 'ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE',
+    availableGovernments: ['GOVERNMENT_AUTOCRACY', 'GOVERNMENT_CLASSICAL_REPUBLIC'],
+    policies: ['POLICY_DISCIPLINE'],
+    availablePolicies: {},
+  }).world
+  const m = initialMemory()
+  const first = candidates(w, m, baseline)
+  assert.equal(first[0].code, 'change_government')
+  m.tried.push(first[0].key)
+  const afterChange = candidates(w, m, baseline)
+  assert.ok(!afterChange.some((c) => c.code === 'change_government'))
+  assert.ok(afterChange.some((c) => c.code === 'end_turn'))
+})
+
+test('Qin T93: great person is only activated when unitActions advertises activate_great_person', () => {
+  const base = snap({
+    turn: 93,
+    units: {
+      '786435': { id: 786435, type: 'UNIT_GREAT_SCIENTIST', x: 38, y: 15, moves: 4, damage: 0, activity: -1 },
+    },
+    unitActions: { '786435': ['skip_unit'] },
+  }).world
+  assert.ok(!candidates(base, initialMemory(), baseline).some((c) => c.code === 'activate_great_person'))
+
+  const ready = snap({
+    ...base,
+    unitActions: { '786435': ['activate_great_person', 'skip_unit'] },
+  }).world
+  assert.ok(candidates(ready, initialMemory(), baseline).some((c) => c.code === 'activate_great_person'))
+})
