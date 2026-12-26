@@ -163,11 +163,14 @@ local function action()
         local congress = Game.GetWorldCongress()
         local legal = false
         for _, entry in pairs(congress and congress:GetResolutions(me) or {}) do
-            local row = GameInfo.Resolutions[entry.Type]
-            if (entry.Hash or (row and row.Hash)) == args.resolution and args.votes > 0 then
-                local targets = entry.PossibleTargets
-                legal = (targets and targets[args.target_index+1] ~= nil)
-                    or ((not targets or next(targets) == nil) and args.target_index == 0)
+            if type(entry) == "table" then
+                local row = GameInfo.Resolutions and entry.Type ~= nil and GameInfo.Resolutions[entry.Type]
+                local hash = entry.Hash or (row and row.Hash) or (type(entry.Type) == "number" and entry.Type or nil)
+                if hash == args.resolution and args.votes > 0 then
+                    local targets = entry.PossibleTargets
+                    legal = (type(targets) == "table" and targets[args.target_index+1] ~= nil)
+                        or ((type(targets) ~= "table" or next(targets) == nil) and args.target_index == 0)
+                end
             end
         end
         if not legal then return "blocked|Invalid resolution or target" end

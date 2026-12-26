@@ -62,6 +62,14 @@ class TestLifecycle(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate(action, {"blocker": "ENDTURN_BLOCKING_UNKNOWN"})
 
+    def test_congress_vote_guards_non_table_resolution_entries(self):
+        action = ACTIONS["congress_vote"]
+        args = {"resolution": -1027166762, "option": 1, "target_index": 0, "votes": 1}
+        validate(action, args)
+        script = game_script(action, args, {"turn": 121, "player": 0, "control_token": "test"}, "test", True)
+        self.assertIn('type(entry) == "table"', script)
+        self.assertIn('type(targets) == "table"', script)
+
 
 class TestTunerReconnect(unittest.TestCase):
     def test_ensure_connection_respawns_when_tunnel_exited(self):
