@@ -1354,3 +1354,46 @@ test('civilian hostiles do not trigger alarm and surplus combat units curb warti
   assert.equal(prod[0].args.item, 'BUILDING_WALLS')
   assert.ok(prod.findIndex((c) => c.args.item === 'UNIT_ARCHER') > 0)
 })
+
+test('T27/T51: REPAIR maps to repair_improvement and move_unit skips tiles occupied by visible hostiles', () => {
+  const w = snap({
+    turn: 51,
+    readyUnit: 1507343,
+    units: {
+      '1507343': { id: 1507343, type: 'UNIT_WARRIOR', x: 11, y: 14, moves: 2, damage: 40, activity: -1 },
+      '917512': { id: 917512, type: 'UNIT_BUILDER', x: 5, y: 5, moves: 2, damage: 0, activity: -1 },
+    },
+    unitActions: {
+      '1507343': ['skip_unit', 'fortify_unit'],
+      '917512': ['skip_unit'],
+    },
+    unitMoveOptions: {
+      '1507343': [
+        { x: 10, y: 14 },
+        { x: 12, y: 14 },
+      ],
+    },
+    visibleHostiles: [{ id: 851980, owner: 63, type: 'UNIT_WARRIOR', x: 10, y: 14, damage: 44 }],
+    builderTasks: [
+      {
+        unit_id: 917512,
+        x: 5,
+        y: 5,
+        charges: 3,
+        can_build_here: ['REPAIR', 'IMPROVEMENT_FARM'],
+        nearby_targets: [],
+      },
+    ],
+  }).world
+  const moveOpts = candidates(w, initialMemory(), baseline).filter(
+    (c) => c.code === 'move_unit' && c.args.unit_id === 1507343,
+  )
+  assert.ok(!moveOpts.some((c) => c.args.x === 10 && c.args.y === 14))
+  assert.ok(moveOpts.some((c) => c.args.x === 12 && c.args.y === 14))
+
+  const builderWorld = { ...w, readyUnit: 917512 }
+  const bOpts = candidates(builderWorld, initialMemory(), baseline)
+  assert.ok(!bOpts.some((c) => c.code === 'build_improvement' && c.args.item === 'REPAIR'))
+  assert.ok(bOpts.some((c) => c.code === 'repair_improvement' && c.args.unit_id === 917512))
+  assert.ok(bOpts.some((c) => c.code === 'build_improvement' && c.args.item === 'IMPROVEMENT_FARM'))
+})

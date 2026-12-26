@@ -535,7 +535,10 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
     )
       add(143, task, 'heal_unit', p)
     const builder = w.builderTasks.find((b) => b.unit_id === id)
-    for (const item of builder?.can_build_here ?? []) add(142, task, 'build_improvement', { ...p, item }, 1)
+    for (const item of builder?.can_build_here ?? []) {
+      if (item === 'REPAIR') add(145, task, 'repair_improvement', p)
+      else add(142, task, 'build_improvement', { ...p, item }, 1)
+    }
     if (unit.type.startsWith('UNIT_GREAT_') && actions.includes('activate_great_person'))
       add(139, task, 'activate_great_person', p)
     const upgrade = w.unitUpgrades?.find((u) => u.unit_id === id)
@@ -637,6 +640,7 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
               : m.tasks[id]))
     for (const pos of moves) {
       if (tile(pos) === tile(unit)) continue
+      if (w.visibleHostiles.some((h) => tile(h) === tile(pos))) continue
       if (!stacked && !retreat && !m.alarm && cycling && tile(pos) === trail[1]) continue
       if (!stacked && post && !retreat && distance(w, pos, post) > Math.max(radius, distance(w, unit, post)))
         continue
