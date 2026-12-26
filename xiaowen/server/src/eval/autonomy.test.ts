@@ -1693,3 +1693,56 @@ test('wartime surplusTroops stops unit spam while keeping walls and infrastructu
   assert.ok(walls.prior > spear.prior)
   assert.ok(library.prior > spear.prior)
 })
+
+test('T81: stacked builder without skip_unit moves itself off stacked tile and peel-back skips queued units', () => {
+  // Part 1: stacked builder with no skip/fortify/sleep steps off its own tile.
+  const world1 = snap({
+    blocker: 'ENDTURN_BLOCKING_UNITS',
+    readyUnit: 1245199,
+    units: {
+      1245199: { id: 1245199, type: 'UNIT_BUILDER', x: 12, y: 15, moves: 2, damage: 0, activity: -1 },
+      2031641: { id: 2031641, type: 'UNIT_GREAT_WRITER', x: 12, y: 15, moves: 4, damage: 0, activity: -1 },
+    },
+    unitActions: { 1245199: [], 2031641: [] },
+    unitMoveOptions: { 1245199: [{ x: 12, y: 14 }] },
+    builderTasks: [],
+  }).world
+  const c1 = candidates(world1, initialMemory(), baseline)
+  assert.equal(c1[0].code, 'move_unit')
+  assert.deepEqual(c1[0].args, { unit_id: 1245199, x: 12, y: 14 })
+
+  // Part 2: when trapped unit has no moves, peel-back skips neighbor with ongoing queued order (1225574625).
+  const world2 = snap({
+    blocker: 'ENDTURN_BLOCKING_UNITS',
+    readyUnit: 1,
+    units: {
+      1: { id: 1, type: 'UNIT_SPEARMAN', x: 12, y: 15, moves: 2, damage: 0, activity: -1 },
+      2: { id: 2, type: 'UNIT_SCOUT', x: 11, y: 15, moves: 1, damage: 0, activity: 1225574625 },
+      3: { id: 3, type: 'UNIT_WARRIOR', x: 13, y: 15, moves: 2, damage: 0, activity: -1 },
+    },
+    unitActions: { 1: [], 2: ['skip_unit'], 3: ['skip_unit'] },
+    unitMoveOptions: {
+      1: [],
+      2: [{ x: 10, y: 15 }],
+      3: [{ x: 14, y: 15 }],
+    },
+  }).world
+  const c2 = candidates(world2, initialMemory(), baseline)
+  assert.equal(c2[0].code, 'move_unit')
+  assert.equal(c2[0].task, '疏通堆叠')
+  assert.deepEqual(c2[0].args, { unit_id: 3, x: 14, y: 15 })
+})
+
+test('scout spam is capped after first scout or turn 35', () => {
+  const world = snap({
+    turn: 40,
+    units: { 1: { id: 1, type: 'UNIT_SCOUT', x: 2, y: 2, moves: 3, damage: 0, activity: -1 } },
+    availableProduction: { 1: ['UNIT_SCOUT', 'BUILDING_LIBRARY'] },
+  }).world
+  const m = initialMemory()
+  updateStrategy(world, m, 'science')
+  const prod = candidates(world, m, baseline).filter((c) => c.code === 'set_production')
+  const scout = prod.find((c) => c.args.item === 'UNIT_SCOUT')!
+  const library = prod.find((c) => c.args.item === 'BUILDING_LIBRARY')!
+  assert.ok(library.prior > scout.prior)
+})

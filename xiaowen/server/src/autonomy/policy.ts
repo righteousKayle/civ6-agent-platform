@@ -205,7 +205,8 @@ function production(w: WorldState, m: Memory, id: number, item: string, adjacent
   if (item === 'DISTRICT_SPACEPORT' && (spaceports >= 2 || (spaceports >= 1 && id !== m.plan?.leadCity))) prior -= 9
   if (/^PROJECT_(LAUNCH_|EXOPLANET|TERRESTRIAL_LASER|LAGRANGE_LASER)/.test(item)) prior += 2
   if (growth) prior += item === 'UNIT_BUILDER' ? (builders === 0 ? 3 : -2) : 1.2
-  if (item === 'UNIT_SCOUT' && w.turn <= 20 && !units.some((u) => u.type === item)) prior += 3.5
+  const scouts = units.filter((u) => u.type === 'UNIT_SCOUT').length
+  if (item === 'UNIT_SCOUT') prior += w.turn <= 20 && scouts === 0 ? 3.5 : scouts >= 1 || w.turn > 35 ? -6 : 0
   if (
     item === 'UNIT_TRADER' &&
     (!w.trade || w.trade.used >= w.trade.capacity || units.some((u) => u.type === item))
@@ -664,6 +665,13 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
               (m.alarm && !civilian
                 ? cities.find((c) => w.visibleHostiles.some((h) => distance(w, c, h) <= 4))
                 : m.tasks[id]))
+    const actionsKnown = w.unitActions != null && id in w.unitActions
+    const mustMove =
+      stacked ||
+      (actionsKnown &&
+        !actions.includes('skip_unit') &&
+        !actions.includes('fortify_unit') &&
+        !actions.includes('sleep_unit'))
     for (const pos of moves) {
       if (tile(pos) === tile(unit)) continue
       if (w.visibleHostiles.some((h) => tile(h) === tile(pos))) continue
@@ -671,14 +679,14 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       if (!stacked && post && !retreat && distance(w, pos, post) > Math.max(radius, distance(w, unit, post)))
         continue
       if (
-        !stacked &&
+        !mustMove &&
         (builder || greatPerson) &&
         !goal &&
         !retreat &&
         !w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, unit) <= 2)
       )
         continue
-      if (!stacked && greatPerson && goal && distance(w, pos, goal) >= distance(w, unit, goal)) continue
+      if (!mustMove && greatPerson && goal && distance(w, pos, goal) >= distance(w, unit, goal)) continue
       const danger = +w.visibleHostiles.some((h) => distance(w, h, pos) <= 2)
       if ((civilian && (danger || !w.combatObserved)) || (retreat && danger && !stacked)) continue
       if (ward && !m.alarm && !stacked && distance(w, unit, ward) <= 1 && distance(w, pos, ward) > 1) continue
@@ -698,7 +706,7 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
               }).length / 12,
             )
       const args = { ...p, x: pos.x, y: pos.y }
-      const unstack = stacked && Object.values(w.units).some((u) => u.id !== id && tile(u) === tile(unit))
+      const unstack = (stacked || mustMove) && Object.values(w.units).some((u) => u.id !== id && tile(u) === tile(unit))
       add(
         unstack ? 166 : 120,
         task,
@@ -718,7 +726,6 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
         },
       )
     }
-    const actionsKnown = w.unitActions != null && id in w.unitActions
     for (const code of ['fortify_unit', 'skip_unit', 'sleep_unit'])
       if (actions.includes(code) || (code === 'skip_unit' && id === ready && !actionsKnown)) {
         add(
@@ -754,7 +761,12 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
     const peel: Choice[] = []
     for (const ring of [1, 2, 3]) {
       for (const neighbor of Object.values(w.units)) {
-        if (neighbor.id === trapped.id || neighbor.moves <= 0 || distance(w, neighbor, trapped) !== ring)
+        if (
+          neighbor.id === trapped.id ||
+          neighbor.moves <= 0 ||
+          unitHasOngoingOrder(neighbor.activity, neighbor.autoExplore) ||
+          distance(w, neighbor, trapped) !== ring
+        )
           continue
         for (const pos of w.unitMoveOptions?.[neighbor.id] ?? []) {
           if (tile(pos) === tile(neighbor) || tile(pos) === tile(trapped)) continue
