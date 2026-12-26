@@ -120,6 +120,10 @@ export interface WorldState {
   trade?: LiveInspectResult['trade']
 }
 
+export function sameGame(a: WorldState, b: WorldState): boolean {
+  return a.session === b.session && a.player === b.player && a.host === b.host
+}
+
 export type ObservationBuildResult =
   | {
       ok: true

@@ -23,11 +23,12 @@ export interface CityTelemetry {
 
 export interface TerminalResult {own_team:number;winner_team:number;victory_type:string;eliminated:boolean}
 
-export function gameOutcome(result:TerminalResult|undefined):'won'|'lost'|null {
+export function gameOutcome(result: TerminalResult | undefined): 'won' | 'lost' | null {
   if (!result) return null
-  if (result.eliminated) return 'lost'
-  if(result.winner_team>=0)return result.winner_team===result.own_team?'won':'lost'
-  return null
+  if (result.eliminated === true) return 'lost'
+  const validTeam = (id: number) => Number.isSafeInteger(id) && id >= 0
+  if (!validTeam(result.own_team) || !validTeam(result.winner_team)) return null
+  return result.winner_team === result.own_team ? 'won' : 'lost'
 }
 
 export type VictoryProgress = Record<string, Record<string, number>>

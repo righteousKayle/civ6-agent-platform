@@ -1,4 +1,4 @@
-import { gameOutcome } from "./domain/cityHealth.js"
+import { MAX_STALLED_CYCLES, observeTurn, verifyTerminal, type Snapshot } from './agent/turnController.js'
 import { EVALUATOR_VERSION } from "./learning/evaluator.js"
 import { frozenProtocol, modelIdentity, knowledgeFingerprint, type FrozenProtocol } from "./learning/experimentProtocol.js"
 import { describeUnitProgression } from './domain/unitProgression.js'
@@ -94,10 +94,6 @@ type AgentStateType = typeof AgentState.State
 
 function formatNowTime(): string {
   return new Date().toTimeString().slice(0, 8)
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
 /**
@@ -422,214 +418,27 @@ function pauseAfterLoadChange(
   return { actionMode, lastError: message, shouldStop: true, pendingStepsCount: 0 }
 }
 
-async function observeNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
-  const { matchId } = state
-  const observedStartedAt = Date.now()
-  const cfg = await loadMatchConfig(matchId)
-  updateRuntime(matchId, {
-    running: true,
-    phase: 'observing',
-    phaseDetail: '正在同步实机最新局势...',
-    actionMode: cfg.action_mode,
-    waitingForHuman: false,
-    lastError: '',
-  })
-
-  let obs = await captureTrustedWorldState({ maxAttempts: 3, retryDelayMs: 350 })
-  if (!obs.ok) {
-    const msg = `观测未就绪（${obs.code}）：${obs.detail}。保留上次可信画面，已暂停等待同步。`
-    updateRuntime(matchId, {
-      running: false,
-      phase: 'paused',
-      phaseDetail: msg,
-      lastError: msg,
-      paused: true,
-      waitingForHuman: false,
-    })
-    return {
-      actionMode: cfg.action_mode,
-      lastError: msg,
-      shouldStop: true,
-    }
+function turnReader(matchId: string) {
+  return {
+    capture: captureTrustedWorldState,
+    persist: (world: WorldState) => persistObservation(world, matchId),
+    paused: () => pauseFlags.has(matchId),
   }
+}
 
-  const session = await trackedLoadSession(matchId)
-  let { world, rawState: gameState, rawInspect: inspect } = obs
-  if (session && world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
-  await persistObservation(world, matchId)
-
-  // Auto-dismiss EXIT-only diplomacy acknowledgment popups (e.g., DIPLOMATIC_KUDO,
-  // AI_ACCEPT_DEAL) in auto mode without burning a full LLM thinking cycle.
-  if (cfg.action_mode === 'auto' && !world.finished) {
-    const matchHostRow = await queryOne<{ host_name: string }>(
-      `SELECT host_name FROM matches WHERE id = $1`,
-      [matchId]
-    )
-    const hostName = matchHostRow?.host_name || CONFIG.defaultGameHost
-    for (let dismissAttempt = 0; dismissAttempt < 3; dismissAttempt++) {
-      if (pauseFlags.has(matchId)) break
-      const dlg = world.dialogue
-      const isExitOnly = Boolean(
-        dlg &&
-          Array.isArray(dlg.choices) &&
-          dlg.choices.length === 1 &&
-          dlg.choices[0] === 'EXIT'
-      )
-      if (!isExitOnly || !dlg) break
-      updateRuntime(matchId, {
-        running: true,
-        phase: 'executing',
-        phaseDetail: `正在自动关闭外交确认弹窗（${dlg.type || 'dialogue'}）...`,
-        turnNumber: world.turn,
-      })
-      const dismissOutcome = await executeVerifiedAction({
-        matchId,
-        stepId: `auto-exit-${world.turn}-${dlg.id}-${dlg.serial}`,
-        actionCode: 'respond_to_dialogue',
-        actionLabel: `关闭外交弹窗（${dlg.type}）`,
-        parameters: {
-          dialogue_id: dlg.id,
-          statement_serial: dlg.serial,
-          choice: 'EXIT',
-        },
-        expectedSession: world.session,
-        expectedTurn: world.turn,
-        actionMode: 'auto',
-        host: hostName,
-      })
-      if (dismissOutcome.status !== 'confirmed') break
-      const refreshed = await captureTrustedWorldState({ maxAttempts: 2, retryDelayMs: 300, snapshotRecoveryWaitMs: 0 })
-      if (!refreshed.ok) break
-      if (session && refreshed.world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
-      obs = refreshed
-      world = refreshed.world
-      gameState = refreshed.rawState
-      inspect = refreshed.rawInspect
-      await persistObservation(world, matchId)
-    }
-  }
-
-  // If it's not the local player's turn yet (e.g. AI turn processing or game popup),
-  // allow immediate entry into plan_and_think if an actionable diplomacy dialogue is open;
-  // otherwise wait briefly instead of immediately looping.
-  const hasActionableDiplomacy = () => Boolean(world.dialogue?.choices?.length ||
-    world.diplomacyDetails?.some(d => d.incoming_deal))
-  const hasActionableDialogue = hasActionableDiplomacy()
-  if (!world.finished && !world.active && !hasActionableDialogue) {
-    updateRuntime(matchId, {
-      running: true,
-      phase: 'observing',
-      phaseDetail: `T${world.turn} 非本地玩家回合（等待 AI 回合或弹窗处理）...`,
-      turnNumber: world.turn,
-    })
-    for (let attempt = 0; attempt < 20; attempt++) {
-      if (pauseFlags.has(matchId)) break
-      await sleep(1500)
-      const next = await captureTrustedWorldState({ maxAttempts: 1, snapshotRecoveryWaitMs: 0 })
-      if (!next.ok) continue
-      if (session && next.world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
-      obs = next
-      world = next.world
-      gameState = next.rawState
-      inspect = next.rawInspect
-      await persistObservation(world, matchId)
-      const nextDlg = world.dialogue
-      if (
-        cfg.action_mode === 'auto' &&
-        nextDlg &&
-        Array.isArray(nextDlg.choices) &&
-        nextDlg.choices.length === 1 &&
-        nextDlg.choices[0] === 'EXIT'
-      ) {
-        const matchHostRow = await queryOne<{ host_name: string }>(
-          `SELECT host_name FROM matches WHERE id = $1`,
-          [matchId]
-        )
-        await executeVerifiedAction({
-          matchId,
-          stepId: `auto-exit-${world.turn}-${nextDlg.id}-${nextDlg.serial}`,
-          actionCode: 'respond_to_dialogue',
-          actionLabel: `关闭外交弹窗（${nextDlg.type}）`,
-          parameters: {
-            dialogue_id: nextDlg.id,
-            statement_serial: nextDlg.serial,
-            choice: 'EXIT',
-          },
-          expectedSession: world.session,
-          expectedTurn: world.turn,
-          actionMode: 'auto',
-          host: matchHostRow?.host_name || CONFIG.defaultGameHost,
-        })
-        continue
-      }
-      const nextHasDlg = hasActionableDiplomacy()
-      if (world.finished || world.active || nextHasDlg) break
-    }
-    const finalHasDlg = hasActionableDiplomacy()
-    if (!world.finished && !world.active && !finalHasDlg) {
-      const msg = `T${world.turn} 仍非本地玩家回合（active=false），可能卡在 AI 回合或游戏内弹窗，已自动暂停避免死循环。`
-      updateRuntime(matchId, {
-        running: false,
-        phase: 'paused',
-        phaseDetail: msg,
-        lastError: msg,
-        paused: true,
-        waitingForHuman: false,
-      })
-      return {
-        turnNumber: world.turn,
-        session: world.session,
-        observationId: world.observationId,
-        actionMode: cfg.action_mode,
-        lastError: msg,
-        shouldStop: true,
-      }
-    }
-  }
-
-  // Guard against unbounded same-turn loops when turn fails to advance.
-  if (!world.finished && state.turnNumber === world.turn && state.sameTurnLoops >= 3) {
-    const msg = `T${world.turn} 连续 ${state.sameTurnLoops} 次未推进回合，已自动暂停避免死循环。`
-    updateRuntime(matchId, {
-      running: false,
-      phase: 'paused',
-      phaseDetail: msg,
-      lastError: msg,
-      paused: true,
-      waitingForHuman: false,
-    })
-    return {
-      turnNumber: world.turn,
-      session: world.session,
-      observationId: world.observationId,
-      actionMode: cfg.action_mode,
-      lastError: msg,
-      shouldStop: true,
-    }
-  }
-
-  const history = frames(matchId, world).catch(() => undefined)
-  const rawMap = await fetchLiveMapSnapshot()
-  recentObserveCache.set(matchId, {
-    observationId: world.observationId,
-    world,
-    rawState: gameState,
-    rawInspect: inspect,
-    rawMap, history,
-    capturedAtMs: Date.now(),
-    observationMs: Date.now() - observedStartedAt,
-  })
+async function recordTurnSnapshot(
+  matchId: string,
+  actionMode: AgentRuntimeStatus['actionMode'],
+  snapshot: Snapshot,
+  rawMap: LiveMapSnapshot | null,
+  terminal?: { status: 'settled' | 'unresolved'; result: string },
+) {
+  const { rawState: gameState, rawInspect: inspect } = snapshot
   const payload = buildTurnPayloadFromLive(gameState, inspect)
   const mapPayload = buildMapPayloadFromLive(rawMap, inspect)
 
-  const existing = await queryOne<{
-    thinking_chain_json: unknown[]
-    unit_final_actions_json: unknown[]
-    thinking_duration_ms: number
-    summary: string
-    status: string
-  }>(
-    `SELECT thinking_chain_json, unit_final_actions_json, thinking_duration_ms, summary, status
+  const existing = await queryOne<{ thinking_chain_json: unknown[]; summary: string }>(
+    `SELECT thinking_chain_json, summary
      FROM match_turns WHERE match_id = $1 AND turn_number = $2`,
     [matchId, payload.turnNumber]
   )
@@ -643,7 +452,7 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
             role: 'system',
             title: `自动接入回合 T${payload.turnNumber}`,
             timestamp: formatNowTime(),
-            content: `实机快照同步：${payload.units.length} 个单位、${payload.cities.length} 座城市，阻塞项 ${inspect.blocker || '无'}。小文即将自动开始思考。`,
+            content: `实机快照同步：${payload.units.length} 个单位、${payload.cities.length} 座城市，阻塞项 ${inspect.blocker || '无'}。`,
           },
         ]
 
@@ -652,8 +461,10 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
        match_id, turn_number, status, summary, action_mode_used, thinking_duration_ms,
        unit_action_count, hostile_alert_level, resources_json, units_json, cities_json,
        factions_json, plans_json, thinking_chain_json, unit_final_actions_json, map_json
-     ) VALUES ($1,$2,'thinking',$3,$4,0,0,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,'[]'::jsonb,$12::jsonb)
+     ) VALUES ($1,$2,$13,$3,$4,0,0,$5,$6::jsonb,$7::jsonb,$8::jsonb,$9::jsonb,$10::jsonb,$11::jsonb,'[]'::jsonb,$12::jsonb)
      ON CONFLICT (match_id, turn_number) DO UPDATE SET
+       status = CASE WHEN EXCLUDED.status = 'thinking' THEN match_turns.status ELSE EXCLUDED.status END,
+       summary = CASE WHEN EXCLUDED.status = 'thinking' THEN match_turns.summary ELSE EXCLUDED.summary END,
        hostile_alert_level = EXCLUDED.hostile_alert_level,
        resources_json = EXCLUDED.resources_json,
        units_json = EXCLUDED.units_json,
@@ -664,8 +475,8 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
     [
       matchId,
       payload.turnNumber,
-      existing?.summary || `T${payload.turnNumber} 实机局势已同步，小文正在推演...`,
-      cfg.action_mode,
+      terminal?.result || existing?.summary || `T${payload.turnNumber} 实机局势已同步，小文正在推演...`,
+      actionMode,
       payload.hostileAlert,
       JSON.stringify(payload.resources),
       JSON.stringify(payload.units),
@@ -674,6 +485,7 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
       JSON.stringify(payload.plans),
       JSON.stringify(initChain),
       JSON.stringify(mapPayload),
+      terminal?.status ?? 'thinking',
     ]
   )
 
@@ -689,6 +501,10 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
          game_speed = CASE WHEN $8 <> '' AND (game_speed = '' OR game_speed = '标准') THEN $8 ELSE game_speed END,
          map_type = CASE WHEN $9 <> '' AND (map_type = '' OR map_type = '实机地图') THEN $9 ELSE map_type END,
          game_modes = CASE WHEN jsonb_array_length($10::jsonb) > 0 THEN $10::jsonb ELSE game_modes END,
+         status = CASE WHEN $11 THEN 'completed' ELSE status END,
+         result = COALESCE($12, result),
+         terminal_json = COALESCE($13::jsonb, terminal_json),
+         ended_at = CASE WHEN $11 THEN COALESCE(ended_at, NOW()) ELSE ended_at END,
          updated_at = NOW()
      WHERE id = $1`,
     [
@@ -702,45 +518,121 @@ async function observeNode(state: AgentStateType): Promise<Partial<AgentStateTyp
       meta.gameSpeed,
       meta.mapType,
       JSON.stringify(meta.gameModes),
+      terminal?.status === 'settled',
+      terminal?.result ?? null,
+      terminal ? JSON.stringify(snapshot.world.terminal ?? null) : null,
     ]
   )
 
   updateRuntime(matchId, { turnNumber: payload.turnNumber })
   broadcastMatchEvent(matchId, 'turn_updated', { turnNumber: payload.turnNumber })
 
-  if (world.finished) {
-    await runPendingStageMacroAuditIfDue(matchId, {
-      currentWorld: world,
-      victoryGoal: cfg.victory_goal,
-      finished: true,
-      onStageStart: (due) => {
-        updateRuntime(matchId, {
-          running: true,
-          phase: 'thinking',
-          phaseDetail: `终局阶段中断 · 正在执行 ${due.marker} 宏观节奏审计（等待小模型完成）...`,
-          turnNumber: payload.turnNumber,
-          actionMode: cfg.action_mode,
-          waitingForHuman: false,
-        })
-      },
-    })
-    await pool.query(
-      `UPDATE matches SET status = 'completed', result = $2, terminal_json=$3::jsonb, ended_at = NOW(), updated_at = NOW() WHERE id = $1`,
-      [matchId, `T${payload.turnNumber} 实机结束 · ${gameOutcome(world.terminal)==='won'?'胜利':gameOutcome(world.terminal)==='lost'?'失败':'结果待核验'}`, JSON.stringify(world.terminal ?? null)]
-    )
+  return payload
+}
+
+// Observation, a fresh replan and action verification can each see the last valid
+// snapshot. Settle it before asking the model for a review or polling the game again.
+async function finishObservedGame(
+  matchId: string,
+  cfg: Awaited<ReturnType<typeof loadMatchConfig>>,
+  first: Snapshot,
+): Promise<Partial<AgentStateType>> {
+  recentObserveCache.delete(matchId)
+  const { snapshot, outcome } = await verifyTerminal(first, turnReader(matchId))
+  const { world } = snapshot
+  const result = `T${world.turn} 实机结束 · ${outcome === 'won' ? '胜利' : outcome === 'lost' ? '失败' : '胜负待核验'}`
+  await recordTurnSnapshot(matchId, cfg.action_mode, snapshot, null, {
+    status: outcome ? 'settled' : 'unresolved', result,
+  })
+  updateRuntime(matchId, {
+    running: false,
+    phase: outcome ? 'finished' : 'paused',
+    phaseDetail: result,
+    turnNumber: world.turn,
+    actionMode: cfg.action_mode,
+    paused: !outcome,
+    waitingForHuman: false,
+    lastError: outcome ? '' : result,
+  })
+  if (outcome) {
+    void runPendingStageMacroAuditIfDue(matchId, {
+      currentWorld: world, victoryGoal: cfg.victory_goal, finished: true,
+    }).catch(err => console.error(`[agentGraph] match=${matchId} 终局复盘失败`, err))
+  }
+  return {
+    turnNumber: world.turn,
+    session: world.session,
+    observationId: world.observationId,
+    actionMode: cfg.action_mode,
+    shouldStop: true,
+    nextRoute: 'stop',
+    pendingStepsCount: 0,
+    lastError: outcome ? '' : result,
+  }
+}
+
+async function observeNode(state: AgentStateType): Promise<Partial<AgentStateType>> {
+  const { matchId } = state
+  const observedStartedAt = Date.now()
+  const cfg = await loadMatchConfig(matchId)
+  updateRuntime(matchId, {
+    running: true,
+    phase: 'observing',
+    phaseDetail: '正在同步实机最新局势...',
+    actionMode: cfg.action_mode,
+    waitingForHuman: false,
+    lastError: '',
+  })
+
+  const decision = await observeTurn({
+    session: (await trackedLoadSession(matchId)) || state.session,
+    previousTurn: state.turnNumber,
+    stalledCycles: state.sameTurnLoops,
+    mode: cfg.action_mode,
+    stopTurn: cfg.auto_stop_turn,
+  }, {
+    ...turnReader(matchId),
+    report: (turnNumber, phase, phaseDetail) => {
+      updateRuntime(matchId, { running: true, turnNumber, phase, phaseDetail })
+    },
+    dismissExit: (world, dlg) => executeVerifiedAction({
+      matchId,
+      stepId: `auto-exit-${world.turn}-${dlg.id}-${dlg.serial}-${matchId}`,
+      actionCode: 'respond_to_dialogue',
+      actionLabel: `关闭外交弹窗（${dlg.type}）`,
+      parameters: { dialogue_id: dlg.id, statement_serial: dlg.serial, choice: 'EXIT' },
+      expectedSession: world.session,
+      expectedTurn: world.turn,
+      actionMode: cfg.action_mode,
+      host: world.host,
+    }),
+  })
+  if (decision.kind === 'paused') {
+    const { message, world, reason } = decision
+    const lastError = reason === 'requested' ? '' : message
     updateRuntime(matchId, {
-      running: false,
-      phase: 'finished',
-      phaseDetail: `对局已于第 ${payload.turnNumber} 回合结束`,
+      running: false, phase: 'paused', phaseDetail: message, lastError,
+      paused: true, waitingForHuman: false, turnNumber: world?.turn ?? state.turnNumber,
     })
     return {
-      turnNumber: payload.turnNumber,
-      session: payload.session,
-      observationId: world.observationId,
-      actionMode: cfg.action_mode,
-      shouldStop: true,
+      ...(world ? { turnNumber: world.turn, session: world.session, observationId: world.observationId } : {}),
+      actionMode: cfg.action_mode, lastError, shouldStop: true, pendingStepsCount: 0,
     }
   }
+  const { world, rawState: gameState, rawInspect: inspect } = decision.snapshot
+  if (world.finished) return finishObservedGame(matchId, cfg, decision.snapshot)
+  const history = frames(matchId, world).catch(() => undefined)
+  const rawMap = await fetchLiveMapSnapshot()
+  recentObserveCache.set(matchId, {
+    observationId: world.observationId,
+    world,
+    rawState: gameState,
+    rawInspect: inspect,
+    rawMap, history,
+    capturedAtMs: Date.now(),
+    observationMs: Date.now() - observedStartedAt,
+  })
+  const payload = await recordTurnSnapshot(matchId, cfg.action_mode, decision.snapshot, rawMap)
 
   const turnAdvancedSameSession =
     state.turnNumber > 0 &&
@@ -843,12 +735,13 @@ async function planAndThinkNode(state: AgentStateType): Promise<Partial<AgentSta
       }
     }
 
-    const session = await trackedLoadSession(matchId)
+    const session = (await trackedLoadSession(matchId)) || state.session
     world = obs.world
     gameState = obs.rawState
     inspect = obs.rawInspect
     if (session && world.session !== session) return pauseAfterLoadChange(matchId, cfg.action_mode)
     await persistObservation(world, matchId)
+    if (world.finished) return finishObservedGame(matchId, cfg, obs)
     rawMap = await fetchLiveMapSnapshot()
   }
   const payload = buildTurnPayloadFromLive(gameState, inspect)
@@ -1776,7 +1669,7 @@ export function shouldRetryWaitingEndTurn(input: {
   sameTurnLoops: number
   evidence?: Record<string, unknown>
 }): { retry: boolean; reason: 'blocker' | 'transition_or_dialogue' | 'dismissed_info_popup' | null } {
-  if (input.actionCode !== 'end_turn' || input.status !== 'waiting' || input.sameTurnLoops >= 3) {
+  if (input.actionCode !== 'end_turn' || input.status !== 'waiting' || input.sameTurnLoops >= MAX_STALLED_CYCLES) {
     return { retry: false, reason: null }
   }
   const ev = input.evidence || {}
@@ -2061,7 +1954,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
     .filter((i) => i >= 0)
 
   let turnAdvancedTo: number | undefined
-  let matchFinished = false
+  let terminalObservation: Snapshot | undefined
   let anyUnverified = false
   let madeProgress = false
   let carryBeforeWorld: WorldState | undefined
@@ -2142,9 +2035,6 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
     if (outcome.turnAdvancedTo && outcome.turnAdvancedTo > turnNumber) {
       turnAdvancedTo = outcome.turnAdvancedTo
     }
-    if (outcome.matchFinished) {
-      matchFinished = true
-    }
 
     chain.push({
       id: `tool-lg-${Date.now()}-${idx}`,
@@ -2164,6 +2054,16 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
         evidence: outcome.evidence,
       },
     })
+
+    if (outcome.terminalObservation) {
+      terminalObservation = outcome.terminalObservation
+      for (const remaining of pendingIndices.slice(stepOrder + 1)) {
+        actions[remaining].execution_status = 'advised_only'
+        actions[remaining].submit_status = 'not_submitted'
+        actions[remaining].verification_summary = '游戏已结束，保留原建议，未提交执行'
+      }
+      break
+    }
 
     if (outcome.shouldHaltRemaining) {
       const waitRetry = shouldRetryWaitingEndTurn({
@@ -2234,7 +2134,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
         outcome.status === 'blocked' &&
         outcome.submitStatus === 'blocked' &&
         !repeated &&
-        state.sameTurnLoops < 3
+        state.sameTurnLoops < MAX_STALLED_CYCLES
 
       if (canAutoReplanBlocked) {
         chain.push({
@@ -2280,7 +2180,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
     broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
   }
 
-  const advanced = Boolean((turnAdvancedTo && turnAdvancedTo > turnNumber) || matchFinished)
+  const advanced = Boolean((turnAdvancedTo && turnAdvancedTo > turnNumber) || terminalObservation)
   const finalTurnStatus = advanced
     ? 'settled'
     : anyUnverified
@@ -2297,6 +2197,7 @@ async function executeStepsNode(state: AgentStateType): Promise<Partial<AgentSta
     await pool.query(`UPDATE decision_plans SET status = $2 WHERE id = $1`, [state.planId, finalTurnStatus])
   }
   broadcastMatchEvent(matchId, 'turn_updated', { turnNumber })
+  if (terminalObservation) return finishObservedGame(matchId, cfg, terminalObservation)
   if (advanced) {
     scheduleAutonomousLearning(matchId)
     // A continuous game reserves the model for live turns. Give exactly one queued
@@ -2347,7 +2248,10 @@ function buildCompiledGraph(checkpointer: PostgresSaver) {
     )
     .addConditionalEdges(
       'execute_steps',
-      (state) => state.nextRoute === 'human_gate' ? 'human_gate' : state.nextRoute === 'yield_loop' ? END : 'observe',
+      (state) => {
+        if (state.shouldStop || state.nextRoute === 'yield_loop') return END
+        return state.nextRoute === 'human_gate' ? 'human_gate' : 'observe'
+      },
       ['observe', 'human_gate', END]
     )
     .compile({ checkpointer })
@@ -2419,7 +2323,10 @@ function launchBackground(matchId: string, runner: () => Promise<void>): void {
 }
 
 export async function getAgentStatus(matchId: string): Promise<AgentRuntimeStatus> {
-  const match = await queryOne<{ current_turn: number }>(`SELECT current_turn FROM matches WHERE id = $1`, [matchId])
+  const match = await queryOne<{ current_turn: number; status: string; result: string; terminal_seen: boolean }>(
+    `SELECT current_turn, status, result, terminal_json IS NOT NULL AS terminal_seen FROM matches WHERE id = $1`,
+    [matchId],
+  )
   const cfg = await loadMatchConfig(matchId)
   const current = runtimeMap.get(matchId)
   if (current) {
@@ -2428,6 +2335,15 @@ export async function getAgentStatus(matchId: string): Promise<AgentRuntimeStatu
       actionMode: cfg.action_mode,
       turnNumber: Math.max(current.turnNumber, match?.current_turn || 1),
     }
+  }
+
+  if (match?.terminal_seen) {
+    const completed = match.status === 'completed'
+    return updateRuntime(matchId, {
+      running: false, phase: completed ? 'finished' : 'paused', phaseDetail: match.result,
+      turnNumber: match.current_turn, actionMode: cfg.action_mode, waitingForHuman: false,
+      paused: !completed, lastError: completed ? '' : match.result,
+    })
   }
 
   // Hydrate suspended interrupt state from PostgreSQL checkpoint after server restart
@@ -2499,6 +2415,7 @@ export async function getAgentStatus(matchId: string): Promise<AgentRuntimeStatu
 }
 
 export async function startAgentLoop(matchId: string, userInstruction = '', rethink = false): Promise<AgentRuntimeStatus> {
+  if (await hasCompletedGame(matchId)) return getAgentStatus(matchId)
   pauseFlags.delete(matchId)
   const graph = await getAgentGraph()
   const interrupted = await isInterruptedAtHumanGate(graph, matchId)
@@ -2553,7 +2470,15 @@ export async function startAgentLoop(matchId: string, userInstruction = '', reth
   return status
 }
 
+async function hasCompletedGame(matchId: string): Promise<boolean> {
+  return Boolean(await queryOne(
+    "SELECT 1 FROM matches WHERE id = $1 AND status = 'completed' AND terminal_json IS NOT NULL",
+    [matchId],
+  ))
+}
+
 export async function approveAgentNextStep(matchId: string): Promise<AgentRuntimeStatus> {
+  if (await hasCompletedGame(matchId)) return getAgentStatus(matchId)
   pauseFlags.delete(matchId)
   const graph = await getAgentGraph()
   const interrupted = await isInterruptedAtHumanGate(graph, matchId)
@@ -2612,6 +2537,7 @@ export async function approveAgentNextStep(matchId: string): Promise<AgentRuntim
           observationId: '',
           lastFailureSignature: '',
         })
+        if (res.shouldStop) return
         if (res.lastError) {
           updateRuntime(matchId, {
             running: false,

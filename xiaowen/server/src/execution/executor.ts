@@ -9,6 +9,7 @@ import {
 import {
   captureTrustedWorldState,
   persistObservation,
+  sameGame,
   type ObservationBuildResult,
   type WorldState,
 } from '../domain/world.js'
@@ -72,6 +73,8 @@ export interface ExecuteActionOutcome {
   shouldHaltRemaining: boolean
   turnAdvancedTo?: number
   matchFinished?: boolean
+  /** Preserve the actual final read even if the game disconnects before the next turn. */
+  terminalObservation?: Extract<ObservationBuildResult, { ok: true }>
 }
 
 export interface BridgeAdapter {
@@ -367,6 +370,13 @@ export function evaluateActionEvidence(
       status: 'unresolved',
       summary: `核验期间检测到游戏会话切换（${before.session} → ${after.session}），原动作结果无法在旧会话下确认`,
       evidence: { before_session: before.session, after_session: after.session },
+    }
+  }
+  if (!sameGame(before, after) || after.turn < before.turn) {
+    return {
+      status: 'unresolved',
+      summary: '核验期间主机或玩家发生变化，或回合倒退，无法确认原动作结果',
+      evidence: { before_player: before.player, after_player: after.player, before_turn: before.turn, after_turn: after.turn },
     }
   }
 
@@ -1259,6 +1269,7 @@ export async function executeVerifiedAction(
         : undefined
 
     let beforeWorld: WorldState
+    let terminalObservation: ExecuteActionOutcome['terminalObservation']
     if (reusableBefore) {
       beforeWorld = reusableBefore
     } else {
@@ -1308,14 +1319,18 @@ export async function executeVerifiedAction(
       }
 
       beforeWorld = beforeObs.world
+      if (beforeWorld.finished && beforeWorld.session === req.expectedSession && beforeWorld.turn >= req.expectedTurn) {
+        terminalObservation = beforeObs
+      }
       await persistence.saveObservation(beforeWorld, req.matchId)
     }
 
     // Strict session & turn binding check: never rebind an old plan onto a different session or turn
     const stale = beforeWorld.session !== req.expectedSession || beforeWorld.turn !== req.expectedTurn
-    if (stale) {
-      const summary =
-        `原计划绑定 Session ${req.expectedSession} / T${req.expectedTurn}，但现场为 Session ${beforeWorld.session} / T${beforeWorld.turn}，已拒绝换绑执行`
+    if (stale || beforeWorld.finished) {
+      const summary = stale
+        ? `原计划绑定 Session ${req.expectedSession} / T${req.expectedTurn}，但现场为 Session ${beforeWorld.session} / T${beforeWorld.turn}，已拒绝换绑执行`
+        : `T${beforeWorld.turn} 已终局，已停止提交剩余动作`
       await persistence.upsertExecution({
         stepId,
         planId: req.planId ?? null,
@@ -1359,6 +1374,7 @@ export async function executeVerifiedAction(
         },
         playerOverrideDetected: false,
         beforeWorld,
+        terminalObservation,
         shouldHaltRemaining: true,
       }
     }
@@ -1744,6 +1760,13 @@ export async function executeVerifiedAction(
 
       lastAfterWorld = afterObs.world
       lastObsFailure = null
+      const stillBound = sameGame(beforeWorld, afterObs.world) && afterObs.world.turn >= beforeWorld.turn
+      if (afterObs.world.finished || !stillBound) {
+        if (stillBound && afterObs.world.finished) terminalObservation = afterObs
+        // Completion of the game alone is not proof that a particular action succeeded.
+        finalVerdict = evaluateActionEvidence(req.actionCode, cleanParams, beforeWorld, afterObs.world, true)
+        break
+      }
       if (
         req.actionCode === 'end_turn' &&
         attempt % 4 === 1 &&
@@ -1811,6 +1834,7 @@ export async function executeVerifiedAction(
     const finalStepStatus: StepExecutionStatus =
       finalVerdict.status === 'pending' ? 'unverified' : finalVerdict.status
     const shouldHaltRemaining =
+      Boolean(terminalObservation) ||
       finalStepStatus === 'blocked' ||
       finalStepStatus === 'unresolved' ||
       finalStepStatus === 'overridden_by_player' ||
@@ -1864,6 +1888,7 @@ export async function executeVerifiedAction(
       shouldHaltRemaining,
       turnAdvancedTo: finalVerdict.turnAdvancedTo,
       matchFinished: finalVerdict.matchFinished,
+      terminalObservation,
     }
   })
 }

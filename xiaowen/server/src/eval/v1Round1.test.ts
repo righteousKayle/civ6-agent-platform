@@ -854,3 +854,77 @@ test('executeVerifiedAction reuses trusted initialBeforeWorld on matching sessio
   assert.equal(outcome.status, 'confirmed')
   assert.equal(snapshotCalls, 1) // Only post-submit readback snapshot; pre-submit snapshot was reused.
 })
+
+test('terminal before execution blocks even the preflight call and preserves the final snapshot', async () => {
+  let writes = 0
+  const outcome = await executeVerifiedAction(
+    { matchId: 'end', actionCode: 'end_turn', parameters: {}, expectedSession: '10:5000', expectedTurn: 11, actionMode: 'auto' },
+    {
+      persistence: makeMemoryPersistence(),
+      bridge: {
+        fetchSnapshot: async () => ({ state: makeState(), inspect: makeInspect({ finished: true }) }),
+        executeAction: async () => { writes++; return {} },
+      },
+    },
+  )
+  assert.equal(writes, 0)
+  assert.equal(outcome.status, 'blocked')
+  assert.equal(outcome.shouldHaltRemaining, true)
+  assert.equal(outcome.terminalObservation?.world.finished, true)
+})
+
+test('terminal readback stops the action batch, including non-end-turn actions, without a settlement write', async () => {
+  for (const actionCode of ['end_turn', 'research']) {
+    let reads = 0
+    const calls: string[] = []
+    const terminal = { own_team: 0, winner_team: -1, eliminated: true, victory_type: '' }
+    const outcome = await executeVerifiedAction(
+      { matchId: 'end', actionCode, parameters: actionCode === 'research' ? { item: 'TECH_MINING' } : {},
+        expectedSession: '10:5000', expectedTurn: 11, actionMode: 'auto' },
+      {
+        persistence: makeMemoryPersistence(), pollDelayMs: 0,
+        bridge: {
+          fetchSnapshot: async () => {
+            reads++
+            const inspect = reads === 1 ? makeInspect() : reads === 2
+              ? makeInspect({ active: false }) : makeInspect({ active: false, finished: true, terminal })
+            return { state: makeState(), inspect }
+          },
+          executeAction: async args => {
+            calls.push(args.check_only ? 'check' : args.settle_only ? 'settle' : 'submit')
+            return { status: args.check_only ? 'ready' : 'submitted' }
+          },
+        },
+      },
+    )
+    assert.equal(reads, 3)
+    assert.deepEqual(calls, ['check', 'submit'])
+    assert.equal(outcome.shouldHaltRemaining, true)
+    assert.deepEqual(outcome.terminalObservation?.world.terminal, terminal)
+    if (actionCode === 'research') assert.notEqual(outcome.status, 'confirmed')
+  }
+})
+
+test('a different player winning during readback cannot settle the original game', async () => {
+  let submitted = false
+  const outcome = await executeVerifiedAction(
+    { matchId: 'changed-player', actionCode: 'end_turn', parameters: {}, expectedSession: '10:5000', expectedTurn: 11, actionMode: 'auto' },
+    {
+      persistence: makeMemoryPersistence(), pollDelayMs: 0,
+      bridge: {
+        fetchSnapshot: async () => submitted
+          ? { state: makeState({ player: 2 }), inspect: makeInspect({
+              finished: true, terminal: { own_team: 2, winner_team: 2, victory_type: 'VICTORY_SCORE', eliminated: false },
+            }) }
+          : { state: makeState(), inspect: makeInspect() },
+        executeAction: async args => {
+          submitted = !args.check_only
+          return { status: submitted ? 'submitted' : 'ready' }
+        },
+      },
+    },
+  )
+  assert.equal(outcome.status, 'unresolved')
+  assert.equal(outcome.shouldHaltRemaining, true)
+  assert.equal(outcome.terminalObservation, undefined)
+})
