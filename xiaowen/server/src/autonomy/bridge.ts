@@ -74,7 +74,18 @@ export function liveAdapter(stopped: () => boolean): SessionAdapter {
       const identity = snap.rawState.game.save_identity
       if (!identity || !snap.world.finished) throw new Error('拒绝离开未结束或不属于本批次的游戏')
       await lifecycle({ op: 'menu', identity, turn: snap.world.turn })
-      await delay(3000)
+      await delay(4000)
+      const deadline = Date.now() + 25000
+      while (Date.now() < deadline) {
+        ensureRunning()
+        try {
+          const state = await lifecycle({ op: 'activate' })
+          if (state === 'waiting') return
+        } catch {
+          // Scene teardown may temporarily drop FireTuner or report a transition error.
+        }
+        await delay(1500)
+      }
     },
     async save(point) {
       ensureRunning()

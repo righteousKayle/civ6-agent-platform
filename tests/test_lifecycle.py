@@ -85,6 +85,55 @@ class TestLifecycle(unittest.TestCase):
         self.assertEqual(inspected["units"]["589824"]["moves"], 0.25)
         self.assertEqual(inspected["units"]["131073"]["moves"], 2)
 
+    def test_open_load_resume_enable_autostart_and_open_clears_gamemodes(self):
+        setup = dict(op="open", difficulty="DIFFICULTY_PRINCE", leader="LEADER_QIN",
+                     speed="GAMESPEED_ONLINE", map="Continents.lua", size="MAPSIZE_DUEL", seed=42)
+        open_script = script_for(setup)
+        self.assertIn("Automation.SetAutoStartEnabled(true)", open_script)
+        self.assertIn("GAMEMODE_%", open_script)
+        self.assertIn("GameConfiguration.SetValue(row.ConfigurationId, false)", open_script)
+        slot = "XW_" + "b" * 24
+        for op in ("load", "resume"):
+            script = script_for(dict(op=op, slot=slot))
+            self.assertIn("Automation.SetAutoStartEnabled(true)", script)
+
+    def test_operate_closes_tuner_only_on_scene_transitions(self):
+        slot = "XW_" + "c" * 24
+        setup = dict(op="open", difficulty="DIFFICULTY_PRINCE", leader="LEADER_QIN",
+                     speed="GAMESPEED_ONLINE", map="Continents.lua", size="MAPSIZE_DUEL", seed=42)
+        for req in (
+            setup,
+            dict(op="load", slot=slot),
+            dict(op="resume", slot=slot),
+            dict(op="menu", identity="aaaa-bbbb-cccc-dddd", turn=261),
+        ):
+            tuner = Mock()
+            tuner._ensure_connection.return_value = Mock()
+            tuner._run_index.return_value = "requested"
+            ctx = {"InGame": 2} if req["op"] == "menu" else {"MainMenu": 1}
+            with patch("civ6_advisor.actions.lifecycle.windows", return_value=""), \
+                    patch("civ6_advisor.actions.lifecycle.slot_size", return_value=1024), \
+                    patch("civ6_advisor.actions.lifecycle.contexts", return_value=ctx):
+                self.assertEqual(operate(req, tuner), "requested")
+            tuner.close.assert_called_once()
+
+        # In-place activate and save keep the persistent FireTuner tunnel open.
+        tuner = Mock()
+        tuner._ensure_connection.return_value = Mock()
+        tuner._run_index.return_value = "ready"
+        with patch("civ6_advisor.actions.lifecycle.contexts", return_value={"LoadScreen": 3}):
+            self.assertEqual(operate(dict(op="activate"), tuner), "ready")
+        tuner.close.assert_not_called()
+
+        tuner = Mock()
+        tuner._ensure_connection.return_value = Mock()
+        tuner._run_index.return_value = "requested"
+        with patch("civ6_advisor.actions.lifecycle.slot_size", side_effect=[-1, 100, 100]), \
+                patch("civ6_advisor.actions.lifecycle.time.sleep"), \
+                patch("civ6_advisor.actions.lifecycle.contexts", return_value={"InGame": 2}):
+            self.assertEqual(operate(dict(op="save", identity="aaaa-bbbb-cccc-dddd", turn=10, slot=slot), tuner), "saved")
+        tuner.close.assert_not_called()
+
 
 class TestTunerReconnect(unittest.TestCase):
     def test_ensure_connection_respawns_when_tunnel_exited(self):

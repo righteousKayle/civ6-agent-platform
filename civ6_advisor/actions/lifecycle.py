@@ -89,6 +89,7 @@ if ContextPtr:IsHidden() or GameConfiguration.IsAnyMultiplayer() then respond("n
         return guard + """
 local file = { Name = %s, Location = SaveLocations.LOCAL_STORAGE, Type = SaveTypes.SINGLE_PLAYER,
     Directory = SaveDirectories.DEFAULT, IsAutosave = false, IsQuicksave = false }
+if Automation and Automation.SetAutoStartEnabled then Automation.SetAutoStartEnabled(true) end
 respond("requested")
 Network.LoadGame(file, ServerType.SERVER_TYPE_NONE)
 """ % lua_literal(req["slot"])
@@ -97,6 +98,13 @@ Network.LoadGame(file, ServerType.SERVER_TYPE_NONE)
     return guard + "local cfg = " + lua_literal(params) + """
 GameConfiguration.SetToDefaults()
 GameConfiguration.SetRuleSet("RULESET_EXPANSION_2")
+pcall(function()
+    if DB and DB.ConfigurationQuery then
+        for _, row in ipairs(DB.ConfigurationQuery("SELECT DISTINCT ConfigurationId FROM Parameters WHERE ConfigurationGroup='Game' AND ConfigurationId LIKE 'GAMEMODE_%'") or {}) do
+            if row.ConfigurationId then GameConfiguration.SetValue(row.ConfigurationId, false) end
+        end
+    end
+end)
 if BuildHeadlessGameSetup then BuildHeadlessGameSetup() end
 MapConfiguration.SetScript(cfg.map)
 MapConfiguration.SetMapSize(cfg.size)
@@ -111,6 +119,7 @@ if ReleasePlayerParameters then ReleasePlayerParameters() end
 if HideGameSetup then HideGameSetup() end
 MapConfiguration.SetValue("RANDOM_SEED", cfg.seed)
 GameConfiguration.SetValue("GAME_SYNC_RANDOM_SEED", cfg.seed + 1)
+if Automation and Automation.SetAutoStartEnabled then Automation.SetAutoStartEnabled(true) end
 respond("requested")
 Network.HostGame(ServerType.SERVER_TYPE_NONE)
 """
@@ -120,11 +129,25 @@ def contexts(connection, target):
     deadline = time.monotonic() + 4
     connection.send(4, "LSQ:", deadline)
     found = {}
+    soft_deadline = None
     while True:
-        parts = re.split(r"[:\0\r\n]+", connection.receive(deadline))
+        try:
+            msg = connection.receive(soft_deadline if soft_deadline is not None else deadline)
+        except TimeoutError:
+            if found:
+                return found
+            raise
+        parts = re.split(r"[:\0\r\n]+", msg)
         found.update({name.strip(): int(n) for n, name in zip(parts, parts[1:]) if n.strip().isdigit()})
-        if target in found or "InGame" in found or "MainMenu" in found:
+        if target == "MainMenu" and ("MainMenu" in found or "InGame" in found):
             return found
+        if target == "InGame" and "InGame" in found:
+            return found
+        if target == "LoadScreen":
+            if "LoadScreen" in found:
+                return found
+            if soft_deadline is None and ("InGame" in found or "MainMenu" in found):
+                soft_deadline = min(deadline, time.monotonic() + 1.5)
 
 
 def operate(req, tuner, host=WINDOWS_HOST):
@@ -173,6 +196,8 @@ def operate(req, tuner, host=WINDOWS_HOST):
                     return "saved"
                 last = size
             raise TimeoutError("Save was not confirmed on disk")
+        if op in ("open", "load", "resume", "menu"):
+            tuner.close()
         return reply
     except OSError:
         tuner.close()
