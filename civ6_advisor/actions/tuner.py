@@ -26,6 +26,8 @@ DISMISSIBLE_POPUP_CONTEXTS = (
     "RockBandPopup",
 )
 
+LOCKED_TURN_END_POPUPS = frozenset({"NaturalDisasterPopup", "NaturalWonderPopup"})
+
 DISMISS_POPUP_LUA = """
 local closed = 0
 for _ = 1, 6 do
@@ -35,6 +37,27 @@ for _ = 1, 6 do
     local ok = pcall(fn)
     if not ok then break end
     closed = closed + 1
+end
+respond("closed|" .. tostring(closed))
+""".strip()
+
+DISMISS_LOCKED_POPUP_LUA = """
+local closed = 0
+for _ = 1, 6 do
+    if not ContextPtr or ContextPtr:IsHidden() then break end
+    local fn = (type(OnClose) == "function" and OnClose) or (type(Close) == "function" and Close)
+    if not fn then break end
+    local ok = pcall(fn)
+    if not ok then break end
+    closed = closed + 1
+end
+if closed == 0 and type(OnLocalPlayerTurnEnd) == "function" then
+    local wasCinematic = UI and UI.GetInterfaceMode and InterfaceModeTypes
+        and UI.GetInterfaceMode() == InterfaceModeTypes.CINEMATIC
+    local ok = pcall(OnLocalPlayerTurnEnd)
+    if ok and wasCinematic and UI.GetInterfaceMode() ~= InterfaceModeTypes.CINEMATIC then
+        closed = closed + 1
+    end
 end
 respond("closed|" .. tostring(closed))
 """.strip()
@@ -186,8 +209,9 @@ class Tuner:
                 index = ctx_map.get(name)
                 if index is None:
                     continue
+                script = DISMISS_LOCKED_POPUP_LUA if name in LOCKED_TURN_END_POPUPS else DISMISS_POPUP_LUA
                 try:
-                    reply = self._run_index(connection, index, DISMISS_POPUP_LUA, timeout=2.5)
+                    reply = self._run_index(connection, index, script, timeout=2.5)
                     tag, _, count_s = reply.partition("|")
                     if tag == "closed" and count_s.isdigit() and int(count_s) > 0:
                         closed_names.append(name)

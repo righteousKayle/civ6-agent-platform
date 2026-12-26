@@ -156,6 +156,37 @@ class TestLifecycle(unittest.TestCase):
             full = conn.contexts(include_all=True)
         self.assertEqual(full, {"InGame": 1, "NaturalDisasterPopup": 9})
 
+    def test_dismiss_info_popups_uses_turn_end_fallback_for_locked_cinematic_popups(self):
+        from civ6_advisor.actions.tuner import DISMISS_LOCKED_POPUP_LUA, DISMISS_POPUP_LUA
+        tuner = Tuner("win-host")
+        conn = Mock()
+        calls = []
+
+        def fake_run_index(connection, index, lua, timeout=5.0):
+            self.assertIs(connection, conn)
+            calls.append((index, lua))
+            return "closed|1" if index == 9 else "closed|0"
+
+        ctx_map = {
+            "InGame": 1,
+            "NaturalDisasterPopup": 9,
+            "NaturalWonderPopup": 10,
+            "WonderBuiltPopup": 11,
+        }
+        with patch.object(tuner, "_contexts_with_reconnect", return_value=(conn, ctx_map)), \
+                patch.object(tuner, "_run_index", side_effect=fake_run_index):
+            closed = tuner.dismiss_info_popups()
+
+        self.assertEqual(closed, ["NaturalDisasterPopup"])
+        by_index = dict(calls)
+        self.assertEqual(set(by_index), {9, 10, 11})
+        self.assertEqual(by_index[9], DISMISS_LOCKED_POPUP_LUA)
+        self.assertIn("OnLocalPlayerTurnEnd", by_index[9])
+        self.assertEqual(by_index[10], DISMISS_LOCKED_POPUP_LUA)
+        self.assertIn("OnLocalPlayerTurnEnd", by_index[10])
+        self.assertEqual(by_index[11], DISMISS_POPUP_LUA)
+        self.assertNotIn("OnLocalPlayerTurnEnd", by_index[11])
+
 
 class TestTunerReconnect(unittest.TestCase):
     def test_ensure_connection_respawns_when_tunnel_exited(self):
