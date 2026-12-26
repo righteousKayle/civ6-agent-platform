@@ -1203,20 +1203,42 @@ export function evaluateActionEvidence(
     const newUnit = after.units[unitId]
     const fromLevel = before.unitExperience?.[unitId]?.level
     const toLevel = after.unitExperience?.[unitId]?.level
-    const upgradeType = before.unitUpgrades?.find((unit) => String(unit.unit_id) === unitId)?.to_type
-    const replacement = upgradeType && oldUnit && !newUnit
-      ? Object.values(after.units).find((unit) => unit.type === upgradeType &&
-          unit.x === oldUnit.x && unit.y === oldUnit.y && !before.units[String(unit.id)])
-      : undefined
-    const confirmed = actionCode === 'promote_unit'
-      ? Boolean(oldUnit && newUnit && fromLevel != null && toLevel != null && toLevel > fromLevel)
-      : Boolean(oldUnit && upgradeType && (newUnit?.type === upgradeType || replacement))
+    const upgradeInfo = before.unitUpgrades?.find((unit) => String(unit.unit_id) === unitId)
+    const upgradeType = upgradeInfo?.to_type
+    const goldSpent =
+      upgradeInfo == null || upgradeInfo.gold_cost <= 0
+        ? true
+        : before.economy != null &&
+          after.economy != null &&
+          before.economy.gold - after.economy.gold >= upgradeInfo.gold_cost - 1
+    const replacement =
+      upgradeType && oldUnit && !newUnit
+        ? Object.values(after.units).find(
+            (unit) =>
+              unit.x === oldUnit.x &&
+              unit.y === oldUnit.y &&
+              !before.units[String(unit.id)] &&
+              (unit.type === upgradeType || (unit.type !== oldUnit.type && goldSpent)),
+          )
+        : undefined
+    const upgradedInPlace = Boolean(
+      oldUnit &&
+        upgradeType &&
+        newUnit &&
+        (newUnit.type === upgradeType || (newUnit.type !== oldUnit.type && goldSpent)),
+    )
+    const confirmed =
+      actionCode === 'promote_unit'
+        ? Boolean(oldUnit && newUnit && fromLevel != null && toLevel != null && toLevel > fromLevel)
+        : Boolean(upgradedInPlace || replacement)
     return {
       status: confirmed ? 'confirmed' : isFinalAttempt ? 'unverified' : 'pending',
       summary: confirmed
-        ? (actionCode === 'promote_unit' ? '已观测到单位经验等级提升' : '已观测到单位换代')
+        ? actionCode === 'promote_unit'
+          ? '已观测到单位经验等级提升'
+          : '已观测到单位换代'
         : '等待单位等级或兵种的实机回执',
-      evidence: { unit_id: unitId, fromLevel, toLevel, upgradeType, replacement },
+      evidence: { unit_id: unitId, fromLevel, toLevel, upgradeType, replacement, goldSpent },
     }
   }
 

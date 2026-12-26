@@ -1608,3 +1608,39 @@ test('negative gold_per_turn boosts gold buildings, penalizes troop spam, and ca
   const campus = spProd.find((c) => c.args.item === 'DISTRICT_CAMPUS')!
   assert.ok(campus.prior > spaceport.prior)
 })
+
+test('upgrade_unit confirms multi-tier replacement when gold dropped by upgrade cost', () => {
+  const mkEconomy = (gold: number) => ({
+    gold,
+    gold_per_turn: 5,
+    science_per_turn: 20,
+    culture_per_turn: 10,
+    faith: 0,
+    faith_per_turn: 0,
+    iron: 10,
+    iron_per_turn: 2,
+    horses: 0,
+    horses_per_turn: 0,
+    envoys_available: 0,
+    government: 'GOVERNMENT_OLIGARCHY',
+    era_score: 0,
+  })
+  const before = snap({
+    economy: mkEconomy(370.8),
+    units: { 917513: { id: 917513, type: 'UNIT_SLINGER', x: 9, y: 13, moves: 2, damage: 0, activity: -1 } },
+    unitUpgrades: [{ unit_id: 917513, to_type: 'UNIT_ARCHER', gold_cost: 150 }],
+  }).world
+  const afterSpent = snap({
+    economy: mkEconomy(220.8),
+    units: { 3014687: { id: 3014687, type: 'UNIT_CROSSBOWMAN', x: 9, y: 13, moves: 0, damage: 0, activity: -1 } },
+  }).world
+  const ok = evaluateActionEvidence('upgrade_unit', { unit_id: 917513 }, before, afterSpent, true)
+  assert.equal(ok.status, 'confirmed')
+
+  const afterNoSpend = snap({
+    economy: mkEconomy(370.8),
+    units: { 3014687: { id: 3014687, type: 'UNIT_CROSSBOWMAN', x: 9, y: 13, moves: 0, damage: 0, activity: -1 } },
+  }).world
+  const rejected = evaluateActionEvidence('upgrade_unit', { unit_id: 917513 }, before, afterNoSpend, true)
+  assert.equal(rejected.status, 'unverified')
+})
