@@ -129,15 +129,16 @@ export function updateStrategy(w: WorldState, m: Memory, preferred: Objective) {
 function production(w: WorldState, m: Memory, id: number, item: string, adjacent: number): [number, Vector] {
   const city = w.cities[id]
   const opt = w.productionOptions?.[id]?.find((p) => p.item === item)
-  const science = +/CAMPUS|LIBRARY|UNIVERSITY|RESEARCH_LAB/.test(item)
+  const repeatableProject = item.startsWith('PROJECT_ENHANCE_DISTRICT_')
+  const science = +(!repeatableProject && /CAMPUS|LIBRARY|UNIVERSITY|RESEARCH_LAB/.test(item))
   const expansion = +(item === 'UNIT_SETTLER')
   const defence =
     +/^UNIT_.*(WARRIOR|ARCHER|SLINGER|SPEAR|SWORD|GUN|INFANTRY|CROSSBOW|PIKE|KNIGHT|CAVALRY|TANK)|WALLS/.test(item)
-  const industry = +/INDUSTRIAL|WORKSHOP|FACTORY|POWER_PLANT|WATER_MILL/.test(item)
+  const industry = +(!repeatableProject && /INDUSTRIAL|WORKSHOP|FACTORY|POWER_PLANT|WATER_MILL/.test(item))
   const victory = +/SPACEPORT|LAUNCH_|LASER_STATION|MOON_LANDING|MARS_|EXOPLANET/.test(item)
   const growth = +/BUILDER|GRANARY|AQUEDUCT|HOUSING/.test(item)
-  const culture = +/MONUMENT|THEATER|AMPHITHEATER|MUSEUM|BROADCAST/.test(item)
-  const gold = +/HARBOR|COMMERCIAL|MARKET|BANK|TRADER/.test(item)
+  const culture = +(!repeatableProject && /MONUMENT|THEATER|AMPHITHEATER|MUSEUM|BROADCAST/.test(item))
+  const gold = +(!repeatableProject && /HARBOR|COMMERCIAL|MARKET|BANK|TRADER/.test(item))
   const turns = clamp((opt?.turns ?? 12) / 40)
   const progress = clamp((opt?.progress ?? 0) / Math.max(1, opt?.cost ?? 1))
   const adjacency = clamp(adjacent / 6)
@@ -182,6 +183,7 @@ function production(w: WorldState, m: Memory, id: number, item: string, adjacent
     10 * victory +
     defence * (m.alarm ? 9 : enoughTroops ? -1 : 2.6)
   if (expansion) prior += needSettler ? (w.turn < 120 ? 5 : 2) : -6
+  if (repeatableProject) prior -= 2.5
   if (growth) prior += item === 'UNIT_BUILDER' ? (builders === 0 ? 3 : -2) : 1.2
   if (item === 'UNIT_SCOUT' && w.turn <= 20 && !units.some((u) => u.type === item)) prior += 3.5
   if (

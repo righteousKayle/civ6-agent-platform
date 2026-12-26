@@ -1201,3 +1201,77 @@ test('Qin T93: great person is only activated when unitActions advertises activa
   }).world
   assert.ok(candidates(ready, initialMemory(), baseline).some((c) => c.code === 'activate_great_person'))
 })
+
+test('repeatable district projects do not outrank permanent infrastructure while victory projects stay highest', () => {
+  const w = snap({
+    turn: 186,
+    cities: {
+      '1': {
+        id: 1,
+        name: '北京',
+        x: 1,
+        y: 1,
+        population: 8,
+        productionType: '',
+        productionHash: 0,
+        productionYield: 20,
+        turnsLeft: -1,
+        defense: 30,
+        food: 16,
+        science: 10,
+        gold: 8,
+        loyalty: 100,
+      },
+    },
+    availableProduction: {
+      '1': [
+        'PROJECT_ENHANCE_DISTRICT_CAMPUS',
+        'BUILDING_UNIVERSITY',
+        'BUILDING_MONUMENT',
+        'DISTRICT_INDUSTRIAL_ZONE',
+      ],
+    },
+    productionOptions: {
+      '1': [
+        { item: 'PROJECT_ENHANCE_DISTRICT_CAMPUS', turns: 4, cost: 80, progress: 0 },
+        { item: 'BUILDING_UNIVERSITY', turns: 12, cost: 240, progress: 0 },
+        { item: 'BUILDING_MONUMENT', turns: 3, cost: 60, progress: 0 },
+        { item: 'DISTRICT_INDUSTRIAL_ZONE', turns: 10, cost: 200, progress: 0 },
+      ],
+    },
+    placementCandidates: [
+      {
+        city_id: 1,
+        items: [
+          {
+            item: 'DISTRICT_INDUSTRIAL_ZONE',
+            kind: 'DISTRICT',
+            turns: 10,
+            valid_tiles: [{ x: 2, y: 1, adjacency: 2 }],
+          },
+        ],
+      },
+    ],
+  }).world
+  const m = initialMemory()
+  m.goal = 'science'
+  const byItem = new Map(
+    candidates(w, m, baseline)
+      .filter((c) => c.code === 'set_production')
+      .map((c) => [String(c.args.item), c.value]),
+  )
+  const filler = byItem.get('PROJECT_ENHANCE_DISTRICT_CAMPUS')!
+  assert.ok(byItem.get('BUILDING_UNIVERSITY')! > filler)
+  assert.ok(byItem.get('BUILDING_MONUMENT')! > filler)
+  assert.ok(byItem.get('DISTRICT_INDUSTRIAL_ZONE')! > filler)
+
+  w.availableProduction['1'].push('PROJECT_LAUNCH_EARTH_SATELLITE')
+  w.productionOptions!['1'].push({
+    item: 'PROJECT_LAUNCH_EARTH_SATELLITE',
+    turns: 15,
+    cost: 900,
+    progress: 0,
+  })
+  const withVictory = candidates(w, m, baseline).filter((c) => c.code === 'set_production')
+  assert.equal(withVictory[0].args.item, 'PROJECT_LAUNCH_EARTH_SATELLITE')
+})
