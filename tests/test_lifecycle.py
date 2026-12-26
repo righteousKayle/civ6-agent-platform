@@ -128,10 +128,25 @@ class TestLifecycle(unittest.TestCase):
         tuner = Mock()
         tuner._ensure_connection.return_value = Mock()
         tuner._run_index.return_value = "requested"
+        tuner.dismiss_info_popups.return_value = []
         with patch("civ6_advisor.actions.lifecycle.slot_size", side_effect=[-1, 100, 100]), \
                 patch("civ6_advisor.actions.lifecycle.time.sleep"), \
                 patch("civ6_advisor.actions.lifecycle.contexts", return_value={"InGame": 2}):
             self.assertEqual(operate(dict(op="save", identity="aaaa-bbbb-cccc-dddd", turn=10, slot=slot), tuner), "saved")
+        tuner.close.assert_not_called()
+
+    def test_operate_save_dismisses_info_popups_before_saving(self):
+        slot = "XW_" + "d" * 24
+        tuner = Mock()
+        tuner._ensure_connection.return_value = Mock()
+        tuner._run_index.return_value = "requested"
+        tuner.dismiss_info_popups.return_value = ["WonderBuiltPopup"]
+        with patch("civ6_advisor.actions.lifecycle.slot_size", side_effect=[-1, 100, 100]), \
+                patch("civ6_advisor.actions.lifecycle.time.sleep"), \
+                patch("civ6_advisor.actions.lifecycle.contexts", return_value={"InGame": 2}):
+            self.assertEqual(operate(dict(op="save", identity="aaaa-bbbb-cccc-dddd", turn=128, slot=slot), tuner), "saved")
+        tuner.dismiss_info_popups.assert_called_once_with()
+        tuner._run_index.assert_called_once()
         tuner.close.assert_not_called()
 
     def test_inspect_lua_expands_move_options_to_ring_3_when_ring_1_empty(self):

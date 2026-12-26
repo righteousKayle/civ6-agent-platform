@@ -182,6 +182,11 @@ def operate(req, tuner, host=WINDOWS_HOST):
             if time.monotonic() >= deadline:
                 raise TimeoutError(f"Game not ready in {target}")
             time.sleep(1)
+        if op == "save" and hasattr(tuner, "dismiss_info_popups"):
+            if tuner.dismiss_info_popups():
+                time.sleep(0.25)
+                connection = tuner._ensure_connection()
+                lookup = contexts(connection, target)
         reply = tuner._run_index(connection, lookup[target], code, timeout=10)
         if reply != "requested":
             if op == "activate":
