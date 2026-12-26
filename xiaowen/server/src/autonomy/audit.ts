@@ -55,7 +55,11 @@ export async function auditGame(id: string) {
           if (changes.length < 30)
             changes.push({ turn: item.turn, previous: details(item.selected), proposed: details(top) })
         }
-        if (item.receipt?.status !== 'waiting') memory.tried.push(item.selected.key)
+        if (
+          item.receipt?.status !== 'waiting' &&
+          !(item.selected.code === 'send_envoy' && item.receipt?.status === 'confirmed')
+        )
+          memory.tried.push(item.selected.key)
         if (
           item.receipt?.status === 'confirmed' &&
           ['open_diplomacy', 'propose_exchange'].includes(item.selected.code)

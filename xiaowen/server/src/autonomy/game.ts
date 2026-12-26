@@ -394,6 +394,9 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       await io.save(point, 'backup')
       backup = point
       lastSaved = w.turn
+      actions--
+      expected = undefined
+      continue
     }
     const orders = candidates(w, memory, options.model)
     const trainStrategy =
@@ -602,7 +605,8 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
     if (receipt.shouldHaltRemaining && !preflight && !waiting)
       return stop('incomplete', receipt.verificationSummary)
     // Do not resubmit uncertain operations. A fresh observation selects another legal option.
-    if (!waiting) memory.tried.push(selected.key)
+    if (!waiting && !(selected.code === 'send_envoy' && receipt.status === 'confirmed'))
+      memory.tried.push(selected.key)
     // A late purchase acknowledgement could spend the same budget twice via another choice.
     if (
       receipt.status === 'unverified' &&

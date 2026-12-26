@@ -1397,3 +1397,61 @@ test('T27/T51: REPAIR maps to repair_improvement and move_unit skips tiles occup
   assert.ok(bOpts.some((c) => c.code === 'repair_improvement' && c.args.unit_id === 917512))
   assert.ok(bOpts.some((c) => c.code === 'build_improvement' && c.args.item === 'IMPROVEMENT_FARM'))
 })
+
+test('T93: confirmed send_envoy can repeat for the same city-state and envoy blocker allows end_turn fallback', async () => {
+  const cs = [{ player_id: 2, name: '普雷斯拉夫', category: 'militaristic', envoys_sent: 6, is_suzerain: true, at_war: false }]
+  const makeState = (envoys: number, sent: number) =>
+    snap({
+      turn: 93,
+      blocker: envoys > 0 ? 'ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN' : 'NO_ENDTURN_BLOCKING',
+      canEnd: true,
+      cityStates: [{ ...cs[0], envoys_sent: sent }],
+      economy: {
+        gold: 100,
+        gold_per_turn: 10,
+        science_per_turn: 20,
+        culture_per_turn: 15,
+        faith: 0,
+        faith_per_turn: 0,
+        iron: 0,
+        iron_per_turn: 0,
+        horses: 0,
+        horses_per_turn: 0,
+        envoys_available: envoys,
+        government: '寡头政体',
+        era_score: 0,
+      },
+    })
+  const f = fixture(makeState(1, 7), makeState(0, 8), snap({ turn: 94 }))
+  const end = await play(makeState(2, 6), { ...f.config, stopBeforeTurn: 94 }, f.io)
+  assert.equal(end.result, 'practice')
+  assert.deepEqual(f.writes, ['send_envoy', 'send_envoy', 'end_turn'])
+
+  const allAtWar = makeState(1, 0)
+  allAtWar.world.cityStates[0].at_war = true
+  assert.ok(candidates(allAtWar.world, initialMemory(), baseline).some((c) => c.code === 'end_turn'))
+})
+
+test('T91: routine backup save re-observes fresh state before acting', async () => {
+  const beforeSave = snap({
+    turn: 91,
+    governors: { points_available: 0, appointed: [], available_to_appoint: ['GOVERNOR_THE_DEFENDER'] },
+  })
+  const afterSave = snap({
+    turn: 91,
+    governors: { points_available: 1, appointed: [], available_to_appoint: ['GOVERNOR_THE_DEFENDER'] },
+  })
+  const settledAfterAppoint = snap({
+    turn: 91,
+    governors: { points_available: 0, appointed: [], available_to_appoint: [] },
+  })
+  const f = fixture(afterSave, settledAfterAppoint, snap({ turn: 92 }))
+  let saved = 0
+  f.io.save = async () => {
+    saved++
+  }
+  const end = await play(beforeSave, { ...f.config, saveEvery: 20, stopBeforeTurn: 92 }, f.io)
+  assert.equal(saved, 1)
+  assert.equal(end.result, 'practice')
+  assert.deepEqual(f.writes, ['appoint_governor', 'end_turn'])
+})

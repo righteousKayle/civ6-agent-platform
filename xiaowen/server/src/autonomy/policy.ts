@@ -733,6 +733,7 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       'ENDTURN_BLOCKING_NONE',
       '-1',
       'ENDTURN_BLOCKING_CONSIDER_GOVERNMENT_CHANGE',
+      'ENDTURN_BLOCKING_GIVE_INFLUENCE_TOKEN',
     ].includes(block)
   )
     add(1, '结束回合', 'end_turn', {})
