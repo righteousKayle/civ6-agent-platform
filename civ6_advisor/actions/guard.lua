@@ -15,6 +15,25 @@ local player = Players[me]
 if player.IsTurnActive and not player:IsTurnActive() and not options.allow_inactive then
     respond("blocked|The local player's turn is not active"); return
 end
+if options.check_popup then
+    if UI and UI.GetInterfaceMode and InterfaceModeTypes
+            and UI.GetInterfaceMode() == InterfaceModeTypes.CINEMATIC then
+        respond("popup_active|cinematic"); return
+    end
+    if ContextPtr and ContextPtr.LookUpControl and type(options.popup_contexts) == "table" then
+        for _, popupName in ipairs(options.popup_contexts) do
+            local ctrl = ContextPtr:LookUpControl("/InGame/" .. popupName)
+            if ctrl then
+                local active = not ctrl:IsHidden()
+                if not active and UIManager and UIManager.IsInPopupQueue then
+                    local ok, queued = pcall(function() return UIManager:IsInPopupQueue(ctrl) end)
+                    active = ok and queued == true
+                end
+                if active then respond("popup_active|" .. popupName); return end
+            end
+        end
+    end
+end
 local function submit(operation)
     if checkOnly then return "ready" end
     local ledger = Civ6AdvisorControlLedger

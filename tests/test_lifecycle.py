@@ -186,6 +186,34 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn("OnLocalPlayerTurnEnd", by_index[10])
         self.assertEqual(by_index[11], DISMISS_POPUP_LUA)
         self.assertNotIn("OnLocalPlayerTurnEnd", by_index[11])
+        self.assertIn("IsInPopupQueue", DISMISS_POPUP_LUA)
+        self.assertIn("IsInPopupQueue", DISMISS_LOCKED_POPUP_LUA)
+
+    def test_execute_dismisses_blocking_info_popup_before_submitting_action(self):
+        from civ6_advisor.actions.service import ActionService
+        tuner = Mock()
+        tuner.run.side_effect = ["popup_active|cinematic", "submitted"]
+        tuner.dismiss_info_popups.return_value = ["WonderBuiltPopup"]
+        state = {"connection": "connected", "game": {"session": "15:1", "turn": 128, "player": 0, "control_token": "tok"}}
+        service = ActionService(tuner, lambda: state)
+        with patch("civ6_advisor.actions.service.time.sleep"):
+            result = service.execute("research", {"item": "TECH_BRONZE_WORKING"}, "15:1", 128, "req-1", False)
+        self.assertEqual(result, {"status": "submitted", "detail": None, "request_id": "req-1"})
+        tuner.dismiss_info_popups.assert_called_once_with()
+        self.assertEqual(tuner.run.call_count, 2)
+        first_script = tuner.run.call_args_list[0].args[0]
+        second_script = tuner.run.call_args_list[1].args[0]
+        self.assertIn('["check_popup"]=true', first_script)
+        self.assertIn('"WonderBuiltPopup"', first_script)
+        self.assertNotIn('["check_popup"]=true', second_script)
+
+        # check_only must not enable check_popup or dismiss popups.
+        tuner.reset_mock()
+        tuner.run.side_effect = ["ready"]
+        preview = service.execute("research", {"item": "TECH_BRONZE_WORKING"}, "15:1", 128, "req-2", True)
+        self.assertEqual(preview, {"status": "ready", "detail": None, "request_id": "req-2"})
+        tuner.dismiss_info_popups.assert_not_called()
+        self.assertNotIn('["check_popup"]=true', tuner.run.call_args.args[0])
 
 
 class TestTunerReconnect(unittest.TestCase):

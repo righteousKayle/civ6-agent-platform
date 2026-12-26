@@ -28,10 +28,23 @@ DISMISSIBLE_POPUP_CONTEXTS = (
 
 LOCKED_TURN_END_POPUPS = frozenset({"NaturalDisasterPopup", "NaturalWonderPopup"})
 
-DISMISS_POPUP_LUA = """
+_IS_POPUP_ACTIVE_LUA = """
+local function isActive()
+    if not ContextPtr then return false end
+    if not ContextPtr:IsHidden() then return true end
+    if UIManager and UIManager.IsInPopupQueue then
+        local ok, queued = pcall(function() return UIManager:IsInPopupQueue(ContextPtr) end)
+        if ok and queued == true then return true end
+    end
+    return false
+end
+""".strip()
+
+DISMISS_POPUP_LUA = f"""
+{_IS_POPUP_ACTIVE_LUA}
 local closed = 0
 for _ = 1, 6 do
-    if not ContextPtr or ContextPtr:IsHidden() then break end
+    if not isActive() then break end
     local fn = (type(OnClose) == "function" and OnClose) or (type(Close) == "function" and Close)
     if not fn then break end
     local ok = pcall(fn)
@@ -41,10 +54,11 @@ end
 respond("closed|" .. tostring(closed))
 """.strip()
 
-DISMISS_LOCKED_POPUP_LUA = """
+DISMISS_LOCKED_POPUP_LUA = f"""
+{_IS_POPUP_ACTIVE_LUA}
 local closed = 0
 for _ = 1, 6 do
-    if not ContextPtr or ContextPtr:IsHidden() then break end
+    if not isActive() then break end
     local fn = (type(OnClose) == "function" and OnClose) or (type(Close) == "function" and Close)
     if not fn then break end
     local ok = pcall(fn)

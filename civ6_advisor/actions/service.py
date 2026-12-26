@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from civ6_advisor.actions.catalog import ACTIONS, validate
-from civ6_advisor.actions.tuner import TunerScriptError
+from civ6_advisor.actions.tuner import DISMISSIBLE_POPUP_CONTEXTS, TunerScriptError
 from civ6_advisor.collector.recovery import request_snapshot
 
 
@@ -56,8 +56,13 @@ def lua_literal(value):
     raise ValueError("Unsupported value for a game request")
 
 
-def game_script(action, parameters, game, request_id, check_only, *, settle_only=False):
-    options = {"allow_inactive": True} if settle_only else action.options
+def game_script(action, parameters, game, request_id, check_only, *, settle_only=False, check_popup=False):
+    if settle_only:
+        options = {"allow_inactive": True}
+    elif check_popup:
+        options = {**action.options, "check_popup": True, "popup_contexts": list(DISMISSIBLE_POPUP_CONTEXTS)}
+    else:
+        options = action.options
     values = {
         "args": parameters, "options": options,
         "expectedPlayer": game["player"], "expectedTurn": game["turn"],
@@ -1043,7 +1048,18 @@ class ActionService:
                     dismissed = self.tuner.dismiss_info_popups()
                     if dismissed:
                         time.sleep(0.25)
-                outcome = self.tuner.run(game_script(action, parameters, game, request_id, check_only))
+                check_popup = (
+                    not check_only
+                    and name != "end_turn"
+                    and not action.options.get("allow_inactive")
+                    and hasattr(self.tuner, "dismiss_info_popups")
+                )
+                outcome = self.tuner.run(game_script(action, parameters, game, request_id, check_only, check_popup=check_popup))
+                if check_popup and outcome.startswith("popup_active|"):
+                    dismissed = self.tuner.dismiss_info_popups()
+                    if dismissed:
+                        time.sleep(0.25)
+                    outcome = self.tuner.run(game_script(action, parameters, game, request_id, check_only, check_popup=False))
             except (OSError, TunerScriptError) as error:
                 return {"status": "unknown", "detail": f"{error}. Read state before retrying; reuse request_id.",
                         "request_id": request_id}
