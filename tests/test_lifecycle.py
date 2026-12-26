@@ -70,6 +70,21 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn('type(entry) == "table"', script)
         self.assertIn('type(targets) == "table"', script)
 
+    def test_inspect_parses_fractional_unit_movement(self):
+        from civ6_advisor.actions.service import ActionService
+        tuner = Mock()
+        core = [
+            "true", "NO_ENDTURN_BLOCKING", "true", "false", "", "",
+            "", "",
+            "589824,UNIT_WARRIOR,35,13,0.25,0,-1;131073,UNIT_ARCHER,42,12,2.0,0,-1",
+            "", "-,-", "", "", "", "", "", "observed", "", "",
+        ]
+        tuner.run.return_value = "observed|" + "|".join(core)
+        service = ActionService(tuner, lambda: {})
+        inspected = service.inspect({"player": 0, "turn": 182, "control_token": "t"})
+        self.assertEqual(inspected["units"]["589824"]["moves"], 0.25)
+        self.assertEqual(inspected["units"]["131073"]["moves"], 2)
+
 
 class TestTunerReconnect(unittest.TestCase):
     def test_ensure_connection_respawns_when_tunnel_exited(self):

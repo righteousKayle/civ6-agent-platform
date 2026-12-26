@@ -133,8 +133,15 @@ class ActionService:
                 result[key][identifier] = items
         for row in filter(None, units.split(";")):
             unit, kind, x, y, moves, damage, activity = row.split(",")
-            result["units"][unit] = dict(zip(("x", "y", "moves", "damage", "activity"),
-                                             map(int, (x, y, moves, damage, activity))), type=kind)
+            moves_val = float(moves)
+            result["units"][unit] = {
+                "x": int(x),
+                "y": int(y),
+                "moves": int(moves_val) if moves_val.is_integer() else moves_val,
+                "damage": int(float(damage)),
+                "activity": int(activity),
+                "type": kind,
+            }
         for row in filter(None, cities.split(";")):
             city, x, y, population, production_hash, production_type = row.split(",")
             result["cities"][city] = {
