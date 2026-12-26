@@ -105,6 +105,7 @@ export interface WorldState {
   builtWonders?: NonNullable<LiveInspectResult['built_wonders']>
   activeWonderSites?: NonNullable<LiveInspectResult['active_wonder_sites']>
   activeDistrictSites?: NonNullable<LiveInspectResult['active_district_sites']>
+  completedDistrictSites?: NonNullable<LiveInspectResult['completed_district_sites']>
   mapInfo?: LiveInspectResult['map_info']
   naturalWonders?: NonNullable<LiveInspectResult['natural_wonders']>
   diplomacyDetails?: NonNullable<LiveInspectResult['diplomacy_details']>
@@ -355,6 +356,7 @@ export function buildWorldStateFromBridge(
     builtWonders: Array.isArray(inspect.built_wonders) ? [...inspect.built_wonders] : [],
     activeWonderSites: Array.isArray(inspect.active_wonder_sites) ? [...inspect.active_wonder_sites] : [],
     activeDistrictSites: Array.isArray(inspect.active_district_sites) ? [...inspect.active_district_sites] : [],
+    completedDistrictSites: Array.isArray(inspect.completed_district_sites) ? [...inspect.completed_district_sites] : [],
     mapInfo: inspect.map_info,
     naturalWonders: Array.isArray(inspect.natural_wonders) ? [...inspect.natural_wonders] : [],
     diplomacyDetails: Array.isArray(inspect.diplomacy_details) ? [...inspect.diplomacy_details] : [],
@@ -514,6 +516,7 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     built_wonders: w.builtWonders,
     active_wonder_sites: w.activeWonderSites,
     active_district_sites: w.activeDistrictSites,
+    completed_district_sites: w.completedDistrictSites,
     map_info: w.mapInfo,
     natural_wonders: w.naturalWonders,
     diplomacy_details: w.diplomacyDetails,

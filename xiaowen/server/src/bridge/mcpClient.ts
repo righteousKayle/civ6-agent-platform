@@ -245,6 +245,7 @@ export interface LiveInspectResult {
   built_wonders?: Array<{ wonder: string; owner_player: number }>
   active_wonder_sites?: Array<{ city_id: number; item: string; x: number; y: number }>
   active_district_sites?: Array<{ city_id: number; item: string; x: number; y: number }>
+  completed_district_sites?: Array<{ city_id: number; item: string; x: number; y: number }>
   map_info?: { width: number; height: number; wrap_x: boolean }
   natural_wonders?: Array<{ feature: string; x: number; y: number }>
   diplomacy_details?: Array<{

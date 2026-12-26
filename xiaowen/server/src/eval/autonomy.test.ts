@@ -1455,3 +1455,156 @@ test('T91: routine backup save re-observes fresh state before acting', async () 
   assert.equal(end.result, 'practice')
   assert.deepEqual(f.writes, ['appoint_governor', 'end_turn'])
 })
+
+test('great scientist moves toward completed campus, activates at 159, and skips without wandering when idle', () => {
+  const baseUnit = { id: 90, type: 'UNIT_GREAT_SCIENTIST', x: 1, y: 1, moves: 4, damage: 0, activity: -1 }
+  // Moves strictly closer to completed campus (4,1).
+  const moving = snap({
+    readyUnit: 90,
+    units: { 90: baseUnit },
+    unitActions: { 90: ['skip_unit'] },
+    unitMoveOptions: {
+      90: [
+        { x: 0, y: 1 },
+        { x: 2, y: 1 },
+      ],
+    },
+    completedDistrictSites: [{ city_id: 1, item: 'DISTRICT_CAMPUS', x: 4, y: 1 }],
+  })
+  const moveCands = candidates(moving.world, initialMemory(), baseline)
+  assert.equal(moveCands[0].code, 'move_unit')
+  assert.deepEqual(moveCands[0].args, { unit_id: 90, x: 2, y: 1 })
+  assert.ok(!moveCands.some((c) => c.code === 'move_unit' && c.args.x === 0))
+
+  // Activates at priority 159 when available.
+  const activate = snap({
+    readyUnit: 90,
+    units: { 90: { ...baseUnit, x: 4, y: 1 } },
+    unitActions: { 90: ['activate_great_person', 'skip_unit'] },
+    completedDistrictSites: [{ city_id: 1, item: 'DISTRICT_CAMPUS', x: 4, y: 1 }],
+  })
+  const actCands = candidates(activate.world, initialMemory(), baseline)
+  assert.equal(actCands[0].code, 'activate_great_person')
+  assert.equal(actCands[0].priority, 159)
+
+  // Already on campus without activation -> skips instead of wandering.
+  const onCampus = snap({
+    readyUnit: 90,
+    units: { 90: { ...baseUnit, x: 4, y: 1 } },
+    unitActions: { 90: ['skip_unit'] },
+    unitMoveOptions: { 90: [{ x: 3, y: 1 }] },
+    completedDistrictSites: [{ city_id: 1, item: 'DISTRICT_CAMPUS', x: 4, y: 1 }],
+  })
+  const onCampusCands = candidates(onCampus.world, initialMemory(), baseline)
+  assert.equal(onCampusCands[0].code, 'skip_unit')
+  assert.ok(!onCampusCands.some((c) => c.code === 'move_unit'))
+
+  // No matching campus -> skips instead of wandering.
+  const noCampus = snap({
+    readyUnit: 90,
+    units: { 90: baseUnit },
+    unitActions: { 90: ['skip_unit'] },
+    unitMoveOptions: { 90: [{ x: 2, y: 1 }] },
+    completedDistrictSites: [],
+  })
+  const noCampusCands = candidates(noCampus.world, initialMemory(), baseline)
+  assert.equal(noCampusCands[0].code, 'skip_unit')
+  assert.ok(!noCampusCands.some((c) => c.code === 'move_unit'))
+})
+
+test('peacetime unit upgrade respects treasury buffer and fiscal health', () => {
+  const mkEconomy = (gold: number, gpt: number) => ({
+    gold,
+    gold_per_turn: gpt,
+    science_per_turn: 20,
+    culture_per_turn: 10,
+    faith: 0,
+    faith_per_turn: 0,
+    iron: 10,
+    iron_per_turn: 2,
+    horses: 0,
+    horses_per_turn: 0,
+    envoys_available: 0,
+    government: 'GOVERNMENT_OLIGARCHY',
+    era_score: 0,
+  })
+  const mkState = (gold: number, gpt: number) =>
+    snap({
+      readyUnit: 55,
+      units: { 55: { id: 55, type: 'UNIT_SLINGER', x: 2, y: 2, moves: 2, damage: 0, activity: -1 } },
+      unitActions: { 55: ['skip_unit'] },
+      unitUpgrades: [{ unit_id: 55, to_type: 'UNIT_ARCHER', gold_cost: 30 }],
+      economy: mkEconomy(gold, gpt),
+    })
+
+  // Sufficient buffer (200 - 0 - 120 = 80 >= 30) and healthy gpt.
+  const ok = candidates(mkState(200, 5).world, initialMemory(), baseline)
+  assert.equal(ok[0].code, 'upgrade_unit')
+  assert.equal(ok[0].priority, 142)
+
+  // Deeply negative gpt skips peacetime upgrade.
+  const deficit = candidates(mkState(300, -3).world, initialMemory(), baseline)
+  assert.ok(!deficit.some((c) => c.code === 'upgrade_unit'))
+
+  // Insufficient buffer (140 - 0 - 120 = 20 < 30) skips peacetime upgrade.
+  const tight = candidates(mkState(140, 5).world, initialMemory(), baseline)
+  assert.ok(!tight.some((c) => c.code === 'upgrade_unit'))
+})
+
+test('negative gold_per_turn boosts gold buildings, penalizes troop spam, and caps secondary spaceports', () => {
+  const mkEconomy = (gpt: number) => ({
+    gold: 200,
+    gold_per_turn: gpt,
+    science_per_turn: 60,
+    culture_per_turn: 30,
+    faith: 0,
+    faith_per_turn: 0,
+    iron: 0,
+    iron_per_turn: 0,
+    horses: 0,
+    horses_per_turn: 0,
+    envoys_available: 0,
+    government: 'GOVERNMENT_AUTOCRACY',
+    era_score: 0,
+  })
+  const fiscalWorld = snap({
+    economy: mkEconomy(-3),
+    availableProduction: { 1: ['BUILDING_MARKET', 'UNIT_WARRIOR'] },
+  }).world
+  const fm = initialMemory()
+  updateStrategy(fiscalWorld, fm, 'science')
+  const prod = candidates(fiscalWorld, fm, baseline).filter((c) => c.code === 'set_production')
+  const market = prod.find((c) => c.args.item === 'BUILDING_MARKET')!
+  const warrior = prod.find((c) => c.args.item === 'UNIT_WARRIOR')!
+  assert.ok(market.prior > warrior.prior)
+
+  const spWorld = snap({
+    economy: mkEconomy(20),
+    cities: {
+      1: {
+        id: 1, name: 'Lead', x: 0, y: 0, population: 12, productionType: '', productionHash: 0,
+        turnsLeft: -1, food: 5, productionYield: 50, science: 20, gold: 10, defense: 40, loyalty: 100,
+      },
+      2: {
+        id: 2, name: 'Second', x: 5, y: 5, population: 8, productionType: '', productionHash: 0,
+        turnsLeft: -1, food: 3, productionYield: 20, science: 10, gold: 5, defense: 30, loyalty: 100,
+      },
+    },
+    cityDistricts: { 1: ['DISTRICT_SPACEPORT'] },
+    placementCandidates: [
+      {
+        city_id: 2,
+        items: [
+          { item: 'DISTRICT_SPACEPORT', kind: 'DISTRICT', turns: 15, valid_tiles: [{ x: 6, y: 5, adjacency: 0 }] },
+          { item: 'DISTRICT_CAMPUS', kind: 'DISTRICT', turns: 8, valid_tiles: [{ x: 6, y: 6, adjacency: 2 }] },
+        ],
+      },
+    ],
+  }).world
+  const sm = initialMemory()
+  updateStrategy(spWorld, sm, 'science')
+  const spProd = candidates(spWorld, sm, baseline).filter((c) => c.code === 'set_production' && c.args.city_id === 2)
+  const spaceport = spProd.find((c) => c.args.item === 'DISTRICT_SPACEPORT')!
+  const campus = spProd.find((c) => c.args.item === 'DISTRICT_CAMPUS')!
+  assert.ok(campus.prior > spaceport.prior)
+})

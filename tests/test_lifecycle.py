@@ -155,6 +155,27 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn("for radius = 1, 3 do", inspect_lua)
         self.assertIn("if #available > 0 then break end", inspect_lua)
 
+    def test_inspect_parses_completed_district_sites(self):
+        from pathlib import Path
+        from civ6_advisor.actions.service import ActionService
+        inspect_lua = Path("civ6_advisor/actions/inspect.lua").read_text(encoding="utf-8")
+        self.assertIn("completedDistrictSitesList", inspect_lua)
+        tuner = Mock()
+        core = [
+            "true", "NO_ENDTURN_BLOCKING", "true", "false", "", "",
+            "", "", "", "", "-,-", "", "", "", "", "", "observed", "", "",
+        ]
+        # extra[0..40] are 41 slots; extra[41] is completed_district_sites.
+        extra = [""] * 41 + ["65536:DISTRICT_CAMPUS:10:5;131073:DISTRICT_THEATER:12:8"]
+        extra[15] = "0"
+        tuner.run.return_value = "observed|" + "|".join(core + extra)
+        service = ActionService(tuner, lambda: {})
+        inspected = service.inspect({"player": 0, "turn": 100, "control_token": "t"})
+        self.assertEqual(inspected["completed_district_sites"], [
+            {"city_id": 65536, "item": "DISTRICT_CAMPUS", "x": 10, "y": 5},
+            {"city_id": 131073, "item": "DISTRICT_THEATER", "x": 12, "y": 8},
+        ])
+
     def test_connection_contexts_drains_all_frames_when_include_all(self):
         from civ6_advisor.actions.tuner import Connection
         proc = Mock()

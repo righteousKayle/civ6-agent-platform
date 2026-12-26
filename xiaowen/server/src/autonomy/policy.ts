@@ -188,6 +188,17 @@ function production(w: WorldState, m: Memory, id: number, item: string, adjacent
     defence * defenceWeight
   if (expansion) prior += needSettler ? (w.turn < 120 ? 5 : 2) : -6
   if (repeatableProject) prior -= 2.5
+  const gpt = w.economy?.gold_per_turn ?? 0
+  if (gold && gpt < 2) prior += gpt < 0 ? 3.5 : 2
+  if (!m.alarm && gpt < 0 && defence && item.startsWith('UNIT_')) prior -= 3
+  const spaceports = Object.values(w.cities).filter(
+    (c) =>
+      c.productionType === 'DISTRICT_SPACEPORT' ||
+      (w.cityDistricts?.[c.id] ?? []).includes('DISTRICT_SPACEPORT') ||
+      (w.activeDistrictSites ?? []).some((d) => d.city_id === c.id && d.item === 'DISTRICT_SPACEPORT'),
+  ).length
+  if (item === 'DISTRICT_SPACEPORT' && (spaceports >= 2 || (spaceports >= 1 && id !== m.plan?.leadCity))) prior -= 9
+  if (/^PROJECT_(LAUNCH_|EXOPLANET|TERRESTRIAL_LASER|LAGRANGE_LASER)/.test(item)) prior += 2
   if (growth) prior += item === 'UNIT_BUILDER' ? (builders === 0 ? 3 : -2) : 1.2
   if (item === 'UNIT_SCOUT' && w.turn <= 20 && !units.some((u) => u.type === item)) prior += 3.5
   if (
@@ -344,7 +355,7 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
     for (const item of w.availableResearch) {
       const tech = w.researchDetails?.[item]
       const defence = +/ARCHERY|BRONZE_WORKING|MACHINERY|GUNPOWDER|STEEL/.test(item)
-      const science = +/POTTERY|WRITING|EDUCATION|CHEMISTRY|ROCKETRY|SATELLITES/.test(item)
+      const science = +/POTTERY|WRITING|EDUCATION|INDUSTRIALIZATION|CHEMISTRY|ROCKETRY|SATELLITES|NANOTECHNOLOGY|SMART_MATERIALS|OFFWORLD_MISSION/.test(item)
       const progress = tech?.boosted ? 1 : clamp((tech?.progress ?? 0) / Math.max(1, tech?.cost ?? 1))
       add(
         155,
@@ -540,10 +551,16 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       else add(142, task, 'build_improvement', { ...p, item }, 1)
     }
     if (unit.type.startsWith('UNIT_GREAT_') && actions.includes('activate_great_person'))
-      add(139, task, 'activate_great_person', p)
+      add(159, task, 'activate_great_person', p)
     const upgrade = w.unitUpgrades?.find((u) => u.unit_id === id)
-    if (upgrade && m.alarm && upgrade.gold_cost <= (w.economy?.gold ?? 0) - (m.plan?.reserve ?? 0))
-      add(144, task, 'upgrade_unit', p)
+    const upgradeBuffer = m.alarm ? 0 : 120
+    const fiscalOk = m.alarm || (w.economy?.gold_per_turn ?? 0) >= -2
+    if (
+      upgrade &&
+      fiscalOk &&
+      upgrade.gold_cost <= (w.economy?.gold ?? 0) - (m.plan?.reserve ?? 0) - upgradeBuffer
+    )
+      add(m.alarm ? 144 : 142, task, 'upgrade_unit', p, Math.max(0, 3 - upgrade.gold_cost / 100))
     const spy = w.spyTasks?.find((s) => s.unit_id === id)
     if (spy) {
       for (const item of spy.missions) add(139, task, 'spy_mission', { ...p, item, x: spy.x, y: spy.y })
@@ -628,24 +645,35 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
     const radius = post ? postRadius(w, post) : Infinity
     const returning = post && distance(w, unit, post) > radius
     const retreat = !civilian && unit.damage > 45 && cities.length > 0
+    const greatPerson = unit.type.startsWith('UNIT_GREAT_')
+    const gpGoal = greatPerson ? greatPersonTarget(w, unit) : undefined
     const goal = retreat
       ? cities.slice().sort((a, b) => distance(w, a, unit) - distance(w, b, unit))[0]
       : returning
         ? post
         : post
           ? undefined
-          : (ward ??
-            (m.alarm && !civilian
-              ? cities.find((c) => w.visibleHostiles.some((h) => distance(w, c, h) <= 4))
-              : m.tasks[id]))
+          : greatPerson
+            ? gpGoal
+            : (ward ??
+              (m.alarm && !civilian
+                ? cities.find((c) => w.visibleHostiles.some((h) => distance(w, c, h) <= 4))
+                : m.tasks[id]))
     for (const pos of moves) {
       if (tile(pos) === tile(unit)) continue
       if (w.visibleHostiles.some((h) => tile(h) === tile(pos))) continue
       if (!stacked && !retreat && !m.alarm && cycling && tile(pos) === trail[1]) continue
       if (!stacked && post && !retreat && distance(w, pos, post) > Math.max(radius, distance(w, unit, post)))
         continue
-      if (!stacked && builder && !goal && !retreat && !w.visibleHostiles.some((h) => distance(w, h, unit) <= 2))
+      if (
+        !stacked &&
+        (builder || greatPerson) &&
+        !goal &&
+        !retreat &&
+        !w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, unit) <= 2)
+      )
         continue
+      if (!stacked && greatPerson && goal && distance(w, pos, goal) >= distance(w, unit, goal)) continue
       const danger = +w.visibleHostiles.some((h) => distance(w, h, pos) <= 2)
       if ((civilian && (danger || !w.combatObserved)) || (retreat && danger && !stacked)) continue
       if (ward && !m.alarm && !stacked && distance(w, unit, ward) <= 1 && distance(w, pos, ward) > 1) continue
@@ -698,7 +726,9 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
             : code === 'skip_unit'
               ? ward && !m.alarm && distance(w, unit, ward) <= 1
                 ? 2
-                : -1
+                : greatPerson && !goal
+                  ? 0.5
+                  : -1
               : -2,
         )
       }
@@ -738,6 +768,38 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
   )
     add(1, '结束回合', 'end_turn', {})
   return ranked()
+}
+
+// Guide great people to their matching safe completed district (or active wonder / combat unit).
+function greatPersonTarget(w: WorldState, unit: WorldState['units'][string]): { x: number; y: number } | undefined {
+  const safe = (t: { x: number; y: number }) =>
+    !w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, t) <= 2)
+  if (unit.type === 'UNIT_GREAT_GENERAL') {
+    const troops = Object.values(w.units).filter(
+      (u) => u.id !== unit.id && !/BUILDER|SETTLER|TRADER|GREAT_|SCOUT/.test(u.type) && safe(u) && distance(w, unit, u) > 1,
+    )
+    return troops.sort((a, b) => distance(w, unit, a) - distance(w, unit, b))[0]
+  }
+  const byType: Record<string, string[]> = {
+    UNIT_GREAT_SCIENTIST: ['DISTRICT_CAMPUS'],
+    UNIT_GREAT_WRITER: ['DISTRICT_THEATER'],
+    UNIT_GREAT_ARTIST: ['DISTRICT_THEATER'],
+    UNIT_GREAT_MUSICIAN: ['DISTRICT_THEATER'],
+    UNIT_GREAT_ENGINEER: ['DISTRICT_INDUSTRIAL_ZONE'],
+    UNIT_GREAT_MERCHANT: ['DISTRICT_COMMERCIAL_HUB'],
+    UNIT_GREAT_PROPHET: ['DISTRICT_HOLY_SITE'],
+    UNIT_GREAT_ADMIRAL: ['DISTRICT_HARBOR'],
+  }
+  const wanted = byType[unit.type]
+  if (!wanted) return undefined
+  const sites: { x: number; y: number }[] = (w.completedDistrictSites ?? []).filter(
+    (d) => wanted.includes(d.item) && safe(d),
+  )
+  if (unit.type === 'UNIT_GREAT_ENGINEER') {
+    for (const site of w.activeWonderSites ?? []) if (safe(site)) sites.push(site)
+  }
+  if (sites.some((s) => tile(s) === tile(unit))) return undefined
+  return sites.sort((a, b) => distance(w, unit, a) - distance(w, unit, b))[0]
 }
 
 // Preserve a complete assignment when a wildcard slot and a restricted slot compete for a card.

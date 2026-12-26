@@ -80,10 +80,13 @@ export function researchPaths(w: WorldState, goal: Objective) {
           : [
               'TECH_WRITING',
               'TECH_EDUCATION',
+              'TECH_INDUSTRIALIZATION',
               'TECH_CHEMISTRY',
               'TECH_ROCKETRY',
               'TECH_SATELLITES',
               'TECH_NANOTECHNOLOGY',
+              'TECH_SMART_MATERIALS',
+              'TECH_OFFWORLD_MISSION',
             ]
   const scores: Record<string, number> = {}
   for (const target of targets) {

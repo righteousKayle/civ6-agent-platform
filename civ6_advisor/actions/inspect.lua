@@ -788,6 +788,7 @@ local function inspect()
     local placementCandidatesList = {}
     local activeWonderSitesList = {}
     local activeDistrictSitesList = {}
+    local completedDistrictSitesList = {}
     local mapInfoStr = ""
     pcall(function()
         local mapW, mapH = Map.GetGridSize()
@@ -964,6 +965,7 @@ local function inspect()
     pcall(function()
         local ownDistParts, builtWonderParts, natWonderParts = {}, {}, {}
         local seenActiveDist = {}
+        local seenCompletedDist = {}
 
         for _, city in player:GetCities():Members() do
             local cid = city:GetID()
@@ -982,6 +984,14 @@ local function inspect()
                             if dx >= 0 and dy >= 0 and not seenActiveDist[dKey] then
                                 seenActiveDist[dKey] = true
                                 table.insert(activeDistrictSitesList, dKey)
+                            end
+                        elseif okComp and comp == true then
+                            local dx = d.GetX and d:GetX() or -1
+                            local dy = d.GetY and d:GetY() or -1
+                            local dKey = table.concat({tostring(cid), dRow.DistrictType, tostring(dx), tostring(dy)}, ":")
+                            if dx >= 0 and dy >= 0 and not seenCompletedDist[dKey] then
+                                seenCompletedDist[dKey] = true
+                                table.insert(completedDistrictSitesList, dKey)
                             end
                         end
                     end
@@ -2906,7 +2916,7 @@ local function inspect()
         religionExtrasStr, table.concat(spyTasksList, ";"), congressStr,
         table.concat(cityTileMgmtRows, ";"), table.concat(builderExtraRows, ";"),
         table.concat(settlerDetailsRows, ";"), table.concat(revealedResourceRows, ";"),
-        table.concat(unitMoveRows, ";")}, "|")
+        table.concat(unitMoveRows, ";"), table.concat(completedDistrictSitesList, ";")}, "|")
 end
 local ok, result = pcall(inspect)
 if ok then respond(result) else respond("unknown|" .. tostring(result)) end

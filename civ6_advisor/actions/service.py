@@ -882,6 +882,17 @@ class ActionService:
                     {"x": int(x), "y": int(y)} for x, y in
                     (coord.split(":") for coord in filter(None, moves.split("/")))
                 ]
+        result["completed_district_sites"] = []
+        if len(extra) >= 42 and extra[41]:
+            for row in filter(None, extra[41].split(";")):
+                parts_d = row.split(":", 3)
+                if len(parts_d) >= 4:
+                    result["completed_district_sites"].append({
+                        "city_id": int(parts_d[0]),
+                        "item": parts_d[1],
+                        "x": int(parts_d[2]),
+                        "y": int(parts_d[3]),
+                    })
         return result
 
     def inspect_map(self, game):
