@@ -41,6 +41,11 @@ def player(description, operation, parameters=None, **options):
 
 
 ACTIONS = {
+    "resolve_mandatory": Action("player", "Resolve a matching required single-player choice. Keep captured cities, attribute an artifact to its origin, or escape by city center.",
+                                {"blocker": {"type": "string", "enum": [
+                                    "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY", "ENDTURN_BLOCKING_ARTIFACT",
+                                    "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE", "ENDTURN_BLOCKING_SPY_CHOOSE_DRAGNET_PRIORITY",
+                                ]}}, {"mandatory": True}),
     "move_unit": unit("Move an owned unit to a map tile.", "MOVE_TO", **XY),
     "melee_attack": Action("unit", "Attack a map tile with an owned melee unit.",
                            {**UNIT, **XY}, {"operation": "MOVE_TO", "attack": True}),

@@ -7,6 +7,7 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from civ6_advisor.actions.lifecycle import operate
 from civ6_advisor.collector.monitor import Monitor
 from civ6_advisor.collector.windows import ssh_reader
 from civ6_advisor.mcp.protocol import SUPPORTED_VERSIONS, dispatch, error
@@ -80,7 +81,15 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(405)
 
     def do_POST(self):
-        if not self.valid_endpoint():
+        lifecycle = self.path == "/autonomy/session"
+        if lifecycle:
+            # Keep switching saves private to the local runner, outside the model tool list.
+            if not self._valid_origin_and_host():
+                return
+            if self.client_address[0] != "127.0.0.1" or self.headers.get("Origin") is not None:
+                self.reply(403)
+                return
+        elif not self.valid_endpoint():
             return
         version = self.headers.get("MCP-Protocol-Version")
         if version is not None and version not in SUPPORTED_VERSIONS:
@@ -102,6 +111,16 @@ class Handler(BaseHTTPRequestHandler):
             message = json.loads(self.rfile.read(size))
         except (ValueError, TimeoutError):
             self.reply(400, error(None, -32700, "Invalid JSON request body"))
+            return
+        if lifecycle:
+            tools = self.server.game_tools
+            try:
+                with tools.actions.lock:
+                    result = operate(message, tools.actions.tuner, tools.host)
+            except Exception as exc:
+                self.reply(400, {"error": str(exc)[:300]})
+                return
+            self.reply(200, {"status": result})
             return
         response = dispatch(message, self.server.game_tools)
         self.reply(202 if response is None else 200, response)

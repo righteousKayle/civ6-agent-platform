@@ -152,6 +152,9 @@ const pauseFlags = new Set<string>()
 // command before considering automatic execution of the previous plan.
 const resumingGate = new Set<string>()
 const activePromises = new Map<string, Promise<void>>()
+export function hasLiveAgent() {
+  return activePromises.size > 0 || Array.from(runtimeMap.values()).some(s => s.running)
+}
 const streamBuffers = new Map<string, LiveStreamSnapshot>()
 const sseSubscribers = new Map<string, Set<http.ServerResponse>>()
 const RECENT_OBSERVE_TTL_MS = 5000
@@ -310,7 +313,7 @@ export async function subscribeMatchStream(
   })
 }
 
-function updateRuntime(matchId: string, patch: Partial<AgentRuntimeStatus>): AgentRuntimeStatus {
+export function updateRuntime(matchId: string, patch: Partial<AgentRuntimeStatus>): AgentRuntimeStatus {
   const prev: AgentRuntimeStatus = runtimeMap.get(matchId) || {
     matchId,
     running: false,
@@ -426,7 +429,7 @@ function turnReader(matchId: string) {
   }
 }
 
-async function recordTurnSnapshot(
+export async function recordTurnSnapshot(
   matchId: string,
   actionMode: AgentRuntimeStatus['actionMode'],
   snapshot: Snapshot,

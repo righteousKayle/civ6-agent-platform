@@ -1,0 +1,346 @@
+import { createHash, randomBytes } from 'node:crypto'
+import type { WorldState } from '../domain/world.js'
+import { observeTurn, verifyTerminal, type Snapshot } from '../agent/turnController.js'
+import { candidates, initialMemory, updateStrategy, type Choice, type Memory, type Objective } from './policy.js'
+import type { Model, Performance, Result } from './model.js'
+import type { ExecuteActionOutcome } from '../execution/executor.js'
+
+export type Checkpoint = {
+  slot: string
+  identity: string
+  turn: number
+  digest: string
+  memory: Memory
+}
+export interface Branch {
+  checkpoint: Checkpoint
+  choices: [Choice, Choice]
+  horizon?: Performance
+  verified: boolean
+}
+export type Focus = 'defence' | 'expansion' | 'science' | 'open'
+export interface GameOptions {
+  focus?: Focus
+  model: Model
+  goal: Objective
+  deadline: number
+  trainAt?: number
+  alternative?: Branch
+  start?: Checkpoint
+  useAdvisor: boolean
+  saveEvery: number
+  maxRecoveries: number
+}
+export interface GameEnd {
+  result: Result
+  final: Snapshot
+  recovered: number
+  reason: string
+  branch?: Branch
+}
+export interface GameIO extends ParametersForObservation {
+  save: (point: Checkpoint, kind: 'backup' | 'branch' | 'opening') => Promise<void>
+  recover: (point: Checkpoint) => Promise<Snapshot>
+  advise: (w: WorldState, memory: Memory) => Promise<Objective | null>
+  act: (snap: Snapshot, choices: Choice[], selected: Choice, m: Memory) => Promise<ExecuteActionOutcome>
+  cancelled: () => boolean
+}
+type ParametersForObservation = Parameters<typeof observeTurn>[1]
+
+export function signature(world: WorldState) {
+  const w = world
+  const byId = <T extends { id: number }>(rows: T[]) => rows.sort((a, b) => a.id - b.id)
+  return createHash('sha256')
+    .update(
+      JSON.stringify([
+        w.host,
+        w.player,
+        w.turn,
+        w.ruleset,
+        w.active,
+        w.finished,
+        w.blocker,
+        w.research,
+        w.civic,
+        w.policies,
+        w.economy?.gold,
+        w.economy?.faith,
+        w.techCount,
+        w.civicCount,
+        byId(Object.values(w.cities)).map((c) => [
+          c.id,
+          c.x,
+          c.y,
+          c.population,
+          c.productionType,
+          c.production_progress,
+        ]),
+        byId(Object.values(w.units)).map((u) => [u.id, u.type, u.x, u.y, u.moves, u.damage]),
+      ]),
+    )
+    .digest('hex')
+}
+export function checkpoint(snap: Snapshot, memory: Memory): Checkpoint {
+  const identity = snap.rawState.game.save_identity
+  if (!identity) throw new Error('缺少可核验的存档标识')
+  return {
+    slot: 'XW_' + randomBytes(12).toString('hex'),
+    identity,
+    turn: snap.world.turn,
+    digest: signature(snap.world),
+    memory: structuredClone(memory),
+  }
+}
+export function validateRestore(snap: Snapshot, point: Checkpoint) {
+  if (snap.rawState.game.save_identity !== point.identity || signature(snap.world) !== point.digest) {
+    throw new Error('恢复存档与原局面不一致，停止执行')
+  }
+}
+export function performanceAt(w: WorldState, result: Performance['result']): Performance {
+  const cities = Object.values(w.cities)
+  return {
+    result,
+    turn: w.turn,
+    cities: cities.length,
+    population: cities.reduce((n, c) => n + c.population, 0),
+    production: cities.reduce((n, c) => n + c.productionYield, 0),
+    science: w.economy?.science_per_turn ?? 0,
+    culture: w.economy?.culture_per_turn ?? 0,
+    military: w.militaryStrength ?? 0,
+  }
+}
+function diagnosis(w: WorldState) {
+  if (!Object.keys(w.cities).length || w.terminal?.eliminated)
+    return w.turn <= 100 ? '早期被淘汰' : '失去城市或被淘汰'
+  if (Object.keys(w.cities).length < 3 && w.turn >= 100) return '战败时城市不足三座'
+  return '对手先达成胜利 · ' + (w.terminal?.victory_type || '未知路线')
+}
+
+export async function play(initial: Snapshot, options: GameOptions, io: GameIO): Promise<GameEnd> {
+  let current = initial
+  let backup = options.start ?? options.alternative?.checkpoint
+  if (backup) validateRestore(initial, backup)
+  let memory = structuredClone(backup?.memory ?? initialMemory())
+  const identity = initial.rawState.game.save_identity
+  let recovered = 0
+  let branch: Branch | undefined = options.alternative && {
+    ...options.alternative,
+    verified: false,
+    horizon: undefined,
+  }
+  let firstChoice = Boolean(options.alternative)
+  let override: string | undefined
+  let pending = true
+  let actions = 0
+  let stalled = 0
+  let seenTurn = current.world.turn
+  let lastSaved = backup?.turn ?? 0
+  let lastSignature = ''
+  let expected: WorldState | undefined
+  const stop = (result: Result, reason: string): GameEnd => ({ result, reason, final: current, recovered, branch })
+  const timedOut = () => Date.now() >= options.deadline
+  const interrupted = () => io.cancelled() || timedOut()
+  const reader = {
+    ...io,
+    paused: interrupted,
+    capture: async (params: Parameters<GameIO['capture']>[0]) => {
+      if (pending) {
+        pending = false
+        return current
+      }
+      const next = await io.capture(params)
+      if (
+        next.ok &&
+        (next.world.player !== initial.world.player ||
+          next.world.host !== initial.world.host ||
+          next.rawState.game.save_identity !== identity ||
+          next.world.turn < current.world.turn)
+      ) {
+        throw new Error('对局、玩家或回合意外变化')
+      }
+      return next
+    },
+  }
+  for (;;) {
+    if (interrupted())
+      return stop(io.cancelled() ? 'intervened' : 'incomplete', io.cancelled() ? '手动停止' : '超出时间预算')
+    const observed = await observeTurn(
+      {
+        session: current.world.session,
+        previousTurn: seenTurn,
+        stalledCycles: stalled,
+        mode: 'auto',
+        stopTurn: null,
+      },
+      reader,
+    )
+    if (observed.kind === 'paused') {
+      if (observed.reason === 'requested')
+        return stop(io.cancelled() ? 'intervened' : 'incomplete', observed.message)
+      if (observed.reason === 'observation' && backup && !interrupted() && recovered < options.maxRecoveries) {
+        const restored = await io.recover(backup)
+        validateRestore(restored, backup)
+        current = restored
+        memory = structuredClone(backup.memory)
+        recovered++
+        if (branch) branch.verified = false // a recovery must never create a causal training label
+        actions = stalled = 0
+        pending = true
+        seenTurn = restored.world.turn
+        lastSignature = ''
+        expected = undefined
+        continue
+      }
+      return stop(observed.reason === 'session' ? 'intervened' : 'incomplete', observed.message)
+    }
+    current = observed.snapshot
+    const w = current.world
+    if (w.finished) {
+      const verified = await verifyTerminal(current, reader)
+      current = verified.snapshot
+      if (io.cancelled()) return stop('intervened', '手动停止')
+      if (!verified.outcome) return stop('unverified', '游戏已结束，胜负证据不足')
+      if (branch && !branch.horizon) branch.horizon = performanceAt(current.world, verified.outcome)
+      return stop(verified.outcome, verified.outcome === 'won' ? '胜利' : diagnosis(current.world))
+    }
+    // Only compare stable own-turn states. Diplomacy and opponent turns may change asynchronously.
+    if (
+      expected?.active &&
+      w.active &&
+      !expected.dialogue &&
+      !w.dialogue &&
+      expected.turn === w.turn &&
+      expected.blocker === w.blocker &&
+      signature(expected) !== signature(w)
+    ) {
+      return stop('intervened', '两次操作之间局面意外变化')
+    }
+    if (w.turn !== seenTurn) {
+      seenTurn = w.turn
+      actions = stalled = 0
+    }
+    if (++actions > 256) return stop('incomplete', '单回合动作预算耗尽')
+    if (
+      branch &&
+      !branch.horizon &&
+      w.active &&
+      w.turn >= branch.checkpoint.turn + 40 &&
+      w.economy &&
+      w.militaryStrength != null
+    ) {
+      branch.horizon = performanceAt(w, 'horizon')
+    }
+    const review = updateStrategy(w, memory, options.goal)
+    if (review && options.useAdvisor && !memory.alarm && !w.dialogue && !interrupted()) {
+      const goal = await io.advise(w, memory).catch(() => null)
+      if (goal) memory.goal = goal
+    }
+    if (
+      w.active &&
+      !w.dialogue &&
+      options.saveEvery > 0 &&
+      !interrupted() &&
+      (lastSaved === 0 || w.turn - lastSaved >= options.saveEvery)
+    ) {
+      const point = checkpoint(current, memory)
+      await io.save(point, 'backup')
+      backup = point
+      lastSaved = w.turn
+    }
+    const list = candidates(w, memory, options.model)
+    const top = list[0]
+    if (!top)
+      return stop(
+        'incomplete',
+        `没有可核验操作 · ${w.blocker} · ${w.dialogue?.type ?? w.readyUnit ?? '无待命单位'}`,
+      )
+    if (firstChoice && branch) {
+      override = branch.choices[1].key
+      firstChoice = false
+    } else if (
+      options.trainAt != null &&
+      !branch &&
+      w.active &&
+      w.turn >= options.trainAt &&
+      !w.dialogue &&
+      ['set_production', 'research', 'move_unit'].includes(top.code) &&
+      Object.keys(top.x).length
+    ) {
+      const focus = options.focus
+      const next = list.find(
+        (v) =>
+          v.task === top.task &&
+          v.code === top.code &&
+          v.priority === top.priority &&
+          JSON.stringify(v.x) !== JSON.stringify(top.x) &&
+          (!focus ||
+            focus === 'open' ||
+            w.turn >= options.trainAt! + 15 ||
+            (v.x[focus] ?? 0) !== (top.x[focus] ?? 0)),
+      )
+      if (next && !interrupted()) {
+        const point = checkpoint(current, memory)
+        await io.save(point, 'branch')
+        branch = { checkpoint: point, choices: [top, next], verified: false }
+        override = top.key
+      }
+    }
+    const selected = override ? list.find((v) => v.key === override) : top
+    if (!selected || selected.priority !== top.priority || selected.task !== top.task)
+      return stop('incomplete', '分支选项已失效')
+    if (interrupted()) continue
+    const receipt = await io.act(current, list, selected, memory)
+    if (override && branch) {
+      branch.verified =
+        receipt.status === 'confirmed' &&
+        (selected.code !== 'move_unit' || receipt.evidence.reached_exact === true)
+      override = undefined
+    }
+    if (receipt.playerOverrideDetected) return stop('intervened', receipt.verificationSummary)
+    if (receipt.terminalObservation) {
+      if (
+        receipt.terminalObservation.rawState.game.save_identity !== identity ||
+        receipt.terminalObservation.world.player !== w.player ||
+        receipt.terminalObservation.world.host !== w.host ||
+        receipt.terminalObservation.world.session !== w.session ||
+        receipt.terminalObservation.world.turn < w.turn
+      ) {
+        return stop('intervened', '终局与当前对局不一致')
+      }
+      current = receipt.terminalObservation
+      pending = true
+      continue
+    }
+    const preflight =
+      receipt.status === 'blocked' &&
+      receipt.submitStatus === 'blocked' &&
+      receipt.beforeWorld?.session === w.session &&
+      receipt.beforeWorld.turn === w.turn
+    const waiting = selected.code === 'end_turn' && receipt.status === 'waiting'
+    expected =
+      receipt.status === 'confirmed' &&
+      !['end_turn', 'respond_to_dialogue', 'respond_to_deal'].includes(selected.code)
+        ? receipt.afterWorld
+        : undefined
+    if (
+      waiting &&
+      receipt.afterWorld?.active &&
+      receipt.afterWorld.canEnd &&
+      !receipt.afterWorld.dialogue &&
+      signature(w) === signature(receipt.afterWorld)
+    ) {
+      return stop('incomplete', '结束回合已提交但局面未变化，停止重复请求')
+    }
+    if (receipt.shouldHaltRemaining && !preflight && !waiting)
+      return stop('incomplete', receipt.verificationSummary)
+    // Do not resubmit uncertain operations. A fresh observation selects another legal option.
+    if (!waiting) memory.tried.push(selected.key)
+    if (receipt.status === 'confirmed' && selected.code === 'move_unit') {
+      const u = receipt.afterWorld?.units[String(selected.args.unit_id)]
+      if (u) memory.visited.unshift(`${u.x}:${u.y}`)
+    }
+    const stamp = signature(w)
+    stalled = stamp === lastSignature && !preflight && receipt.status !== 'confirmed' ? stalled + 1 : 0
+    lastSignature = stamp
+  }
+}

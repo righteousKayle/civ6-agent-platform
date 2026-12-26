@@ -1,3 +1,4 @@
+import { handleAutonomyRoutes, recoverCampaigns } from './routes/autonomy.js'
 import { handleLibraryTransfer } from './routes/libraryTransfer.js'
 import { handleLearningRoutes } from './routes/learning.js'
 import http from 'node:http'
@@ -61,6 +62,7 @@ function tryServeStatic(reqPath: string, res: http.ServerResponse): boolean {
 
 async function main(): Promise<void> {
   await ensureSchema()
+  await recoverCampaigns()
   await ensureCoreMacroStrategies()
   await getAgentGraph()
   startAutonomousIdleSweeper()
@@ -70,6 +72,7 @@ async function main(): Promise<void> {
       const url = new URL(req.url || '/', `http://${HOST}:${PORT}`)
 
       if (url.pathname.startsWith('/api/')) {
+        if (await handleAutonomyRoutes(req, res, url)) return
         if (await handleLibraryTransfer(req, res, url)) return
         if (await handleLearningRoutes(req,res,url)) return
         if (await handleOverviewRoutes(req, res, url)) return

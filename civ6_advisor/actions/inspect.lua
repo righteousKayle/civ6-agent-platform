@@ -2362,7 +2362,7 @@ local function inspect()
         local rel = player.GetReligion and player:GetReligion() or nil
         local gRel = Game.GetReligion and Game.GetReligion() or nil
         local canFoundRel = false
-        if blocking == "ENDTURN_BLOCKING_FOUND_RELIGION" then canFoundRel = true end
+        if blocking == "ENDTURN_BLOCKING_FOUND_RELIGION" or blocking == "ENDTURN_BLOCKING_RELIGION" then canFoundRel = true end
         if not canFoundRel and rel and rel.CanCreateReligion then
             local okCF, cf = pcall(rel.CanCreateReligion, rel)
             if okCF and cf == true then canFoundRel = true end
@@ -2384,7 +2384,7 @@ local function inspect()
                 end
             end
         end
-        local canAddBelief = (blocking == "ENDTURN_BLOCKING_ADD_BELIEF") or canFoundRel
+        local canAddBelief = (blocking == "ENDTURN_BLOCKING_ADD_BELIEF" or blocking == "ENDTURN_BLOCKING_BELIEF") or canFoundRel
         local availBeliefs = {}
         if canAddBelief and GameInfo.Beliefs then
             local takenB = {}
@@ -2519,6 +2519,11 @@ local function inspect()
         local wc = Game and Game.GetWorldCongress and Game.GetWorldCongress() or nil
         if not wc then return end
         local isVoting = (blocking == "ENDTURN_BLOCKING_WORLD_CONGRESS")
+        if Game.GetCurrentTurnSegment and DB and DB.MakeHash then
+            local segment = Game.GetCurrentTurnSegment()
+            isVoting = isVoting or segment == DB.MakeHash("TURNSEG_WORLDCONGRESS_1")
+                or segment == DB.MakeHash("TURNSEG_WORLDCONGRESS_2")
+        end
         if not isVoting and wc.IsInSession then
             local okS, inS = pcall(wc.IsInSession, wc)
             isVoting = okS and inS == true
@@ -2529,12 +2534,14 @@ local function inspect()
         if wc.GetResolutions then
             local okR, list = pcall(wc.GetResolutions, wc, me)
             if okR and type(list) == "table" then
-                for _, item in ipairs(list) do
-                    if type(item) == "table" and item.Hash ~= nil then
+                for _, item in pairs(list) do
+                    local row = type(item) == "table" and GameInfo.Resolutions and GameInfo.Resolutions[item.Type]
+                    local hash = type(item) == "table" and (item.Hash or (row and row.Hash))
+                    if hash then
                         local rType = tostring(item.Type or "")
                         local rName = cleanStr(item.Name or rType):gsub("[~;,]", " ")
                         local optCount = tonumber(item.Options) or 2
-                        table.insert(resRows, table.concat({tostring(item.Hash), rType, rName, tostring(optCount)}, ","))
+                        table.insert(resRows, table.concat({tostring(hash), rType, rName, tostring(optCount)}, ","))
                     end
                 end
             end

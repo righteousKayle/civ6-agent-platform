@@ -89,6 +89,20 @@ class McpTransportTest(unittest.TestCase):
         _, response = self.post("tools/call", {"name": _tool_name, "arguments": args})
         return response["result"]["structuredContent"]
 
+    def test_local_session_operations_share_tuner_and_reject_browser_origins(self):
+        url = self.base_url + "/autonomy/session"
+        headers = {"Content-Type": "application/json"}
+        self.tuner._ensure_connection.return_value.receive.return_value = "LS:7:InGame:8:LoadScreen"
+        self.tuner._run_index.return_value = "ready"
+        msg = json.dumps({"op": "activate"}).encode()
+        with urlopen(Request(url, data=msg, headers=headers), timeout=2) as response:
+            self.assertEqual(json.load(response), {"status": "ready"})
+        self.assertEqual(self.tuner._run_index.call_args.args[1], 8)
+        with self.assertRaises(HTTPError) as caught:
+            urlopen(Request(url, data=msg, headers={**headers, "Origin": self.base_url}), timeout=2)
+        self.assertEqual(caught.exception.code, 403)
+        self.tuner._run_index.assert_called_once()
+
     def test_handshake_and_read_across_log_rotation(self):
         _, response = self.post("initialize", {"protocolVersion": "2025-11-25"})
         self.assertEqual(response["result"]["protocolVersion"], "2025-11-25")

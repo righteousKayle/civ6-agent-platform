@@ -54,6 +54,8 @@ export interface ExecuteActionRequest {
   plannedBaseline?: string | null
   /** Optional trusted WorldState freshly verified from the immediately preceding step on the same session/turn to avoid redundant pre-step snapshots. */
   initialBeforeWorld?: WorldState
+  /** Optional controller veto after the fresh read, before the first command. */
+  beforeGuard?: (actual: WorldState) => boolean
 }
 
 export interface ExecuteActionOutcome {
@@ -1090,6 +1092,13 @@ export function evaluateActionEvidence(
     }
   }
 
+  if (actionCode === 'resolve_mandatory' || actionCode === 'found_religion' || actionCode === 'add_belief' || actionCode === 'congress_submit') {
+    const changed = after.blocker !== 'UNKNOWN' && before.blocker !== after.blocker
+    const closed = actionCode === 'congress_submit' && before.worldCongress?.voting_open && !after.worldCongress?.voting_open
+    if (changed || closed) return { status: 'confirmed', summary: '原强制选择已解除', evidence: {before:before.blocker,after:after.blocker} }
+    return { status: isFinalAttempt ? 'unverified' : 'pending', summary:'等待强制选择解除', evidence:{blocker:before.blocker} }
+  }
+
   if (actionCode === 'choose_dedication') {
     const item = String(params.item ?? '')
     if (after.dedications?.active.includes(item) && !before.dedications?.active.includes(item)) {
@@ -1380,12 +1389,9 @@ export async function executeVerifiedAction(
     }
 
     // 3. Detect player override before submitting
-    const preOverride = detectPreSubmitPlayerOverride(
-      req.actionCode,
-      cleanParams,
-      beforeWorld,
-      req.plannedBaseline
-    )
+    const preOverride = req.beforeGuard && !req.beforeGuard(beforeWorld)
+      ? { overridden: true, summary: '观测后局面已变化或控制器已停止，取消操作', evidence: { stage: 'controller_guard' } }
+      : detectPreSubmitPlayerOverride(req.actionCode, cleanParams, beforeWorld, req.plannedBaseline)
     if (preOverride.overridden) {
       await persistence.upsertExecution({
         stepId,

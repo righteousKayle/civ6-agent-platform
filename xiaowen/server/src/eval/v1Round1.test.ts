@@ -677,6 +677,22 @@ test('P0 Authorization & binding guard: advise_only and stale session/turn both 
   assert.equal(staleRes.status, 'blocked')
   assert.equal(bridgeCalls, 1) // only read snapshot, zero writes
   assert.match(staleRes.verificationSummary, /拒绝换绑执行/)
+
+  const changed = await executeVerifiedAction(
+    {
+      matchId: 'match-eval-mutated',
+      stepId: 'mutated-s1',
+      actionCode: 'research',
+      parameters: { item: 'TECH_MINING' },
+      expectedSession: '10:9999',
+      expectedTurn: 15,
+      actionMode: 'auto',
+      beforeGuard: () => false,
+    },
+    { bridge, persistence, pollDelayMs: 0 }
+  )
+  assert.equal(changed.playerOverrideDetected, true)
+  assert.equal(bridgeCalls, 2) // second read, still zero writes
 })
 
 test('automatic preflight checks newly exposed builder before any bridge write', async () => {

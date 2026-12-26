@@ -442,3 +442,49 @@ ALTER TABLE llm_truncation_events ADD COLUMN IF NOT EXISTS event_kind TEXT NOT N
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_created ON llm_truncation_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_site ON llm_truncation_events(call_site, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_llm_truncation_events_match ON llm_truncation_events(match_id, turn_number, created_at DESC);
+
+-- Autonomous single-player campaigns. A scheduled start remains in the denominator
+-- even if no live match record can be created for it.
+CREATE TABLE IF NOT EXISTS autonomy_campaigns (
+  id text PRIMARY KEY, scope text NOT NULL, config jsonb NOT NULL, state text NOT NULL,
+  detail text NOT NULL DEFAULT '', report jsonb NOT NULL DEFAULT '{}',
+  created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS autonomy_one_active ON autonomy_campaigns ((true))
+  WHERE state IN ('running','stopping');
+CREATE TABLE IF NOT EXISTS autonomy_games (
+  id text PRIMARY KEY, campaign text NOT NULL REFERENCES autonomy_campaigns(id),
+  seq int NOT NULL, round int NOT NULL, seed int NOT NULL, role text NOT NULL,
+  version text NOT NULL, result text NOT NULL DEFAULT 'scheduled',
+  identity text NOT NULL DEFAULT '', turn int NOT NULL DEFAULT 0,
+  reason text NOT NULL DEFAULT '', recovered int NOT NULL DEFAULT 0,
+  ending jsonb, checkpoint jsonb, metrics jsonb, started_at timestamptz, ended_at timestamptz,
+  UNIQUE(campaign,seq)
+);
+ALTER TABLE autonomy_games ADD COLUMN IF NOT EXISTS difficulty text NOT NULL DEFAULT '';
+CREATE UNIQUE INDEX IF NOT EXISTS autonomy_fresh_seed ON autonomy_games(seed)
+  WHERE role IN ('play','deity','control','train');
+CREATE INDEX IF NOT EXISTS autonomy_games_identity ON autonomy_games(identity);
+CREATE TABLE IF NOT EXISTS autonomy_decisions (
+  id text PRIMARY KEY, game_id text NOT NULL REFERENCES autonomy_games(id),
+  turn int NOT NULL, observation_id text NOT NULL, goal text NOT NULL,
+  choices jsonb NOT NULL, selected jsonb NOT NULL, receipt jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS autonomy_decisions_game ON autonomy_decisions(game_id,created_at);
+CREATE TABLE IF NOT EXISTS autonomy_preferences (
+  identity text PRIMARY KEY, scope text NOT NULL, game_a text NOT NULL REFERENCES autonomy_games(id),
+  game_b text NOT NULL REFERENCES autonomy_games(id), sample jsonb NOT NULL,
+  evidence jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS autonomy_models (
+  id text PRIMARY KEY, parent text NOT NULL, scope text NOT NULL, campaign text NOT NULL REFERENCES autonomy_campaigns(id),
+  model jsonb NOT NULL, state text NOT NULL, training jsonb NOT NULL, evaluation jsonb,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX IF NOT EXISTS autonomy_stable ON autonomy_models(scope) WHERE state='stable';
+CREATE TABLE IF NOT EXISTS autonomy_events (
+  id bigserial PRIMARY KEY, campaign text NOT NULL REFERENCES autonomy_campaigns(id),
+  game_id text, kind text NOT NULL, data jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS autonomy_events_campaign ON autonomy_events(campaign,id);

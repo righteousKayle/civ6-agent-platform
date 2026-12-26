@@ -1,4 +1,35 @@
 local function action()
+    if options.mandatory then
+        local blocker = EndTurnBlockingTypes[args.blocker]
+        if blocker == nil or NotificationManager.GetFirstEndTurnBlocking(me) ~= blocker then
+            return "blocked|The requested choice is no longer pending"
+        end
+        if args.blocker == "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" then
+            local city = player:GetCities():GetNextCapturedCity()
+            if not city or city:GetOwner() ~= me or not CityDestroyDirectives or CityDestroyDirectives.KEEP == nil then
+                return "blocked|No captured city can be kept"
+            end
+            local keep = {[UnitOperationTypes.PARAM_FLAGS] = CityDestroyDirectives.KEEP}
+            if not CityManager.CanStartCommand(city, CityCommandTypes.DESTROY, keep) then
+                return "blocked|The city cannot currently be kept"
+            end
+            return submit(function() return CityManager.RequestCommand(city, CityCommandTypes.DESTROY, keep) end)
+        end
+        if args.blocker == "ENDTURN_BLOCKING_ARTIFACT" then
+            local unit = player:GetUnits():GetNextExtractingArchaeologist()
+            local archaeology = unit and unit:GetArchaeology()
+            local artifact = archaeology and Game.GetArtifactByIndex(archaeology:GetArtifactIndex())
+            if not artifact or not artifact.ActingPlayerID or artifact.ActingPlayerID < 0 then
+                return "blocked|Missing artifact origin"
+            end
+            local origin = {[PlayerOperations.PARAM_PLAYER_ONE] = artifact.ActingPlayerID}
+            return submit(function() return UI.RequestPlayerOperation(me, PlayerOperations.CHOOSE_ARTIFACT_PLAYER, origin) end)
+        end
+        local spy = player:GetDiplomacy():GetNextEscapingSpyID()
+        if not spy or not player:GetUnits():FindID(spy) then return "blocked|No escaping spy" end
+        local route = {[PlayerOperations.PARAM_DISTRICT_TYPE] = GameInfo.Districts.DISTRICT_CITY_CENTER.Index}
+        return submit(function() return UI.RequestPlayerOperation(me, PlayerOperations.SET_ESCAPE_ROUTE, route) end)
+    end
     if options.end_turn then
         if NotificationManager and NotificationManager.GetFirstEndTurnBlocking and EndTurnBlockingTypes and
                 EndTurnBlockingTypes.ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE ~= nil and
@@ -99,6 +130,17 @@ local function action()
         end
     end
     if args.resolution ~= nil then
+        local congress = Game.GetWorldCongress()
+        local legal = false
+        for _, entry in pairs(congress and congress:GetResolutions(me) or {}) do
+            local row = GameInfo.Resolutions[entry.Type]
+            if (entry.Hash or (row and row.Hash)) == args.resolution and args.votes > 0 then
+                local targets = entry.PossibleTargets
+                legal = (targets and targets[args.target_index+1] ~= nil)
+                    or ((not targets or next(targets) == nil) and args.target_index == 0)
+            end
+        end
+        if not legal then return "blocked|Invalid resolution or target" end
         params[PlayerOperations.PARAM_RESOLUTION_TYPE] = args.resolution
         params[PlayerOperations.PARAM_RESOLUTION_OPTION] = args.option
         params[PlayerOperations.PARAM_RESOLUTION_SELECTION] = args.target_index

@@ -6,11 +6,13 @@
 
 **A source-available AI agent platform for Civilization VI (Civ 6).** The Civilization VI mod and MCP server connect local models or hosted APIs to live single-player games. Use the built-in agent Xiaowen to plan turns, redirect moves in the web console, verify what happened in-game, and test lessons before reusing them across matches.
 
-**9 MCP tools · 54 native actions · 1,488 game code mappings · Cross-match learning**
+**9 MCP tools · 55 native actions · 1,488 game code mappings · Cross-match learning**
 
 The repository includes a [game code catalog](./xiaowen/server/src/domain/civ6Catalog.generated.json) and [example strategies](./fixtures/strategies). [Import the encyclopedia from your game files](#import-game-data-and-build-a-lesson-library). As you play, the platform records turns, reviews decisions and tests lessons for future matches.
 
 [简体中文](./README.zh-CN.md) · [Architecture](#architecture) · [Strategies and lessons](#strategies-and-lessons) · [A live turn](#a-live-turn) · [Data coverage](#data-coverage) · [Roadmap](#roadmap) · [Hardware](#hardware-and-models) · [Quick start](#quick-start) · [Community](#community)
+
+[Autonomous matches and local training (中文)](./docs/xiaowen-autonomy.md)
 
 ## Architecture
 
@@ -100,7 +102,7 @@ The platform combines **rules, live state and evidence**. For a Campus, the ency
 | [Knowledge extractor](./civ6_advisor/knowledge) | Imports rules and translations from your game’s SQLite databases and XML files. The console groups these and the project’s guides into **11 topics**. |
 | [Game probe](./civ6_advisor/actions/inspect.lua) | Cities (housing, amenities, power, siege, loyalty, tile purchase/swap, citizen locking), production queues, research, civics, policies, governments, trade yields and duration, economy, diplomacy, city-states, governors, Great People, religion, eras, available unit actions, builder tasks and turn blockers. |
 | [Map probe](./civ6_advisor/actions/map.lua) & [spatial tools](./xiaowen/server/src/domain/spatialTools.ts) | Hex coordinates, exploration frontiers, visibility, terrain, rivers, natural wonders, borders, resources, improvements, cities and visible units, plus on-demand pathfinding, region inspection, tile search and city-site preview tools. |
-| [9 tools](./civ6_advisor/mcp/tools.py) and [54 actions](./civ6_advisor/actions/catalog.py) | Snapshots, event polling, live inspection and action calls. Action families cover **26** unit, **18** player, **4** diplomacy and **6** city actions. |
+| [9 tools](./civ6_advisor/mcp/tools.py) and [55 actions](./civ6_advisor/actions/catalog.py) | Snapshots, event polling, live inspection and action calls. Action families cover **26** unit, **19** player, **4** diplomacy and **6** city actions. |
 | Match records | Connect a live match to record resources, actions, timing, token usage, adaptive budget/truncation diagnostics and cited strategies in PostgreSQL. Review individual turns or compare repeated runs from a save. |
 
 [![Eleven knowledge categories in the console, including civics, units, wonders and resources](./assets/readme/gallery/knowledge.en.webp)](./assets/readme/knowledge.png)

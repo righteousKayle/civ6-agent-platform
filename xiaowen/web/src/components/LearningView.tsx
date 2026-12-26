@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
-import { FlaskConical, Globe, Swords } from 'lucide-react'
+import { AutonomyPanel } from './learning/AutonomyPanel'
+import { FlaskConical, Globe, Swords, Bot } from 'lucide-react'
 import { request } from '../api'
 import type { MatchSummary } from '../types'
 import { ExperimentsPanel } from './learning/ExperimentsPanel'
@@ -12,7 +13,7 @@ import type {
   WorkerStatus,
 } from './learning/types'
 
-type LearningScope = 'global' | 'experiments' | 'match'
+type LearningScope = 'autonomy' | 'global' | 'experiments' | 'match'
 
 const SCOPE_ITEMS: Array<{
   id: LearningScope
@@ -25,6 +26,12 @@ const SCOPE_ITEMS: Array<{
     title: '全局经验库',
     subtitle: '跨局共用 · 正式生效 / 实验验证中 / 全对局进化日志',
     icon: Globe,
+  },
+  {
+    id: 'autonomy',
+    title: '自主训练',
+    subtitle: '无人运行 · 分支训练 · 整局验收',
+    icon: Bot,
   },
   {
     id: 'experiments',
@@ -233,11 +240,11 @@ export function LearningView({
 
   return (
     <section className="flex flex-col gap-4 md:h-full md:min-h-0 md:overflow-hidden">
-      {/* Top-Level 3-Scope Architecture Switcher */}
+      {/* Top-Level Architecture Switcher */}
       <div
         role="tablist"
         aria-label="复盘与学习层级切换"
-        className="shrink-0 grid grid-cols-1 gap-2.5 md:grid-cols-3"
+        className="shrink-0 grid grid-cols-1 gap-2.5 md:grid-cols-4"
       >
         {SCOPE_ITEMS.map((item) => {
           const Icon = item.icon
@@ -276,7 +283,7 @@ export function LearningView({
       </div>
 
       {/* Subtle Unified Background Worker Bar */}
-      {worker && (
+      {scope !== 'autonomy' && worker && (
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-ink px-3 py-2 text-xs text-muted">
           <div className="flex flex-wrap items-center gap-2">
             <span
@@ -301,6 +308,7 @@ export function LearningView({
       )}
 
       {/* Active Scope Panel */}
+      {scope === 'autonomy' && <AutonomyPanel notify={notify} />}
       {scope === 'global' && (
         <div className="md:flex-1 md:min-h-0 md:flex md:flex-col md:overflow-hidden">
           <GlobalLessonsPanel

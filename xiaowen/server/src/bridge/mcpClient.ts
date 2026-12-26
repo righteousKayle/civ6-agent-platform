@@ -442,6 +442,11 @@ function postJson<T>(
   })
 }
 
+export async function callGameSession(payload: object) {
+  const base = CONFIG.mcpBaseUrl.replace(/\/mcp\/?$/, '')
+  return postJson<{ status: string }>(base, '/autonomy/session', payload, 145000)
+}
+
 export async function callMcpTool<T = Record<string, unknown>>(
   name: string,
   args: Record<string, unknown> = {}
@@ -597,6 +602,7 @@ export async function listGameEvents(
 }
 
 const ACTION_ALLOWED_PARAMS: Record<string, string[]> = {
+  resolve_mandatory: ['blocker'],
   move_unit: ['unit_id', 'x', 'y'],
   melee_attack: ['unit_id', 'x', 'y'],
   ranged_attack: ['unit_id', 'x', 'y'],
