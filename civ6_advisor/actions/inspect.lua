@@ -1843,7 +1843,7 @@ local function inspect()
                             if x ~= nil then
                                 local dist = Map.GetPlotDistance(ux, uy, x, y)
                                 local cellKey = y * width + x
-                                if dist <= 10 and not seenCell[cellKey] and (x ~= ux or y ~= uy) then
+                                if dist <= 10 and not seenCell[cellKey] then
                                     seenCell[cellKey] = true
                                     local okV, revealed = pcall(vis.IsRevealed, vis, x, y)
                                     local p = okV and revealed and Map.GetPlot(x, y) or nil
@@ -1883,6 +1883,13 @@ local function inspect()
                     end
                 end
                 local sites = sampleSettlerSites(preCandidates, width, function(s)
+                    -- At the destination the relevant operation is founding, not moving to the same plot.
+                    if s.distance == 0 then
+                        for _, action in ipairs(collectUnitActions(unit)) do
+                            if action == "found_city" then return true end
+                        end
+                        return false
+                    end
                     local mArgs = {[UnitOperationTypes.PARAM_X] = s.x, [UnitOperationTypes.PARAM_Y] = s.y}
                     local okMove, canMove = pcall(UnitManager.CanStartOperation, unit, UnitOperationTypes.MOVE_TO, nil, mArgs)
                     return okMove and canMove

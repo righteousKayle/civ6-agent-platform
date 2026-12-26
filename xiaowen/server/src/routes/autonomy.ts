@@ -102,7 +102,7 @@ async function dashboard(id: string | null) {
   const games = selected
     ? await queryAll(
         `SELECT id,seq,role,turn,seed,version,result,reason,recovered,metrics,stage,diagnosis,
-    checkpoint->>'turn' AS saved_turn,started_at,ended_at FROM autonomy_games WHERE campaign=$1 ORDER BY seq`,
+    opening->>'slot' AS opening_slot,checkpoint->>'turn' AS saved_turn,started_at,ended_at FROM autonomy_games WHERE campaign=$1 ORDER BY seq`,
         [selected],
       )
     : []

@@ -1,6 +1,8 @@
 import { createHash, randomBytes } from 'node:crypto'
+import { unitHasOngoingOrder, unitAwaitingOrder } from '../domain/unitActivity.js'
 import type { WorldState } from '../domain/world.js'
 import { observeTurn, verifyTerminal, type Snapshot } from '../agent/turnController.js'
+import { strategies, type StrategyTrace } from './strategy.js'
 import { coordinate } from './planning.js'
 import {
   trainable,
@@ -12,7 +14,8 @@ import {
   type Objective,
 } from './policy.js'
 import { branchWindow, identicalFeatures, type Model, type Performance, type Result } from './model.js'
-import type { ExecuteActionOutcome } from '../execution/executor.js'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { evaluateActionEvidence, type ExecuteActionOutcome } from '../execution/executor.js'
 
 export type Checkpoint = {
   slot: string
@@ -28,7 +31,7 @@ export interface Branch {
   horizon?: Performance
   verified: boolean
 }
-export type Focus = 'defence' | 'expansion' | 'science' | 'open'
+export type Focus = 'defence' | 'expansion' | 'science' | 'industry' | 'culture' | 'gold' | 'open'
 export interface Continuation {
   digest: string
   identity: string
@@ -43,6 +46,7 @@ export interface Continuation {
 }
 export interface GameOptions {
   resume?: Continuation
+  stopBeforeTurn?: number
   trainingAction?: string
   targetAction?: string
   focus?: Focus
@@ -64,11 +68,18 @@ export interface GameEnd {
   branch?: Branch
 }
 export interface GameIO extends ParametersForObservation {
+  late?: (receipt: ExecuteActionOutcome) => Promise<void>
   boundary?: (value: Continuation | null) => Promise<void>
   save: (point: Checkpoint, kind: 'backup' | 'branch' | 'opening') => Promise<void>
   recover: (point: Checkpoint) => Promise<Snapshot>
   advise: (w: WorldState, memory: Memory) => Promise<Objective | null>
-  act: (snap: Snapshot, choices: Choice[], selected: Choice, m: Memory) => Promise<ExecuteActionOutcome>
+  act: (
+    snap: Snapshot,
+    choices: Choice[],
+    selected: Choice,
+    m: Memory,
+    strategy?: StrategyTrace,
+  ) => Promise<ExecuteActionOutcome>
   cancelled: () => boolean
 }
 type ParametersForObservation = Parameters<typeof observeTurn>[1]
@@ -127,6 +138,31 @@ export function signature(world: WorldState) {
     )
     .digest('hex')
 }
+// The final frame of a confirmed move may arrive after its coordinate. Only
+// the moved unit's activity and remaining movement may settle at this point.
+export function movementSettled(expected: WorldState, actual: WorldState, move?: Choice) {
+  if (move?.code !== 'move_unit' || expected.session !== actual.session) return false
+  const id = String(move.args.unit_id)
+  const from = expected.units[id],
+    to = actual.units[id]
+  if (
+    !from ||
+    !to ||
+    !unitHasOngoingOrder(from.activity, from.autoExplore) ||
+    !unitAwaitingOrder(to.activity, to.autoExplore) ||
+    from.x !== move.args.x ||
+    from.y !== move.args.y ||
+    to.moves > from.moves
+  )
+    return false
+  return (
+    signature({
+      ...expected,
+      units: { ...expected.units, [id]: { ...from, activity: to.activity, moves: to.moves } },
+    }) === signature(actual)
+  )
+}
+
 export function checkpoint(snap: Snapshot, memory: Memory): Checkpoint {
   const identity = snap.rawState.game.save_identity
   if (!identity) throw new Error('缺少可核验的存档标识')
@@ -196,8 +232,10 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
   let stalled = resume?.stalled ?? 0
   let seenTurn = current.world.turn
   let lastSaved = backup?.turn ?? 0
+  let blockedPolls = 0
   let lastSignature = ''
   let expected: WorldState | undefined
+  let confirmedMove: Choice | undefined
   const stop = (result: Result, reason: string): GameEnd => ({ result, reason, final: current, recovered, branch })
   const timedOut = () => Date.now() >= options.deadline
   const interrupted = () => io.cancelled() || timedOut()
@@ -249,6 +287,8 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       ) {
         throw new Error('对局、玩家或回合意外变化')
       }
+      // A pause can arrive while persisting a new turn, before observeTurn returns it.
+      if (next.ok && next.world.session === current.world.session) current = next
       return next
     },
   }
@@ -261,7 +301,7 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
         previousTurn: seenTurn,
         stalledCycles: stalled,
         mode: 'auto',
-        stopTurn: null,
+        stopTurn: options.stopBeforeTurn ?? null,
         opponentPolls: 120,
       },
       reader,
@@ -295,6 +335,9 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       if (!verified.outcome) return stop('unverified', '游戏已结束，胜负证据不足')
       return stop(verified.outcome, verified.outcome === 'won' ? '胜利' : diagnosis(current.world))
     }
+    if (options.stopBeforeTurn != null && w.turn >= options.stopBeforeTurn) {
+      return stop('practice', `已按练习预算停在 T${w.turn}，未提交该回合操作`)
+    }
     // Only compare stable own-turn states. Diplomacy and opponent turns may change asynchronously.
     if (
       expected?.active &&
@@ -303,7 +346,8 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       !w.dialogue &&
       expected.turn === w.turn &&
       expected.blocker === w.blocker &&
-      signature(expected) !== signature(w)
+      signature(expected) !== signature(w) &&
+      !movementSettled(expected, w, confirmedMove)
     ) {
       return stop('intervened', '两次操作之间局面意外变化')
     }
@@ -351,13 +395,31 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       backup = point
       lastSaved = w.turn
     }
-    const list = candidates(w, memory, options.model)
+    const orders = candidates(w, memory, options.model)
+    const trainStrategy =
+      options.trainAt != null && !branch && w.turn >= options.trainAt && options.trainingAction === 'strategy'
+    const restoringStrategy = firstChoice && branch?.choices[0].code === 'strategy'
+    const plans = strategies(w, memory, orders, options.model)
+    const consider = plans.length > 0 && (trainStrategy || restoringStrategy || !!options.model.heads?.strategy)
+    const list = consider ? plans.map((p) => p.choice) : orders
     const top = list[0]
+    if (
+      !top &&
+      /^ENDTURN_BLOCKING_(GOVERNOR|PRODUCTION|RESEARCH|CIVIC|POLICY|COMMEMORATION|PANTHEON|UNITS|GREAT_PERSON|WORLD_CONGRESS)/i.test(
+        w.blocker,
+      ) &&
+      blockedPolls++ < 15
+    ) {
+      io.report(w.turn, 'observing', `等待游戏同步强制选择 · ${w.blocker}`)
+      await (io.wait ?? sleep)(Math.min(2400, 400 * blockedPolls))
+      continue
+    }
     if (!top)
       return stop(
         'incomplete',
         `没有可核验操作 · ${w.blocker} · ${w.dialogue?.type ?? w.readyUnit ?? '无待命单位'}`,
       )
+    blockedPolls = 0
     if (firstChoice && branch) {
       // A matching save alone is insufficient if available choices or their inputs changed.
       if (
@@ -407,13 +469,80 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
         override = top.key
       }
     }
-    const selected = override ? list.find((v) => v.key === override) : top
-    if (!selected || selected.priority !== top.priority || selected.task !== top.task)
+    const decision = override ? list.find((v) => v.key === override) : top
+    if (!decision || decision.priority !== top.priority || decision.task !== top.task)
       return stop('incomplete', '分支选项已失效')
     if (interrupted()) continue
     await io.boundary?.(null)
     if (interrupted()) continue
-    const receipt = await io.act(current, list, selected, memory)
+    const plan = consider ? plans.find((p) => p.choice.key === decision.key) : undefined
+    const selected = plan?.order ?? decision
+    if (selected.code === 'strategy') throw new Error('阶段计划无法匹配当前游戏动作')
+    const strategy = plans.length
+      ? { selected: plan?.choice ?? plans[0].choice, choices: plans.map((p) => p.choice) }
+      : undefined
+    let receipt = await io.act(current, orders, selected, memory, strategy)
+    // Mandatory choices may clear their blocker before the engine publishes the selected item.
+    // Keep the continuation invalid until the exact submitted operation is settled.
+    if (
+      receipt.status === 'unverified' &&
+      !receipt.terminalObservation &&
+      !receipt.evidence.queued &&
+      [
+        'move_unit',
+        'appoint_governor',
+        'assign_governor',
+        'promote_governor',
+        'set_production',
+        'research',
+        'civic',
+        'set_policy_slot',
+        'found_city',
+        'build_improvement',
+        'choose_dedication',
+        'choose_pantheon',
+      ].includes(selected.code)
+    ) {
+      for (let n = 1; n <= 18 && !interrupted(); n++) {
+        io.report(w.turn, 'observing', `等待已提交的 ${selected.code} 生效，暂不发送新指令`)
+        await (io.wait ?? sleep)(Math.min(2400, n * 500))
+        if (interrupted()) break
+        const late = await reader.capture({ maxAttempts: 1, snapshotRecoveryWaitMs: 0 })
+        if (!late.ok) continue
+        if (late.world.session !== w.session || late.world.turn !== w.turn)
+          return stop('intervened', '等待动作结算时会话或回合变化')
+        if (late.world.finished) {
+          receipt.terminalObservation = late
+          break
+        }
+        const evidence = evaluateActionEvidence(selected.code, selected.args, w, late.world, true)
+        if (evidence.playerOverrideDetected) return stop('intervened', evidence.summary)
+        if (evidence.status !== 'confirmed' && !evidence.evidence.queued) continue
+        await io.persist(late.world)
+        const status = evidence.status === 'confirmed' ? 'confirmed' : 'unverified'
+        receipt = {
+          ...receipt,
+          status,
+          afterWorld: late.world,
+          verificationStatus: status,
+          verificationSummary: '延迟核实 · ' + evidence.summary,
+          evidence: evidence.evidence,
+        }
+        await io.late?.(receipt)
+        break
+      }
+      if (
+        !interrupted() &&
+        !receipt.terminalObservation &&
+        receipt.status !== 'confirmed' &&
+        !receipt.evidence.queued
+      )
+        return stop('incomplete', '等待动作结算超时，停止重复下单 · ' + receipt.verificationSummary)
+    }
+    if (plan && receipt.status === 'confirmed') {
+      memory.program = plan.program
+      memory.programReview = w.turn + 16
+    }
     if (override && branch) {
       branch.verified =
         receipt.status === 'confirmed' &&
@@ -435,11 +564,26 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       pending = true
       continue
     }
+    // Use the exact verified end-turn snapshot for reporting if the controller
+    // stops here. The next decision still requires a fresh observation.
+    const advanced = receipt.advancedObservation
+    if (advanced && selected.code === 'end_turn' && receipt.status === 'confirmed') {
+      if (
+        advanced.rawState.game.save_identity !== identity ||
+        advanced.world.session !== w.session ||
+        advanced.world.player !== w.player ||
+        advanced.world.host !== w.host ||
+        advanced.world.turn <= w.turn
+      )
+        return stop('intervened', '回合结算与当前对局不一致')
+      current = advanced
+    }
     const preflight =
       receipt.status === 'blocked' &&
       receipt.submitStatus === 'blocked' &&
       receipt.beforeWorld?.session === w.session &&
       receipt.beforeWorld.turn === w.turn
+    confirmedMove = receipt.status === 'confirmed' && selected.code === 'move_unit' ? selected : undefined
     const waiting = selected.code === 'end_turn' && receipt.status === 'waiting'
     expected =
       receipt.status === 'confirmed' &&

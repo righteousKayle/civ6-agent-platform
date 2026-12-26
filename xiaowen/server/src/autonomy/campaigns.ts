@@ -239,6 +239,7 @@ async function train(scope: string, campaign: string, parent: Model, round: numb
 async function trainingFocus(scope: string) {
   const rows = await queryAll<{ reason: string; findings: Hint[] | null }>(
     `SELECT CASE g.diagnosis->>'focus' WHEN 'defence' THEN '被淘汰或失去城市'
+    WHEN 'industry' THEN 'INDUSTRY' WHEN 'gold' THEN 'GOLD' WHEN 'culture' THEN 'CULTURE'
     WHEN 'science' THEN 'SCIENCE' WHEN 'expansion' THEN '城市不足' ELSE g.reason END AS reason,g.diagnosis->'findings' AS findings FROM autonomy_games g
     JOIN autonomy_campaigns c ON c.id=g.campaign WHERE c.scope=$1 AND g.result='lost'
     AND g.role IN ('train','play') AND c.config->>'source'='new' ORDER BY g.ended_at DESC LIMIT 50`,
@@ -274,11 +275,22 @@ export function targetDecision(focus: Focus, findings: Hint[]): { targetAction?:
   return { targetAction, targetTurn: turns[Math.floor((turns.length - 1) / 2)] }
 }
 export function chooseFocus(losses: string[]) {
-  const votes: Record<Focus, number> = { defence: 0, expansion: 0, science: 0, open: 0 }
+  const votes: Record<Focus, number> = {
+    defence: 0,
+    expansion: 0,
+    science: 0,
+    culture: 0,
+    industry: 0,
+    gold: 0,
+    open: 0,
+  }
   for (const loss of losses) {
     if (/被淘汰|失去城市|CONQUEST|DOMINATION/.test(loss)) votes.defence++
     else if (loss.includes('城市不足')) votes.expansion++
     else if (/SCIENCE|TECHNOLOGY/.test(loss)) votes.science++
+    else if (loss.includes('CULTURE')) votes.culture++
+    else if (loss.includes('INDUSTRY')) votes.industry++
+    else if (loss.includes('GOLD')) votes.gold++
     else votes.open++
   }
   const top = (Object.keys(votes) as Focus[]).sort((a, b) => votes[b] - votes[a])[0]
@@ -336,6 +348,7 @@ export class Campaign {
     }
     this.check()
     const c = this.config
+    const practice = c.source === 'current' && c.practiceTurns > 0
     const saved = this.resumed?.current.id === g.id ? this.resumed.current : undefined
     const resume = saved?.continuation ?? undefined
     const deadline = resume?.deadline ?? Date.now() + c.minutes * 60_000
@@ -357,7 +370,7 @@ export class Campaign {
       start = snap
       identity = saved.map
       opening = saved.opening ?? undefined
-      if (options.saveOpening && !opening) throw new Error('缺少已核验的配对开局')
+      if ((options.saveOpening || practice) && !opening) throw new Error('缺少已核验的配对开局')
       this.check()
       // Charge the restart before resuming. A crash before another verified boundary is not replayable.
       const claimed = await pool.query(
@@ -378,7 +391,9 @@ export class Campaign {
       if (options.load) validateRestore(start, options.load)
       if (!options.alternative && c.source !== 'current') verifyOpening(start, c)
       identity = await bindGame(g, start, c, Boolean(options.load))
-      if (options.saveOpening) {
+      if (options.saveOpening || practice) {
+        if (practice && (!start.world.active || start.world.dialogue))
+          throw new Error('请在己方可操作且没有外交对话的回合启动限回合练习')
         opening = checkpoint(start, initialMemory())
         await io.save(opening, 'opening')
       }
@@ -388,10 +403,11 @@ export class Campaign {
       {
         model,
         goal: c.goal,
+        stopBeforeTurn: practice ? opening!.turn + c.practiceTurns : undefined,
         focus: options.focus,
         targetAction: options.targetAction,
         trainAt: resume ? undefined : options.trainAt,
-        trainingAction: c.trainingAction,
+        trainingAction: c.trainingAction || (g.role === 'train' && g.round % 3 === 0 ? 'strategy' : ''),
         resume,
         alternative: options.alternative,
         deadline,
@@ -413,7 +429,7 @@ export class Campaign {
       reason: end.reason,
     }
     await event(this.id, 'finish', result, g.id)
-    if (!completed(result)) throw new Error(result.reason)
+    if (!completed(result) && !(practice && result.result === 'practice')) throw new Error(result.reason)
     return { end, result, opening }
   }
   private async learn(round: number, parent: Model) {
@@ -431,7 +447,7 @@ export class Campaign {
     if (round % 3 === 0) {
       plan.focus = 'open'
       plan.targetTurn = undefined
-      plan.targetAction = undefined
+      plan.targetAction = 'strategy'
     }
     if (this.config.trainingAction) {
       if (plan.targetAction !== this.config.trainingAction) plan.targetTurn = undefined
@@ -728,12 +744,17 @@ export async function summarize(id: string, c: Settings) {
     c.source === 'current'
       ? []
       : games.filter((g) => g.role !== 'alternative' && g.stage === 'full' && (g.result as string) !== 'skipped')
-  const byRole = Object.fromEntries(
-    [...new Set(games.map((g) => g.role))].map((role) => [
-      role,
-      report(games.filter((g) => g.role === role && g.stage === 'full' && (g.result as string) !== 'skipped')),
-    ]),
-  )
+  const byRole =
+    c.source === 'current'
+      ? {}
+      : Object.fromEntries(
+          [...new Set(games.map((g) => g.role))].map((role) => [
+            role,
+            report(
+              games.filter((g) => g.role === role && g.stage === 'full' && (g.result as string) !== 'skipped'),
+            ),
+          ]),
+        )
   const autonomousTen =
     c.source === 'new' && c.mode === 'play' && c.games === 10
       ? full.length === 10 && full.every(completed) && new Set(full.map((g) => g.map)).size === 10

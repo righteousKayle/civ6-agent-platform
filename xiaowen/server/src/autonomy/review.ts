@@ -1,3 +1,4 @@
+import { phaseAt, type StrategyTrace } from './strategy.js'
 import { queryAll, queryOne } from '../db.js'
 import type { WorldState } from '../domain/world.js'
 import type { GameEnd, Focus } from './game.js'
@@ -12,6 +13,11 @@ export interface Window {
   lostCity?: boolean
 }
 export interface DecisionContext {
+  unit?: { type: string; x: number; y: number; task?: string }
+  income?: number
+  culture?: number
+  intent?: string
+  strategy?: StrategyTrace
   cities: number[]
   ownTurn?: boolean
   science: number | null
@@ -28,7 +34,12 @@ export interface DecisionContext {
 }
 export function context(w: WorldState, m: Memory, selected: Choice): DecisionContext {
   const cities = Object.values(w.cities)
+  const u = w.units[String(selected.args.unit_id)]
   return {
+    unit: u ? { type: u.type, x: u.x, y: u.y, task: m.tasks[u.id]?.purpose } : undefined,
+    income: w.economy?.gold_per_turn,
+    culture: w.economy?.culture_per_turn,
+    intent: phaseAt(m, w.turn),
     ownTurn: w.active && !w.dialogue,
     cities: cities.map((c) => c.id),
     science: w.economy?.science_per_turn ?? null,
@@ -49,24 +60,67 @@ export interface Trace {
   selected: Choice
   choices: Choice[]
   context: DecisionContext
-  receipt: { status: string; summary: string } | null
+  receipt: { status: string; summary: string; queued?: boolean; delayed?: boolean } | null
 }
 interface Finding {
   turn: number
-  kind: 'execution' | 'uncertain' | 'defence' | 'expansion' | 'science' | 'capability' | 'interrupted'
+  kind:
+    | 'execution'
+    | 'uncertain'
+    | 'defence'
+    | 'expansion'
+    | 'science'
+    | 'capability'
+    | 'interrupted'
+    | 'movement'
+    | 'gold'
+    | 'culture'
+    | 'industry'
   detail: string
   action?: string
   alternative?: string
 }
-export function analyze(rows: Trace[], end: GameEnd) {
+export function analyze(
+  rows: Trace[],
+  end: Pick<GameEnd, 'result' | 'reason' | 'recovered'> & { final: { world: WorldState } },
+) {
   const turns = new Map<number, DecisionContext>()
   const findings: Finding[] = []
   let confirmed = 0
+  let queuedArrivals = 0,
+    delayed = 0
+  const paths = new Map<number, { turn: number; to: string }[]>()
+  const loops = new Set<number>()
   const decisions = rows.filter((r) => r.context)
   for (const r of decisions) {
     if (r.context.ownTurn !== false && !turns.has(r.turn)) turns.set(r.turn, r.context)
     if (r.receipt?.status === 'confirmed') {
       confirmed++
+      if (r.receipt.queued) queuedArrivals++
+      if (r.receipt.delayed) delayed++
+      const id = Number(r.selected.args.unit_id)
+      if (r.selected.code === 'move_unit' && Number.isSafeInteger(id)) {
+        const path = paths.get(id) ?? []
+        path.push({ turn: r.turn, to: `${r.selected.args.x}:${r.selected.args.y}` })
+        if (path.length > 4) path.shift()
+        paths.set(id, path)
+        if (
+          !loops.has(id) &&
+          path.length === 4 &&
+          r.turn - path[0].turn <= 8 &&
+          path[0].to !== path[1].to &&
+          path[0].to === path[2].to &&
+          path[1].to === path[3].to
+        ) {
+          loops.add(id)
+          findings.push({
+            turn: path[0].turn,
+            action: 'move_unit',
+            kind: 'movement',
+            detail: `${r.context.unit?.type ?? '单位'} #${id} 在 ${path[0].to} 和 ${path[1].to} 间连续往返，检查路径与任务终点`,
+          })
+        }
+      } else if (Number.isSafeInteger(id) && r.selected.code !== 'skip_unit') paths.delete(id)
       continue
     }
     const kind = ['blocked', 'failed', 'overridden_by_player'].includes(r.receipt?.status ?? '')
@@ -105,7 +159,14 @@ export function analyze(rows: Trace[], end: GameEnd) {
   if (end.result === 'lost') {
     if (lost || end.final.world.terminal?.eliminated) focus = 'defence'
     else if (snapshots.at(-1)!.ids.length < 3 && end.final.world.turn >= 100) focus = 'expansion'
+    else if ([...turns.values()].slice(-10).filter((t) => t.income != null && t.income < 0).length >= 6)
+      focus = 'gold'
     else if (/TECHNOLOGY|SCIENCE/.test(end.reason)) focus = 'science'
+    else if (/CULTURE/.test(end.reason)) focus = 'culture'
+    else if (turns.size >= 40) {
+      const recent = [...turns.values()].slice(-40)
+      if (recent[0].production > 0 && recent[39].production <= recent[0].production) focus = 'industry'
+    }
     if (focus !== 'open') {
       const axis = focus
       const last = lost?.turn ?? (axis === 'expansion' ? 100 : end.final.world.turn)
@@ -135,6 +196,9 @@ export function analyze(rows: Trace[], end: GameEnd) {
     window,
     firstLoss: lost?.turn,
     confirmed,
+    queuedArrivals,
+    delayed,
+    loops: loops.size,
     decisions: rows.length,
     findings: findings.slice(0, 10),
   }
@@ -157,15 +221,26 @@ export function regress(rows: Trace[], parent: Model, model: Model) {
   )
   for (const r of rows) {
     if (!r.choices.length) continue
-    const rank = (m: Model) =>
-      r.choices
+    const rank = (m: Model, choices: Choice[]) =>
+      choices
         .slice()
         .sort(
           (a, b) =>
             rankValue(m, b.prior, b.x, b.code) - rankValue(m, a.prior, a.x, a.code) || a.key.localeCompare(b.key),
         )[0]
-    const old = rank(parent),
-      next = rank(model)
+    const choose = (model: Model) => {
+      const macro = r.context.strategy?.choices
+      if (macro?.length && model.heads?.strategy) {
+        const selected = rank(model, macro)
+        if (selected.args.first !== 'default') {
+          const order = r.choices.find((c) => c.key === selected.args.order)
+          if (order) return order
+        }
+      }
+      return rank(model, r.choices)
+    }
+    const old = choose(parent),
+      next = choose(model)
     if (old.key === next.key) continue
     changed++
     if (bad.has([r.context.blocker, next.key].join('|'))) failures.push(`T${r.turn} 重现已拒绝动作 ${next.code}`)

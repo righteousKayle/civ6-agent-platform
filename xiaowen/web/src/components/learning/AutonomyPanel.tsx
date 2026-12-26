@@ -24,6 +24,7 @@ const labels: Record<string, string> = {
   lost: '战败',
   incomplete: '未完成',
   unverified: '待核验',
+  practice: '练习达标',
   skipped: '跳过',
   intervened: '已接管',
   stopped: '已停止',
@@ -39,6 +40,7 @@ const labels: Record<string, string> = {
 }
 const trainingActions: Record<string, string> = {
   '': '自动选择',
+  strategy: '阶段计划（16 回合）',
   set_production: '城市生产',
   research: '科技',
   move_unit: '单位移动',
@@ -72,6 +74,7 @@ const initial = {
   goal: 'science',
   useAdvisor: false,
   scienceScreen: false,
+  practiceTurns: 5,
   games: 1,
   training: 8,
   pairs: 8,
@@ -110,12 +113,16 @@ type Dashboard = {
     stage: 'noise' | 'screen' | 'full'
     diagnosis?: {
       confirmed: number
+      delayed?: number
+      queuedArrivals?: number
+      loops?: number
       decisions: number
       focus: string
       firstLoss?: number
       findings: { turn: number; kind: string; detail: string }[]
       window?: { science: number; production: number; rate: number; pop: number }
     }
+    opening_slot?: string
     saved_turn?: number
   }[]
   models: {
@@ -147,6 +154,8 @@ type Action = {
   turn: number
   selected: { code: string; task: string; args: Record<string, unknown> }
   context?: {
+    intent?: string
+    strategy?: { selected: { args: { first: string; second: string } } }
     threat: boolean
     stage: string
     reserve: number
@@ -305,10 +314,23 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
   const selection = data?.events.find((e) => e.kind === 'focus')?.data
   const focus = String(selection?.focus ?? '')
   const recentPairs = data?.events.filter((e) => e.kind === 'pair') ?? []
+  const intentNames: Record<string, string> = {
+    default: '沿用原路线',
+    industry: '产能',
+    growth: '增长',
+    science: '科研',
+    gold: '经济',
+    expansion: '扩城',
+    culture: '文化',
+    defence: '防守',
+  }
   const focusLabels: Record<string, string> = {
     defence: '防守',
     expansion: '扩城',
     science: '科技',
+    industry: '产能',
+    culture: '文化',
+    gold: '财政',
     open: '探索不同决策',
   }
   const full = practice
@@ -369,6 +391,7 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
               ),
             })}
           {cfg.mode === 'play' && choice('source', '游戏来源', { current: '接管当前单人局', new: '从主菜单创建' })}
+          {!fresh && cfg.mode === 'play' && number('practiceTurns', '练习回合数（0 至终局）', 0, 100)}
           {fresh && cfg.mode !== 'deity' && choice('difficulty', '难度', difficulty)}
           {fresh && (
             <label className="text-xs text-muted">
@@ -445,7 +468,9 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
         <p className="mt-4 text-xs leading-5 text-muted">
           {fresh
             ? '从主菜单创建风云变幻单人局。使用独立存档，批次内自动切换已结束的对局。'
-            : '基础策略将直接操作已加载的单人游戏。练习局不参与训练和整局统计。'}
+            : cfg.practiceTurns > 0
+              ? `先新建并核实独立存档，再操作当前单人局。推进 ${cfg.practiceTurns} 回合后停在游戏中。练习不参与训练和验收。`
+              : '基础策略将直接操作已加载的单人游戏直至终局。练习不参与训练和验收。'}
           {cfg.mode === 'deity' ? ' 固定版本，每批 20 张新图至少赢 16 局，全部自主完成。' : ''}
         </p>
         {!active && (
@@ -531,7 +556,12 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
             </a>
           )}
           {practice ? (
-            <p className="my-3 text-xs text-amber">接管练习，不计入自主完成和胜率。</p>
+            <p className="my-3 break-all text-xs text-amber">
+              接管练习，不计入自主完成和胜率。
+              {rows[0]?.opening_slot && (
+                <span className="block select-all">练习前存档 · {rows[0].opening_slot}</span>
+              )}
+            </p>
           ) : (
             <div className="my-4 grid grid-cols-2 gap-3 sm:grid-cols-4">
               {Object.entries({
@@ -595,6 +625,12 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
                     核实 {diagnosis.confirmed} / {diagnosis.decisions} 项操作{' '}
                     {diagnosis.firstLoss ? ' · 首次失城 T' + diagnosis.firstLoss : ''}
                   </p>
+                  {diagnosis.queuedArrivals != null && (
+                    <p>
+                      排队后到达 {diagnosis.queuedArrivals} 次 · 延迟核实 {diagnosis.delayed} 次 · 反复往返{' '}
+                      {diagnosis.loops} 个单位
+                    </p>
+                  )}
                   {diagnosis.window && (
                     <p>
                       T1–80 科研累计 {diagnosis.window.science.toFixed(1)} · 产能累计{' '}
@@ -616,6 +652,16 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
                   </summary>
                   {a.context && (
                     <p className="my-1 text-muted">
+                      {a.context.strategy && (
+                        <span className="block text-lime">
+                          阶段计划 · {intentNames[a.context.strategy.selected.args.first]}
+                          {a.context.strategy.selected.args.first !== 'default' &&
+                            ' → ' + intentNames[a.context.strategy.selected.args.second]}
+                        </span>
+                      )}
+                      {a.context.intent && (
+                        <span className="block">当前优先 · {intentNames[a.context.intent]}</span>
+                      )}
                       {stages[a.context.stage] ?? a.goal} · 预留 {a.context.reserve} 金币
                       {a.context.target ? ' · 建设目标 ' + a.context.target : ''}
                       {a.context.unknown.length ? ' · 缺少情报 ' + a.context.unknown.join(' / ') : ''}

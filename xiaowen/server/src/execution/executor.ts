@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { unitHasOngoingOrder } from '../domain/unitActivity.js'
 import { pool, queryOne } from '../db.js'
 import { CONFIG } from '../config.js'
 import {
@@ -77,6 +78,8 @@ export interface ExecuteActionOutcome {
   matchFinished?: boolean
   /** Preserve the actual final read even if the game disconnects before the next turn. */
   terminalObservation?: Extract<ObservationBuildResult, { ok: true }>
+  /** A stop may be requested while end_turn is already in flight. */
+  advancedObservation?: Extract<ObservationBuildResult, { ok: true }>
 }
 
 export interface BridgeAdapter {
@@ -719,6 +722,9 @@ export function evaluateActionEvidence(
     const bUnit = before.units[uid]
     const aUnit = after.units[uid]
     if (bUnit && aUnit && (aUnit.x !== bUnit.x || aUnit.y !== bUnit.y || aUnit.moves < bUnit.moves)) {
+      // The first animation frame may expose the destination before movement is deducted.
+      if (!isFinalAttempt && unitHasOngoingOrder(aUnit.activity, aUnit.autoExplore) && aUnit.moves === bUnit.moves)
+        return { status: 'pending', summary: '等待移动力结算...', evidence: {} }
       const reachedExact = aUnit.x === Number(params.x) && aUnit.y === Number(params.y)
       return {
         status: 'confirmed',
@@ -734,6 +740,17 @@ export function evaluateActionEvidence(
           moves_before: bUnit.moves,
           moves_after: aUnit.moves,
         },
+      }
+    }
+    if (
+      bUnit && aUnit &&
+      !unitHasOngoingOrder(bUnit.activity, bUnit.autoExplore) &&
+      unitHasOngoingOrder(aUnit.activity, aUnit.autoExplore)
+    ) {
+      return {
+        status: 'unverified',
+        summary: '移动指令已进入执行队列，尚未观测到抵达目标',
+        evidence: { unit_id: uid, queued: true, reached_exact: false, target: [params.x, params.y] },
       }
     }
     if (!isFinalAttempt) return { status: 'pending', summary: '等待单位移动结算...', evidence: {} }
@@ -1748,7 +1765,7 @@ export async function executeVerifiedAction(
     // 7. Bounded readback verification against fresh WorldState observations
     const maxPolls = req.actionCode === 'end_turn' ? endTurnVerifyAttempts : verifyAttempts
     const stepPollDelayMs = req.actionCode === 'end_turn' ? endTurnPollDelayMs : pollDelayMs
-    let lastAfterWorld: WorldState | undefined
+    let lastRead: ExecuteActionOutcome['advancedObservation']
     let lastObsFailure: string | null = null
     const dismissedPopups = new Set<string>()
     let lastDismissedPopupAttempt = -1
@@ -1787,7 +1804,7 @@ export async function executeVerifiedAction(
         break
       }
 
-      lastAfterWorld = afterObs.world
+      lastRead = afterObs
       lastObsFailure = null
       const stillBound = sameGame(beforeWorld, afterObs.world) && afterObs.world.turn >= beforeWorld.turn
       if (afterObs.world.finished || !stillBound) {
@@ -1856,6 +1873,7 @@ export async function executeVerifiedAction(
       }
     }
 
+    const lastAfterWorld = lastRead?.world
     if (lastAfterWorld) {
       await persistence.saveObservation(lastAfterWorld, req.matchId)
     }
@@ -1916,6 +1934,8 @@ export async function executeVerifiedAction(
       rawReceipt: submitRes,
       shouldHaltRemaining,
       turnAdvancedTo: finalVerdict.turnAdvancedTo,
+      advancedObservation: req.actionCode === 'end_turn' && finalStepStatus === 'confirmed' &&
+        lastRead && lastRead.world.turn > beforeWorld.turn ? lastRead : undefined,
       matchFinished: finalVerdict.matchFinished,
       terminalObservation,
     }

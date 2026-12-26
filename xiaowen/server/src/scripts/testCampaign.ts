@@ -164,7 +164,8 @@ async function run(c: Settings, interruptAt?: number) {
         const store = io.boundary!
         io.boundary = async (point) => {
           await store(point)
-          if (point && g.seq === interruptAt) throw new Error('simulated worker exit')
+          if (point && g.seq === interruptAt && (!c.practiceTurns || point.turn > 1))
+            throw new Error('simulated worker exit')
         }
         return io
       },
@@ -256,7 +257,29 @@ try {
     openings = 0
   }
   console.log('Resume: verified boundary accepted, changed session and in-flight writes rejected')
+  // Interrupt between turns, with the next production choice still far in the future.
+  openings = 1
+  const practiceConfig = settings({ mode: 'play', source: 'current', practiceTurns: 2, saveEvery: 0 })
+  const practice = await run(practiceConfig, 1)
+  const ended = await queryOne("SELECT id,opening,turn FROM autonomy_games WHERE result='practice'")
+  assert.equal(ended?.turn, 3)
+  assert.equal(saves.get(ended?.opening.slot)?.turn, 1)
+  assert.equal(practice.total, 0)
+  assert.deepEqual(practice.byRole, {})
+  const { auditGame } = await import('../autonomy/audit.js')
+  const beforeAudit = submitted
+  const audit = await auditGame(ended!.id)
+  assert.equal(audit.checked, 2)
+  assert.equal(audit.changed, 0)
+  assert.equal(submitted, beforeAudit)
+  openings = 0
+  console.log(
+    'Practice: restored original turn budget, verified separate save, excluded from scoring and replayed offline',
+  )
   const summary = await run(config, 12)
+  const trial = await queryOne("SELECT id FROM autonomy_games WHERE role='candidate' AND result='won' LIMIT 1")
+  assert.ok(trial)
+  await assert.rejects(auditGame(trial.id), /不能使用评测数据/)
   assert.equal(summary.recoveries, 1)
   console.log('Resume: paired evaluation survived process loss in its second arm')
   assert.equal(summary.byRole.train.total, 4)
@@ -299,11 +322,37 @@ try {
   assert.notEqual(promoted.version, model.version)
   assert.deepEqual(promoted.weights, model.weights)
   console.log('Transfer: 6 fresh pairs, independent Deity version promoted')
+  const planning = settings({ ...config, difficulty: 'DIFFICULTY_EMPEROR', trainingAction: 'strategy' })
+  const strategyReport = await run(planning)
+  assert.equal(strategyReport.byRole.candidate?.wins, 6)
+  const planner = await stable(scopeFor(planning))
+  assert.deepEqual(planner.actions, ['strategy'])
+  const exported = await modelBundle(planner.version)
+  assert.ok(exported)
+  assert.equal(exported.examples.length, 4)
+  assert.ok(
+    exported.examples.every(
+      (e) => e.sample.action === 'strategy' && e.choices[0].args.order !== e.choices[1].args.order,
+    ),
+  )
+  assert.deepEqual(
+    fit(
+      exported.parentModel,
+      exported.examples.slice(0, 3).map((e) => e.sample),
+      planner.version,
+    ),
+    planner,
+  )
+  assert.equal(
+    (await queryOne("SELECT count(*)::int AS n FROM autonomy_decisions WHERE selected->>'code'='strategy'"))?.n,
+    0,
+  )
+  console.log('Strategy: paired 16-turn plan selection, native orders only, weights reproduced')
   const final = await run(settings({ ...config, mode: 'deity' }), 31)
   assert.equal(final.deity.passed, true)
   assert.equal(final.finished, 60)
   assert.equal(final.recoveries, 1)
-  assert.equal(openings, long ? 87 : 76) // 4 development maps, 12 paired maps and 60 independent acceptance maps
+  assert.equal(openings, long ? 97 : 86) // 8 development maps, 18 paired maps and 60 independent acceptance maps
   assert.equal(
     (await queryOne('SELECT count(*)::int AS n FROM autonomy_decisions WHERE receipt IS NOT NULL'))?.n,
     submitted,

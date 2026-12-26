@@ -1,3 +1,4 @@
+import { trackMove, type QueuedMove } from './tactics.js'
 import { context, reviewGame } from './review.js'
 import { randomUUID } from 'node:crypto'
 import { pool, queryOne } from '../db.js'
@@ -129,6 +130,8 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
   let turn = 0
   let session = ''
   let previousGoal = ''
+  let waitingTurn: { id: string; session: string; turn: number } | undefined
+  const pendingMoves = new Map<number, QueuedMove>()
   const wake = (phase: 'observing' | 'executing', detail: string, num: number) => {
     updateRuntime(id, { running: true, phase, turnNumber: num, phaseDetail: detail })
   }
@@ -143,7 +146,61 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
       process.send?.({ type: 'progress' })
     },
     capture: captureTrustedWorldState,
-    persist: (w) => persistObservation(w, id),
+    async late(receipt) {
+      const queued = !!receipt.evidence.queued
+      if (queued) {
+        const unit = Number(receipt.evidence.unit_id)
+        const [x, y] = receipt.evidence.target as number[]
+        pendingMoves.set(unit, { id: receipt.stepId, session, turn, unit, x, y })
+      }
+      await pool.query(`UPDATE autonomy_decisions SET receipt=receipt||$2::jsonb WHERE id=$1 AND game_id=$3`, [
+        receipt.stepId,
+        {
+          queued,
+          status: queued ? 'queued' : receipt.status,
+          summary: receipt.verificationSummary,
+          after: receipt.afterWorld?.observationId,
+          delayed: true,
+        },
+        id,
+      ])
+    },
+    async persist(w) {
+      await persistObservation(w, id)
+      if (waitingTurn && (waitingTurn.session !== w.session || w.turn > waitingTurn.turn || w.finished)) {
+        if (waitingTurn.session === w.session && w.turn > waitingTurn.turn) {
+          await pool.query(`UPDATE autonomy_decisions SET receipt=receipt||$2::jsonb WHERE id=$1 AND game_id=$3`, [
+            waitingTurn.id,
+            {
+              status: 'confirmed',
+              delayed: true,
+              resolvedTurn: w.turn,
+              after: w.observationId,
+              summary: `等待外交或对手结算后，已核实 T${waitingTurn.turn} → T${w.turn}`,
+            },
+            id,
+          ])
+        }
+        waitingTurn = undefined
+      }
+      for (const [unit, move] of pendingMoves) {
+        const result = trackMove(move, w)
+        if (result === 'queued') continue
+        const arrived = result === 'arrived'
+        await pool.query(`UPDATE autonomy_decisions SET receipt=receipt||$2::jsonb WHERE id=$1`, [
+          move.id,
+          {
+            status: arrived ? 'confirmed' : 'unverified',
+            resolvedTurn: w.turn,
+            after: w.observationId,
+            summary: arrived
+              ? `T${w.turn} 已核实排队移动抵达 (${move.x},${move.y})`
+              : '排队移动未核实抵达，保留为未定',
+          },
+        ])
+        pendingMoves.delete(unit)
+      }
+    },
     paused: cancelled,
     cancelled,
     report: (n, phase, msg) => wake(phase, msg, n),
@@ -178,7 +235,7 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
       await event(g.campaign, 'strategy', { turn: w.turn, goal, previous: m.goal }, id)
       return goal
     },
-    async act(s, choices, selected, m) {
+    async act(s, choices, selected, m, strategy) {
       const w = s.world
       if (w.turn !== turn || w.session !== session) {
         if (turn > 0)
@@ -215,7 +272,16 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
       await pool.query(
         `INSERT INTO autonomy_decisions(id,game_id,turn,observation_id,goal,choices,selected,context)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-        [key, id, turn, w.observationId, m.goal, JSON.stringify(alternatives), selected, context(w, m, selected)],
+        [
+          key,
+          id,
+          turn,
+          w.observationId,
+          m.goal,
+          JSON.stringify(alternatives),
+          selected,
+          { ...context(w, m, selected), strategy },
+        ],
       )
       if (cancelled()) throw new Error('已停止')
       const receipt = await executeVerifiedAction({
@@ -230,8 +296,25 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
         beforeGuard: (actual) => !cancelled() && signature(actual) === signature(w),
         plannedBaseline: extractPlannedBaseline(selected.code, selected.args, w),
       })
+      if (selected.code === 'end_turn') {
+        waitingTurn = receipt.status === 'waiting' ? { id: key, turn: w.turn, session: w.session } : undefined
+      }
+      const queued = selected.code === 'move_unit' && receipt.evidence.queued === true
+      if (queued) {
+        const unit = Number(selected.args.unit_id)
+        pendingMoves.set(unit, {
+          id: key,
+          unit,
+          session: w.session,
+          turn: w.turn,
+          x: Number(selected.args.x),
+          y: Number(selected.args.y),
+        })
+      }
       const summary = {
-        status: receipt.status,
+        queued,
+        initialStatus: receipt.status,
+        status: queued ? 'queued' : receipt.status,
         summary: receipt.verificationSummary,
         request: receipt.requestId,
         before: receipt.beforeWorld?.observationId,
@@ -271,7 +354,7 @@ export async function endGame(g: Scheduled, end: GameEnd) {
   const ok = end.result === 'lost' || end.result === 'won'
   const diagnosis = await reviewGame(g.id, end)
   const reason = end.result === 'won' ? '胜利' : end.reason
-  const status = ok ? 'settled' : 'unresolved'
+  const status = ok || end.result === 'practice' ? 'settled' : 'unresolved'
   await recordTurnSnapshot(g.id, 'auto', end.final, null, w.finished ? { status, result: reason } : undefined)
   await pool.query(`UPDATE match_turns SET status=$2,summary=$3 WHERE match_id=$1 AND turn_number=$4`, [
     g.id,
@@ -289,7 +372,7 @@ export async function endGame(g: Scheduled, end: GameEnd) {
     phase: ok ? 'finished' : 'paused',
     paused: !ok,
     phaseDetail: reason,
-    lastError: ok ? '' : reason,
+    lastError: ok || end.result === 'practice' ? '' : reason,
     turnNumber: w.turn,
   })
 }

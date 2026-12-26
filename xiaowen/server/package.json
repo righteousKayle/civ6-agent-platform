@@ -4,10 +4,11 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "tsx watch src/index.ts",
+    "dev": "tsx watch src/httpServer.ts",
     "build": "tsc",
-    "start": "node dist/supervisor.js",
+    "start": "node dist/index.js",
     "test": "node --import tsx --test src/eval/*.test.ts",
+    "audit:autonomy": "tsx src/scripts/auditAutonomy.ts",
     "seed": "tsx src/scripts/seed.ts",
     "fetch-wiki": "tsx src/scripts/fetchWiki.ts"
   },

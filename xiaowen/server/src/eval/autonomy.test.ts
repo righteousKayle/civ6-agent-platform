@@ -793,3 +793,302 @@ test('an unverified resource commitment prevents a second purchase against stale
   assert.equal(end.result, 'incomplete')
   assert.deepEqual(f.writes, ['purchase_item'])
 })
+
+test('a bounded practice stops before the first write on the next turn and cannot count as a win', async () => {
+  const f = fixture(snap({ turn: 2 }), snap({ turn: 3 }))
+  const end = await play(snap(), { ...f.config, stopBeforeTurn: 3 }, f.io)
+  assert.equal(end.result, 'practice')
+  assert.deepEqual(f.writes, ['end_turn', 'end_turn'])
+  assert.equal(settings({ mode: 'play', source: 'current', practiceTurns: 2 }).practiceTurns, 2)
+  assert.equal(settings({ mode: 'deity', practiceTurns: 2 }).practiceTurns, 0)
+  assert.throws(() => settings({ mode: 'play', source: 'current', practiceTurns: -1 }))
+})
+
+test('a delayed governor notification prevents unrelated unit orders until the point is visible', async () => {
+  const blocker = 'ENDTURN_BLOCKING_GOVERNOR_APPOINTMENT'
+  const waiting = snap({
+    blocker,
+    governors: { points_available: 0, appointed: [], available_to_appoint: [] },
+    readyUnit: 1,
+    units: { 1: { id: 1, x: 0, y: 1, type: 'UNIT_SETTLER', damage: 0, moves: 2, activity: -1 } },
+    unitMoveOptions: { 1: [{ x: 1, y: 1 }] },
+  })
+  const ready = snap({
+    blocker,
+    governors: { points_available: 1, appointed: [], available_to_appoint: ['GOVERNOR_THE_EDUCATOR'] },
+  })
+  const f = fixture(waiting, ready, finished())
+  assert.equal((await play(waiting, f.config, f.io)).result, 'won')
+  assert.deepEqual(f.writes, ['appoint_governor'])
+})
+test('a late unit move is observed passively and never redirected while outstanding', async () => {
+  const s = snap({
+    readyUnit: 1,
+    units: { 1: { id: 1, x: 0, y: 1, type: 'UNIT_WARRIOR', damage: 0, moves: 2, activity: -1 } },
+    unitMoveOptions: {
+      1: [
+        { x: 1, y: 1 },
+        { x: 2, y: 1 },
+      ],
+    },
+  })
+  const arrived = structuredClone(s)
+  arrived.world.units[1].x = 1
+  arrived.world.units[1].moves = 0
+  const f = fixture(s, s, arrived, finished())
+  let confirmed = false
+  const run = f.io.act
+  f.io.act = async (...args) => ({ ...(await run(...args)), status: 'unverified' })
+  f.io.late = async (receipt) => {
+    confirmed = receipt.status === 'confirmed' && receipt.evidence.reached_exact === true
+  }
+  await play(s, f.config, f.io)
+  assert.equal(confirmed, true)
+  assert.deepEqual(f.writes, ['move_unit'])
+})
+test('a queued command is not a successful movement label and only the requested destination clears it', async () => {
+  const { trackMove } = await import('../autonomy/tactics.js')
+  const w = snap({
+    units: { 1: { id: 1, x: 0, y: 1, type: 'UNIT_WARRIOR', damage: 0, moves: 1, activity: 1797587246 } },
+  }).world
+  const q = structuredClone(w)
+  q.units[1].activity = 1225574625
+  const move = { id: 'd', unit: 1, session: w.session, x: 1, y: 1, turn: w.turn }
+  const result = evaluateActionEvidence('move_unit', { unit_id: 1, x: 1, y: 1 }, w, q, true)
+  assert.equal(result.status, 'unverified')
+  assert.equal(result.evidence.queued, true)
+  assert.equal(trackMove(move, q), 'queued')
+  q.turn++
+  q.units[1].x = 1
+  assert.equal(trackMove(move, q), 'arrived')
+  q.session = 'changed'
+  assert.equal(trackMove(move, q), 'unknown')
+})
+test('a lone warrior patrols near home and two threatened cities receive distinct guards', () => {
+  const u = { id: 3, x: 5, y: 0, type: 'UNIT_WARRIOR', damage: 0, moves: 1, activity: -1 }
+  const w = snap({
+    units: { 3: u },
+    unitMoveOptions: {
+      3: [
+        { x: 4, y: 0 },
+        { x: 6, y: 0 },
+      ],
+    },
+  }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  assert.equal(
+    candidates(w, m, baseline).some((a) => a.args.x === 6),
+    false,
+  )
+  w.cities[2] = { ...w.cities[1], id: 2, x: 10 }
+  w.units[4] = { ...u, id: 4, x: 9 }
+  w.visibleHostiles = [
+    { x: 1, y: 0 },
+    { x: 11, y: 0 },
+  ]
+  updateStrategy(w, m, 'science')
+  assert.equal(m.posts?.[3], 1)
+  assert.equal(m.posts?.[4], 2)
+})
+
+test('Qin T24–T32: a settler founds on arrival even when the sample only shows the previous freshwater tile', () => {
+  for (const crossesTurn of [false, true]) {
+    const unit = { id: 262146, x: 34, y: 17, damage: 0, moves: 2, activity: 1797587246, type: 'UNIT_SETTLER' }
+    const makeSite = (x: number) => ({ unit_id: unit.id, x, y: 17, distance: 1, fresh_water: true, ring1_prod: 5 })
+    const w = snap({
+      turn: 24,
+      readyUnit: unit.id,
+      units: { [unit.id]: unit },
+      unitActions: { [unit.id]: ['skip_unit', 'found_city'] },
+      settlerSites: [makeSite(33)],
+      unitMoveOptions: { [unit.id]: [{ x: 33, y: 17 }] },
+    }).world
+    const m = initialMemory()
+    updateStrategy(w, m, 'growth')
+    assert.equal(candidates(w, m, baseline)[0].code, 'move_unit')
+    unit.x = 33
+    if (crossesTurn) w.turn++
+    w.settlerSites = [makeSite(34)]
+    w.unitMoveOptions = { [unit.id]: [{ x: 34, y: 17 }] }
+    updateStrategy(w, m, 'growth')
+    const actions = candidates(w, m, baseline)
+    assert.equal(actions[0].code, 'found_city')
+    assert.ok(!actions.some((a) => a.code === 'move_unit'))
+  }
+})
+
+test('T38 movement settlement accepts a late movement debit only from the commanded unit and tile', async () => {
+  const { movementSettled } = await import('../autonomy/game.js')
+  const before = snap({
+    units: { 1: { id: 1, x: 34, y: 13, moves: 1, damage: 0, type: 'UNIT_SLINGER', activity: 1225574625 } },
+  }).world
+  const after = structuredClone(before)
+  after.units[1].moves = 0
+  after.units[1].activity = 1797587246
+  const move = {
+    code: 'move_unit',
+    args: { unit_id: 1, x: 34, y: 13 },
+    prior: 0,
+    value: 0,
+    priority: 120,
+    task: '单位',
+    key: 'move',
+    x: {},
+  }
+  assert.ok(movementSettled(before, after, move))
+  after.units[1].x = 35
+  assert.ok(!movementSettled(before, after, move))
+  after.units[1].x = 34
+  after.cities[1].population = 6
+  assert.ok(!movementSettled(before, after, move))
+})
+
+test('strategies select distinct native actions, switch at eight turns and stop on invasion', async () => {
+  const { strategies, phaseAt } = await import('../autonomy/strategy.js')
+  const w = snap({ availableProduction: { 1: ['BUILDING_LIBRARY', 'BUILDING_WORKSHOP'] } }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  const orders = candidates(w, m, baseline)
+  const plans = strategies(w, m, orders, baseline)
+  assert.equal(plans.length, 2)
+  assert.equal(plans[0].order.args.item, 'BUILDING_LIBRARY')
+  assert.equal(plans[1].order.args.item, 'BUILDING_WORKSHOP')
+  const learned = { ...baseline, heads: { strategy: { industry: 1 } }, actions: ['strategy'] }
+  assert.equal(strategies(w, m, orders, learned)[0].order.args.item, 'BUILDING_WORKSHOP')
+  m.program = plans[1].program
+  m.programReview = 17
+  assert.equal(phaseAt(m, 8), 'industry')
+  assert.equal(phaseAt(m, 9), 'expansion')
+  assert.equal(phaseAt(m, 17), undefined)
+  assert.equal(candidates(w, m, baseline)[0].args.item, 'BUILDING_WORKSHOP')
+  w.visibleHostiles = [{ x: 1, y: 0 }]
+  updateStrategy(w, m, 'science')
+  assert.equal(m.program, undefined)
+  assert.equal(strategies(w, m, orders, learned).length, 0)
+})
+
+test('Qin T61: a dismissed notification cannot authorise a second dedication while the first is settling', async () => {
+  const choices = ['COMMEMORATION_CULTURAL', 'COMMEMORATION_INFRASTRUCTURE'].map((item) => ({ name: item, item }))
+  const initial = snap({
+    turn: 61,
+    canEnd: false,
+    blocker: 'ENDTURN_BLOCKING_COMMEMORATION_AVAILABLE',
+    dedications: { remaining: 1, choices, active: [] },
+  })
+  const cleared = snap({ turn: 61, dedications: initial.world.dedications })
+  const chosen = candidates(initial.world, initialMemory(), baseline)[0]
+  const settled = snap({
+    turn: 61,
+    dedications: { remaining: 0, choices: [], active: [String(chosen.args.item)] },
+  })
+  for (const resolved of [true, false]) {
+    const f = fixture(cleared, ...(resolved ? [settled, snap({ turn: 62 })] : []))
+    const run = f.io.act
+    f.io.act = async (...args) => ({ ...(await run(...args)), status: 'unverified', afterWorld: cleared.world })
+    let late = 0
+    f.io.late = async (receipt) => {
+      assert.equal(receipt.status, 'confirmed')
+      late++
+    }
+    const end = await play(initial, { ...f.config, stopBeforeTurn: 62 }, f.io)
+    assert.deepEqual(f.writes, ['choose_dedication'])
+    assert.equal(late, Number(resolved))
+    assert.equal(end.result, resolved ? 'practice' : 'incomplete')
+  }
+})
+
+test('review only flags a confirmed short round trip by the same unit and reports interruptions separately', () => {
+  const final = snap({ turn: 30 })
+  const selected = {
+    task: '移动',
+    code: 'move_unit',
+    args: { unit_id: 1, x: 1, y: 2 },
+    key: 'a',
+    priority: 1,
+    x: {},
+    prior: 0,
+    value: 0,
+  }
+  const rows = [1, 2, 1, 2].map((x, i) => ({
+    turn: 24 + i,
+    context: context(final.world, initialMemory(), selected),
+    choices: [],
+    selected: { ...selected, args: { ...selected.args, x } },
+    receipt: { status: 'confirmed', summary: '', queued: i === 0, delayed: i === 1 },
+  }))
+  const end = { result: 'intervened' as const, reason: '手动停止', final, recovered: 0 }
+  const review = analyze(rows, end)
+  assert.equal(review.loops, 1)
+  assert.equal(review.queuedArrivals, 1)
+  assert.equal(review.delayed, 1)
+  assert.deepEqual(
+    review.findings.map((f) => [f.kind, f.turn]),
+    [
+      ['interrupted', 30],
+      ['movement', 24],
+    ],
+  )
+  rows[2].selected.args.unit_id = 2
+  assert.equal(analyze(rows, end).loops, 0)
+  rows[2].selected.args.unit_id = 1
+  rows[2].receipt.status = 'queued'
+  assert.equal(analyze(rows, end).loops, 0)
+  rows[2].receipt.status = 'confirmed'
+  rows[3].turn = 35
+  assert.equal(analyze(rows, end).loops, 0)
+})
+
+test('economic and cultural symptoms guide exploration only from development losses', () => {
+  const final = snap({ turn: 60 })
+  const selected = candidates(final.world, initialMemory(), baseline)[0]
+  const rows = Array.from({ length: 40 }, (_, i) => ({
+    turn: i + 20,
+    selected,
+    choices: [selected],
+    context: { ...context(final.world, initialMemory(), selected), income: 1, production: 10 },
+    receipt: { status: 'confirmed', summary: '' },
+  }))
+  const end = { result: 'lost' as const, reason: '失败', recovered: 0, final }
+  assert.equal(analyze(rows, end).focus, 'industry')
+  assert.equal(analyze(rows, { ...end, reason: 'VICTORY_CULTURE' }).focus, 'culture')
+  for (const r of rows.slice(-6)) r.context.income = -1
+  assert.equal(analyze(rows, end).focus, 'gold')
+  assert.equal(analyze(rows, { ...end, result: 'practice' }).focus, 'open')
+  for (const axis of ['GOLD', 'INDUSTRY', 'CULTURE']) {
+    assert.equal(chooseFocus([axis]).focus, 'open')
+    assert.equal(chooseFocus([axis, axis]).focus, axis.toLowerCase())
+  }
+})
+
+test('a stop during end_turn reports the verified new turn and never acts there or adopts another session', async () => {
+  for (const session of ['s', 'changed']) {
+    const f = fixture()
+    const run = f.io.act
+    const advancedObservation = snap({ turn: 34, session })
+    f.io.cancelled = () => f.writes.length > 0
+    f.io.act = async (...args) => ({
+      ...(await run(...args)),
+      advancedObservation,
+      afterWorld: advancedObservation.world,
+    })
+    const end = await play(snap({ turn: 33 }), f.config, f.io)
+    assert.equal(end.result, 'intervened')
+    assert.equal(end.final.world.turn, session === 's' ? 34 : 33)
+    assert.deepEqual(f.writes, ['end_turn'])
+  }
+})
+
+test('a stop during the first observation of the new turn keeps that snapshot without another write', async () => {
+  const next = snap({ turn: 34 })
+  const f = fixture(next)
+  let stopped = false
+  f.io.persist = async (w) => {
+    stopped = w.turn === 34
+  }
+  f.io.cancelled = () => stopped
+  const end = await play(snap({ turn: 33 }), f.config, f.io)
+  assert.equal(end.result, 'intervened')
+  assert.equal(end.final, next)
+  assert.deepEqual(f.writes, ['end_turn'])
+})

@@ -3,7 +3,7 @@ import { modelIdentity } from '../learning/experimentProtocol.js'
 import type { Snapshot } from '../agent/turnController.js'
 import { objectives, trainable } from './policy.js'
 
-export const release = 'autonomy-2'
+export const release = 'autonomy-3'
 const modes = ['play', 'train', 'compare', 'cycle', 'deity'] as const
 const difficulties = ['SETTLER', 'CHIEFTAIN', 'WARLORD', 'PRINCE', 'KING', 'EMPEROR', 'IMMORTAL', 'DEITY'].map(
   (d) => 'DIFFICULTY_' + d,
@@ -31,6 +31,7 @@ export function settings(raw: Record<string, unknown>) {
     challenge,
     source,
     leader,
+    practiceTurns: source === 'current' ? count(raw.practiceTurns ?? 0, 0, 100, '练习回合数') : 0,
     games: mode === 'deity' ? 60 : games,
     pairs: count(raw.pairs ?? 8, 6, 100, '验证图数'),
     trainingAction:

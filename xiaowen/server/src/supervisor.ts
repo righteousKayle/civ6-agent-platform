@@ -2,7 +2,7 @@
 import { fork } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 
-const entry = fileURLToPath(new URL('./index.js', import.meta.url))
+const entry = fileURLToPath(new URL('./httpServer.js', import.meta.url))
 let shutdown = false
 let active = ''
 let failures = 0

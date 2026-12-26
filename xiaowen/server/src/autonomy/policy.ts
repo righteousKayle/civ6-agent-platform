@@ -1,5 +1,7 @@
+import { phaseAt, planBonus, type Program } from './strategy.js'
 import type { WorldState } from '../domain/world.js'
-import { unitAwaitingOrder } from '../domain/unitActivity.js'
+import { deploy, postRadius, combatPriority } from './tactics.js'
+import { unitAwaitingOrder, unitHasOngoingOrder } from '../domain/unitActivity.js'
 import { victorySummary } from '../domain/cityHealth.js'
 import {
   coordinate,
@@ -14,6 +16,7 @@ import {
 import { rankValue, type Model, type Vector } from './model.js'
 
 export const trainable = new Set([
+  'strategy',
   'set_production',
   'research',
   'move_unit',
@@ -37,6 +40,8 @@ export const trainable = new Set([
 export const objectives = ['science', 'culture', 'growth', 'defence', 'industry', 'victory'] as const
 export type Objective = (typeof objectives)[number]
 export interface Memory {
+  program?: Program
+  programReview?: number
   intel?: Intelligence
   plan?: Plan
   preferred?: Objective
@@ -48,6 +53,8 @@ export interface Memory {
   tried: string[]
   visited: string[]
   contacts?: Record<string, number>
+  tracks?: Record<string, string[]>
+  posts?: Record<string, number>
   escorts?: Record<string, number>
   tasks: Record<string, { x: number; y: number; expires: number; purpose: 'settle' | 'improve' }>
 }
@@ -74,23 +81,19 @@ export function updateStrategy(w: WorldState, m: Memory, preferred: Objective) {
     m.visited = [...new Set([...Object.values(w.units).map(tile), ...m.visited])].slice(0, 160)
     for (const [id, task] of Object.entries(m.tasks)) {
       const u = w.units[id]
-      if (!u || task.expires < w.turn || tile(u) === tile(task)) delete m.tasks[id]
+      if (!u || (task.expires < w.turn && tile(u) !== tile(task))) delete m.tasks[id]
     }
   }
-  // At most one escort per exposed settler. Keep the assignment until it becomes unsafe.
-  const escorts: Record<string, number> = {}
-  const guards = Object.values(w.units).filter(
-    (u) =>
-      u.damage < 45 && /WARRIOR|SWORD|SPEAR|ARCHER|SLINGER|PIKE|KNIGHT|INFANTRY|CROSSBOW|CAVALRY/.test(u.type),
-  )
-  for (const u of Object.values(w.units).filter((u) => u.type === 'UNIT_SETTLER')) {
-    const eligible = guards.filter((g) => !(g.id in escorts) && distance(w, u, g) <= 5)
-    const guard =
-      eligible.find((g) => m.escorts?.[g.id] === u.id) ??
-      eligible.sort((a, b) => distance(w, u, a) - distance(w, u, b) || a.id - b.id)[0]
-    if (guard) escorts[guard.id] = u.id
+  // Keep a short per-unit trail. A unit may cross several tiles in the same turn.
+  m.tracks ??= {}
+  for (const id of Object.keys(m.tracks)) if (!w.units[id]) delete m.tracks[id]
+  for (const u of Object.values(w.units)) {
+    const path = m.tracks[u.id] ?? []
+    if (path[0] !== tile(u)) m.tracks[u.id] = [tile(u), ...path.slice(0, 7)]
   }
-  m.escorts = escorts
+  const deployment = deploy(w, m)
+  m.escorts = deployment.escorts
+  m.posts = deployment.posts
   const changed = intelligence(w, m)
   m.preferred = preferred
   const cities = Object.values(w.cities)
@@ -101,6 +104,10 @@ export function updateStrategy(w: WorldState, m: Memory, preferred: Objective) {
   }
   m.review = w.turn + 5
   m.alarm = alarm
+  if (alarm) {
+    delete m.program
+    delete m.programReview
+  }
   const races = ['科技胜利', '文化胜利', '宗教胜利', '外交胜利', '征服胜利'].map((g) =>
     victorySummary(w.victoryProgress, w.player, g),
   )
@@ -204,6 +211,7 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       x = { ...fx, ...x }
       prior += (fx.strategy ?? 0) * 1.1 + (fx.threatDefence ?? 0) * 1.6 + (fx.enemyDamage ?? 0) * 2
     }
+    prior += planBonus(phaseAt(m, w.turn), code, x)
     list.push({ code, args, key, priority, task, prior, value: rankValue(model, prior, x, code), x })
   }
   const ranked = () =>
@@ -283,7 +291,19 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
   if (w.governors) {
     const promote = w.governors.points_available > 0 || block.includes('GOVERNOR')
     if (promote)
-      for (const item of w.governors.available_to_appoint) add(169, '任命总督', 'appoint_governor', { item })
+      for (const item of w.governors.available_to_appoint) {
+        // Some rulesets enumerate undiscovered societies alongside ordinary governors.
+        const priority =
+          m.alarm && item === 'GOVERNOR_THE_DEFENDER'
+            ? 5
+            : item === 'GOVERNOR_THE_EDUCATOR' && m.preferred === 'science'
+              ? 2
+              : item === 'GOVERNOR_THE_RESOURCE_MANAGER' && m.goal === 'growth'
+                ? 1.5
+                : 0
+        if (!/OWLS_OF_MINERVA|HERMETIC_ORDER|VOIDSINGERS|SANGUINE_PACT/.test(item))
+          add(169, '任命总督', 'appoint_governor', { item }, priority)
+      }
     for (const gov of w.governors.appointed) {
       if (promote)
         for (const promotion of gov.available_promotions)
@@ -293,6 +313,9 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
           if (!w.governors.appointed.some((g) => g.city_id === c.id))
             add(167, '派驻总督', 'assign_governor', { item: gov.governor_type, city_id: c.id }, c.population)
     }
+  }
+  if (block === 'ENDTURN_BLOCKING_GOVERNOR_APPOINTMENT') {
+    return ranked().filter((v) => v.code === 'appoint_governor' || v.code === 'promote_governor')
   }
   if (w.economy?.envoys_available)
     for (const cs of w.cityStates)
@@ -463,12 +486,14 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
     const ranged = a.action === 'ranged_attack' || a.action === 'city_ranged_attack' || a.action === 'air_attack'
     const unit = w.units[String(a.parameters.unit_id)]
     if (!ranged && (!unit || unit.damage > 35 || /SETTLER|BUILDER|SCOUT/.test(unit.type))) continue
+    const targetPriority = combatPriority(w, m, a.parameters, ranged)
+    if (targetPriority === null) continue
     add(
       ranged ? 164 : 140,
       '作战' + (a.parameters.unit_id ?? '城市' + a.parameters.city_id),
       a.action,
       a.parameters,
-      ranged ? 3 : 1,
+      targetPriority,
       {
         combat: 1,
         health: unit ? 1 - unit.damage / 100 : 1,
@@ -482,6 +507,7 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       ? [w.units[ready]]
       : Object.values(w.units).filter((u) => u.moves > 0 && unitAwaitingOrder(u.activity, u.autoExplore))
   for (const unit of units) {
+    if (!stacked && unitHasOngoingOrder(unit.activity, unit.autoExplore)) continue
     const id = unit.id
     const p = { unit_id: id }
     const actions = w.unitActions?.[id] ?? (id === ready ? w.readyUnitActions : [])
@@ -538,11 +564,22 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
               (+a.fresh_water * 4 + (a.ring1_prod ?? 0) - a.distance),
           )[0]
       : builder
-        ? builder.nearby_targets.filter(free).sort((a, b) => a.distance - b.distance)[0]
+        ? builder.nearby_targets
+            .filter(free)
+            .sort((a, b) => Number(!!b.resource) * 4 - Number(!!a.resource) * 4 + a.distance - b.distance)[0]
         : undefined
+    const trail = m.tracks?.[id] ?? []
+    const cycling = trail.length >= 4 && trail[0] === trail[2] && trail[1] === trail[3]
     const existing = m.tasks[id]
+    const arrived = existing && tile(unit) === tile(existing)
     const available = settler ? sites : builder?.nearby_targets
-    if (existing && (!free(existing) || (available?.length && !available.some((t) => tile(t) === tile(existing)))))
+    if (
+      existing &&
+      (!free(existing) ||
+        (arrived
+          ? !settler || (!actions.includes('found_city') && unit.moves > 0)
+          : available?.length && !available.some((t) => tile(t) === tile(existing))))
+    )
       delete m.tasks[id]
     const preferSite =
       destination &&
@@ -555,11 +592,14 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       settler &&
       actions.includes('found_city') &&
       (!cities.length ||
-        existing?.expires === w.turn ||
+        arrived ||
+        cycling ||
+        (existing && existing.expires <= w.turn) ||
         (!m.tasks[id] && !preferSite) ||
         (m.tasks[id] && tile(unit) === tile(m.tasks[id])))
     ) {
       add(165, task, 'found_city', p)
+      if (!stacked && list.some((c) => c.code === 'found_city' && c.args.unit_id === id)) continue
     }
     if (destination && !m.tasks[id])
       m.tasks[id] = {
@@ -570,14 +610,27 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       }
     const escort = m.escorts?.[id]
     const ward = escort != null ? w.units[escort] : undefined
+    const post = w.cities[String(m.posts?.[id])]
+    const radius = post ? postRadius(w, post) : Infinity
+    const returning = post && distance(w, unit, post) > radius
     const retreat = !civilian && unit.damage > 45 && cities.length > 0
     const goal = retreat
       ? cities.slice().sort((a, b) => distance(w, a, unit) - distance(w, b, unit))[0]
-      : m.alarm && !civilian
-        ? cities.find((c) => w.visibleHostiles.some((h) => distance(w, c, h) <= 4))
-        : (ward ?? m.tasks[id])
+      : returning
+        ? post
+        : post
+          ? undefined
+          : (ward ??
+            (m.alarm && !civilian
+              ? cities.find((c) => w.visibleHostiles.some((h) => distance(w, c, h) <= 4))
+              : m.tasks[id]))
     for (const pos of moves) {
       if (tile(pos) === tile(unit)) continue
+      if (!stacked && !retreat && !m.alarm && cycling && tile(pos) === trail[1]) continue
+      if (!stacked && post && !retreat && distance(w, pos, post) > Math.max(radius, distance(w, unit, post)))
+        continue
+      if (!stacked && builder && !goal && !retreat && !w.visibleHostiles.some((h) => distance(w, h, unit) <= 2))
+        continue
       const danger = +w.visibleHostiles.some((h) => distance(w, h, pos) <= 2)
       if ((civilian && (danger || !w.combatObserved)) || (retreat && danger && !stacked)) continue
       if (ward && !m.alarm && !stacked && distance(w, unit, ward) <= 1 && distance(w, pos, ward) > 1) continue
@@ -585,6 +638,17 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       if (civilian && reserved.has(tile(pos))) continue
       const advance = goal ? Math.sign(distance(w, unit, goal) - distance(w, pos, goal)) : 0
       const newTile = +!m.visited.includes(tile(pos))
+      const frontier =
+        !newTile || goal
+          ? 0
+          : 1 -
+            Math.min(
+              1,
+              m.visited.filter((key) => {
+                const [x, y] = key.split(':').map(Number)
+                return distance(w, { x, y }, pos) <= 2
+              }).length / 12,
+            )
       const args = { ...p, x: pos.x, y: pos.y }
       const unstack = stacked && Object.values(w.units).some((u) => u.id !== id && tile(u) === tile(unit))
       add(
@@ -592,7 +656,12 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
         task,
         'move_unit',
         args,
-        3 * advance + newTile - 2 * danger - caution * (civilian ? 3 : 0.5),
+        3 * advance +
+          newTile +
+          frontier * 0.65 -
+          2 * danger -
+          caution * (civilian ? 3 : 0.5) -
+          (tile(pos) === trail[1] && !retreat && !m.alarm ? 1.75 : 0),
         {
           danger,
           newTile,

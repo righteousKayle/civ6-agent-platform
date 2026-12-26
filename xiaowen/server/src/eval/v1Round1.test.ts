@@ -435,6 +435,7 @@ test('V1-R1 Scenario 3a: end_turn submitted without turn advance stays waiting a
 
   assert.equal(outcome.status, 'waiting')
   assert.equal(outcome.turnAdvancedTo, undefined)
+  assert.equal(outcome.advancedObservation, undefined)
   assert.equal(outcome.shouldHaltRemaining, true)
   assert.match(outcome.verificationSummary, /外交弹窗/)
 })
@@ -481,6 +482,7 @@ test('V1-R1 Scenario 3b: a late informational popup is cleared without submittin
 
   assert.equal(outcome.status, 'confirmed')
   assert.equal(outcome.turnAdvancedTo, 12)
+  assert.equal(outcome.advancedObservation?.world.turn, 12)
   assert.equal(outcome.shouldHaltRemaining, false)
   assert.deepEqual(requests, [
     { id: outcome.requestId, mode: 'submit' },

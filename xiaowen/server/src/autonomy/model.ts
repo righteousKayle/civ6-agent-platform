@@ -22,6 +22,17 @@ export const features = [
   'combat',
   'health',
   'enemyDamage',
+  'next_defence',
+  'next_expansion',
+  'next_industry',
+  'next_science',
+  'next_growth',
+  'next_culture',
+  'next_gold',
+  'wartimeDefence',
+  'incomePressure',
+  'housingPressure',
+  'lowProduction',
 ] as const
 export type Feature = (typeof features)[number]
 export type Vector = Partial<Record<Feature, number>>
@@ -115,7 +126,7 @@ function fitHead(parent: Vector, samples: Preference[]): Vector | null {
   return weights
 }
 
-export type Result = 'won' | 'lost' | 'incomplete' | 'intervened' | 'unverified'
+export type Result = 'practice' | 'won' | 'lost' | 'incomplete' | 'intervened' | 'unverified'
 export interface Performance {
   result: Result | 'horizon'
   turn: number
