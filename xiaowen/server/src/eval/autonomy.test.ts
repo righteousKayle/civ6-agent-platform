@@ -1644,3 +1644,52 @@ test('upgrade_unit confirms multi-tier replacement when gold dropped by upgrade 
   const rejected = evaluateActionEvidence('upgrade_unit', { unit_id: 917513 }, before, afterNoSpend, true)
   assert.equal(rejected.status, 'unverified')
 })
+
+test('T101: 2-ring friendly traffic jam peels back ring-2 neighbor when ring-1 neighbors have no moves', () => {
+  const units = {
+    1: { id: 1, type: 'UNIT_SPEARMAN', x: 13, y: 12, moves: 2, damage: 0, activity: -1 },
+    2: { id: 2, type: 'UNIT_SLINGER', x: 13, y: 12, moves: 0, damage: 0, activity: -1 },
+    3: { id: 3, type: 'UNIT_ARCHER', x: 13, y: 11, moves: 2, damage: 0, activity: -1 },
+    4: { id: 4, type: 'UNIT_ARCHER', x: 14, y: 13, moves: 2, damage: 0, activity: -1 },
+  }
+  const unitMoveOptions = {
+    1: [],
+    2: [],
+    3: [],
+    4: [{ x: 15, y: 14 }],
+  }
+  for (const blocker of ['ENDTURN_BLOCKING_UNITS', 'ENDTURN_BLOCKING_STACKED_UNITS']) {
+    const world = snap({
+      blocker,
+      readyUnit: blocker === 'ENDTURN_BLOCKING_UNITS' ? 1 : null,
+      units,
+      unitActions: { 1: [], 2: [], 3: [], 4: [] },
+      unitMoveOptions,
+    }).world
+    const cands = candidates(world, initialMemory(), baseline)
+    assert.equal(cands[0].code, 'move_unit')
+    assert.equal(cands[0].task, '疏通堆叠')
+    assert.deepEqual(cands[0].args, { unit_id: 4, x: 15, y: 14 })
+  }
+})
+
+test('wartime surplusTroops stops unit spam while keeping walls and infrastructure competitive', () => {
+  const units: WorldState['units'] = {}
+  for (let i = 1; i <= 8; i++) {
+    units[i] = { id: i, type: 'UNIT_SPEARMAN', x: 1 + (i % 3), y: 1, moves: 0, damage: 0, activity: -1 }
+  }
+  const world = snap({
+    units,
+    visibleHostiles: [{ x: 2, y: 2, owner: 63, type: 'UNIT_CROSSBOWMAN' }],
+    availableProduction: { 1: ['UNIT_SPEARMAN', 'BUILDING_WALLS', 'BUILDING_LIBRARY'] },
+  }).world
+  const m = initialMemory()
+  updateStrategy(world, m, 'science')
+  assert.equal(m.alarm, true)
+  const prod = candidates(world, m, baseline).filter((c) => c.code === 'set_production')
+  const spear = prod.find((c) => c.args.item === 'UNIT_SPEARMAN')!
+  const walls = prod.find((c) => c.args.item === 'BUILDING_WALLS')!
+  const library = prod.find((c) => c.args.item === 'BUILDING_LIBRARY')!
+  assert.ok(walls.prior > spear.prior)
+  assert.ok(library.prior > spear.prior)
+})

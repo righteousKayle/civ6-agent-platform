@@ -188,6 +188,11 @@ function production(w: WorldState, m: Memory, id: number, item: string, adjacent
     defence * defenceWeight
   if (expansion) prior += needSettler ? (w.turn < 120 ? 5 : 2) : -6
   if (repeatableProject) prior -= 2.5
+  if (defence && item.startsWith('UNIT_') && surplusTroops) prior -= m.alarm ? 6 : 4
+  const localTroops = units.filter(
+    (u) => !/BUILDER|SETTLER|TRADER|GREAT_|SCOUT/.test(u.type) && distance(w, u, city) <= 1,
+  ).length
+  if (defence && item.startsWith('UNIT_') && localTroops >= 4) prior -= 4
   const gpt = w.economy?.gold_per_turn ?? 0
   if (gold && gpt < 2) prior += gpt < 0 ? 3.5 : 2
   if (!m.alarm && gpt < 0 && defence && item.startsWith('UNIT_')) prior -= 3
@@ -733,26 +738,52 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
         )
       }
   }
-  if (stacked) return ranked().filter((v) => v.code === 'move_unit' && v.priority === 166)
-  // If the ready unit is trapped on a stacked tile and surrounded by friendly units, ask a ring-1 neighbor to step aside.
-  if (list.length === 0 && ready != null && w.units[ready]) {
-    const trapped = w.units[ready]
-    for (const neighbor of Object.values(w.units)) {
-      if (neighbor.id === trapped.id || neighbor.moves <= 0 || distance(w, neighbor, trapped) !== 1) continue
-      for (const pos of w.unitMoveOptions?.[neighbor.id] ?? []) {
-        if (tile(pos) === tile(neighbor) || tile(pos) === tile(trapped)) continue
-        const danger = +w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, pos) <= 2)
-        add(
-          166,
-          '疏通堆叠',
-          'move_unit',
-          { unit_id: neighbor.id, x: pos.x, y: pos.y },
-          distance(w, pos, trapped) - 2 * danger,
-          { danger, distance: distance(w, pos, trapped) },
+  if (stacked) {
+    const direct = ranked().filter((v) => v.code === 'move_unit' && v.priority === 166)
+    if (direct.length > 0) return direct
+  }
+  // If a ready/stacked unit is trapped by surrounding friendly units, peel back ring 1..3 neighbors.
+  const trapped =
+    (ready != null && w.units[ready]) ||
+    (stacked
+      ? Object.values(w.units).find((u) =>
+          Object.values(w.units).some((o) => o.id !== u.id && tile(o) === tile(u)),
         )
+      : undefined)
+  if ((list.length === 0 || stacked) && trapped) {
+    const peel: Choice[] = []
+    for (const ring of [1, 2, 3]) {
+      for (const neighbor of Object.values(w.units)) {
+        if (neighbor.id === trapped.id || neighbor.moves <= 0 || distance(w, neighbor, trapped) !== ring)
+          continue
+        for (const pos of w.unitMoveOptions?.[neighbor.id] ?? []) {
+          if (tile(pos) === tile(neighbor) || tile(pos) === tile(trapped)) continue
+          if (w.visibleHostiles.some((h) => tile(h) === tile(pos))) continue
+          const args = { unit_id: neighbor.id, x: pos.x, y: pos.y }
+          const key = JSON.stringify(['move_unit', args])
+          if (m.tried.includes(key) || peel.some((a) => a.key === key)) continue
+          const danger = +w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, pos) <= 2)
+          const x: Vector = { danger, distance: distance(w, pos, trapped) }
+          const prior = distance(w, pos, trapped) - ring - 2 * danger
+          peel.push({
+            code: 'move_unit',
+            args,
+            key,
+            priority: 166,
+            task: '疏通堆叠',
+            prior,
+            value: rankValue(model, prior, x, 'move_unit'),
+            x,
+          })
+        }
       }
+      if (peel.length > 0)
+        return peel.sort(
+          (a, b) =>
+            b.priority - a.priority || a.task.localeCompare(b.task) || b.value - a.value || a.key.localeCompare(b.key),
+        )
     }
-    if (list.length > 0) return ranked()
+    if (stacked) return []
   }
   if (
     w.canEnd &&
