@@ -223,7 +223,16 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
         stepId: `exit-${d.id}-${d.serial}-${w.turn}-${id}`,
         actionCode: 'respond_to_dialogue',
         parameters: { dialogue_id: d.id, statement_serial: d.serial, choice: 'EXIT' },
-        beforeGuard: (actual) => !cancelled() && signature(actual) === signature(w),
+        beforeGuard: (actual) =>
+          !cancelled() &&
+          actual.session === w.session &&
+          actual.turn === w.turn &&
+          actual.player === w.player &&
+          !actual.finished &&
+          actual.dialogue?.id === d.id &&
+          actual.dialogue?.serial === d.serial &&
+          actual.dialogue?.choices.length === 1 &&
+          actual.dialogue.choices[0] === 'EXIT',
         expectedSession: w.session,
         expectedTurn: w.turn,
         host: w.host,

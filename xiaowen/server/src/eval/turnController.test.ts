@@ -195,3 +195,36 @@ test('observeTurn invokes settle periodically during locked opponent waits only'
   }
   assert.deepEqual(skipped, [])
 })
+
+test('blocked stale EXIT dismissal re-observes and dismisses replacement dialogue cleanly', async () => {
+  const run = replay(
+    snapshot({ active: false, dialogue: exit }),
+    snapshot({ active: false, dialogue: { ...exit, serial: 11 } }),
+    snapshot({ turn: 41 }),
+  )
+  run.io.dismissExit = async (_, dialogue) => {
+    run.exits.push(dialogue.serial)
+    return dialogue.serial === 10
+      ? { status: 'blocked', verificationSummary: 'changed' }
+      : { status: 'confirmed', verificationSummary: 'ok' }
+  }
+  const result = await observeTurn(input, run.io)
+  assert.equal(result.kind, 'ready')
+  assert.equal(result.snapshot.world.turn, 41)
+  assert.deepEqual(run.exits, [10, 11])
+
+  // Persistent blocked beyond MAX_REFRESHES still pauses.
+  const stuck = replay(
+    snapshot({ active: false, dialogue: exit }),
+    snapshot({ active: false, dialogue: { ...exit, serial: 11 } }),
+    snapshot({ active: false, dialogue: { ...exit, serial: 12 } }),
+  )
+  stuck.io.dismissExit = async (_, dialogue) => {
+    stuck.exits.push(dialogue.serial)
+    return { status: 'blocked', verificationSummary: 'still changed' }
+  }
+  const paused = await observeTurn(input, stuck.io)
+  assert.equal(paused.kind, 'paused')
+  assert.equal(paused.reason, 'dialogue')
+  assert.deepEqual(stuck.exits, [10, 11, 12])
+})

@@ -99,6 +99,10 @@ export async function observeTurn(input: TurnInput, io: TurnIO): Promise<TurnRes
         if (!sameGame(world, terminal.world)) return pause('session', '外交操作期间实机对局已切换。')
         return { kind: 'ready', snapshot: terminal }
       }
+      if (result.status === 'blocked' && refreshes++ < MAX_REFRESHES) {
+        waitMs = 350
+        continue
+      }
       if (result.status !== 'confirmed') return pause('dialogue', result.verificationSummary)
       dismissed.add(key)
       waitMs = 0
