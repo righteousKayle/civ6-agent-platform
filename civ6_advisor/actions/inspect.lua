@@ -2518,7 +2518,7 @@ local function inspect()
     pcall(function()
         local wc = Game and Game.GetWorldCongress and Game.GetWorldCongress() or nil
         if not wc then return end
-        local isVoting = (blocking == "ENDTURN_BLOCKING_WORLD_CONGRESS")
+        local isVoting = blocking == "ENDTURN_BLOCKING_WORLD_CONGRESS" or blocking == "ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION"
         if Game.GetCurrentTurnSegment and DB and DB.MakeHash then
             local segment = Game.GetCurrentTurnSegment()
             isVoting = isVoting or segment == DB.MakeHash("TURNSEG_WORLDCONGRESS_1")

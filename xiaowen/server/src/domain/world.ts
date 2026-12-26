@@ -35,6 +35,7 @@ export interface WorldCity extends CityTelemetry {
   turnsLeft: number
   food: number
   productionYield: number
+  productionObserved?: boolean
   science: number
   gold: number
   defense: number
@@ -69,6 +70,7 @@ export interface WorldState {
   availableProduction: Record<string, string[]>
   productionOptions?: LiveInspectResult["production_options"]
   researchDetails?: LiveInspectResult["research_details"]
+  techPrerequisites?: LiveInspectResult["tech_prerequisites"]
   strategicContext?: LiveInspectResult["strategic_context"]
   settlerSites?: LiveInspectResult["settler_sites"]
   revealedMapResources?: LiveInspectResult['revealed_map_resources']
@@ -270,6 +272,7 @@ export function buildWorldStateFromBridge(
       productionHash: Number(c.production_hash ?? 0),
       turnsLeft: Number(c.turns_left ?? 0),
       food: Number(rawC.food ?? 0),
+      productionObserved: Number.isFinite(rawC.production) || Number.isFinite(c.production_yield),
       productionYield: typeof rawC.production === 'number' ? rawC.production : Number(c.production_yield ?? 0),
       science: Number(rawC.science ?? 0),
       gold: Number(rawC.gold ?? 0),
@@ -318,6 +321,7 @@ export function buildWorldStateFromBridge(
     purchaseOptions: inspect.purchase_options,
     productionOptions:inspect.production_options,
     researchDetails:inspect.research_details,
+    techPrerequisites: inspect.tech_prerequisites,
     strategicContext:inspect.strategic_context,
     settlerSites:inspect.settler_sites,
     revealedMapResources: Array.isArray(inspect.revealed_map_resources) ? [...inspect.revealed_map_resources] : [],
@@ -495,6 +499,7 @@ export function restoreInspect(w: WorldState): LiveInspectResult {
     purchase_options: w.purchaseOptions,
     production_options:w.productionOptions,
     research_details:w.researchDetails,
+    tech_prerequisites: w.techPrerequisites,
     strategic_context:w.strategicContext,
     settler_sites:w.settlerSites,
     revealed_map_resources: w.revealedMapResources,

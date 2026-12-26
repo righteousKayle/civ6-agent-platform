@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx watch src/index.ts",
     "build": "tsc",
-    "start": "node dist/index.js",
+    "start": "node dist/supervisor.js",
     "test": "node --import tsx --test src/eval/*.test.ts",
     "seed": "tsx src/scripts/seed.ts",
     "fetch-wiki": "tsx src/scripts/fetchWiki.ts"

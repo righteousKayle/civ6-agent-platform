@@ -44,3 +44,19 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn("CityDestroyDirectives.KEEP", script)
         self.assertNotIn("CityDestroyDirectives.RAZE", script)
         self.assertIn("GetFirstEndTurnBlocking", script)
+
+    def test_required_choices_are_bound_to_current_blocker(self):
+        action = ACTIONS["resolve_mandatory"]
+        for kind, token in (
+            ("CONSIDER_DISLOYAL_CITY", "GetNextRebelledCity"),
+            ("WORLD_CONGRESS_LOOK", "WORLD_CONGRESS_LOOKED_AT_AVAILABLE"),
+            ("EMERGENCY_NEEDS_ATTENTION", "REJECT_EMERGENCY"),
+        ):
+            args = {"blocker": "ENDTURN_BLOCKING_" + kind}
+            validate(action, args)
+            script = game_script(action, args, {"turn": 2, "player": 0, "control_token": "test"}, "test", True)
+            self.assertIn("GetFirstEndTurnBlocking(me) ~= blocker", script)
+            self.assertIn(token, script)
+            self.assertNotIn("ACCEPT_EMERGENCY", script)
+        with self.assertRaises(ValueError):
+            validate(action, {"blocker": "ENDTURN_BLOCKING_UNKNOWN"})

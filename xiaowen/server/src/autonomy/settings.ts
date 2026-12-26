@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { modelIdentity } from '../learning/experimentProtocol.js'
 import type { Snapshot } from '../agent/turnController.js'
-import { objectives } from './policy.js'
+import { objectives, trainable } from './policy.js'
 
-export const release = 'autonomy-1'
+export const release = 'autonomy-2'
 const modes = ['play', 'train', 'compare', 'cycle', 'deity'] as const
 const difficulties = ['SETTLER', 'CHIEFTAIN', 'WARLORD', 'PRINCE', 'KING', 'EMPEROR', 'IMMORTAL', 'DEITY'].map(
   (d) => 'DIFFICULTY_' + d,
@@ -33,6 +33,8 @@ export function settings(raw: Record<string, unknown>) {
     leader,
     games: mode === 'deity' ? 60 : games,
     pairs: count(raw.pairs ?? 8, 6, 100, '验证图数'),
+    trainingAction:
+      mode === 'cycle' || mode === 'train' ? oneOf(raw.trainingAction ?? '', ['', ...trainable], '采集动作') : '',
     training: count(raw.training ?? 8, 4, 100, '训练图数'),
     rounds: mode === 'cycle' ? count(raw.rounds ?? 1, 1, 10, '迭代次数') : 1,
     difficulty:
@@ -54,6 +56,7 @@ export function settings(raw: Record<string, unknown>) {
     ),
     goal: oneOf(raw.goal ?? 'science', objectives, '战略方向'),
     useAdvisor: raw.useAdvisor === true,
+    scienceScreen: raw.scienceScreen === true,
     minutes: count(raw.minutes ?? 720, 1, 4320, '每局分钟数'),
     saveEvery: count(raw.saveEvery ?? 20, 0, 200, '存档间隔'),
     maxRecoveries: count(raw.maxRecoveries ?? 2, 0, 5, '恢复次数'),

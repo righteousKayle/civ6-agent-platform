@@ -1,3 +1,4 @@
+import { context, reviewGame } from './review.js'
 import { randomUUID } from 'node:crypto'
 import { pool, queryOne } from '../db.js'
 import { broadcastMatchEvent, recordTurnSnapshot, updateRuntime } from '../agentGraph.js'
@@ -18,6 +19,7 @@ export interface Scheduled {
   round: number
   seed: number
   role: 'train' | 'alternative' | 'control' | 'candidate' | 'play' | 'deity'
+  stage?: 'noise' | 'screen' | 'full'
   version: string
 }
 
@@ -131,6 +133,15 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
     updateRuntime(id, { running: true, phase, turnNumber: num, phaseDetail: detail })
   }
   return {
+    async boundary(value) {
+      const result = await pool.query(
+        `UPDATE autonomy_games g SET continuation=$2,recovered=COALESCE($3,recovered)
+        FROM autonomy_campaigns c WHERE g.id=$1 AND g.result='running' AND c.id=g.campaign AND c.state='running'`,
+        [id, value, value?.recovered ?? null],
+      )
+      if (!result.rowCount) throw new Error('对局已停止，拒绝提交')
+      process.send?.({ type: 'progress' })
+    },
     capture: captureTrustedWorldState,
     persist: (w) => persistObservation(w, id),
     paused: cancelled,
@@ -150,7 +161,12 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
       }),
     async save(point, kind) {
       await adapter.save(point)
-      if (kind !== 'branch') await pool.query('UPDATE autonomy_games SET checkpoint=$2 WHERE id=$1', [id, point])
+      if (kind !== 'branch')
+        await pool.query(
+          `UPDATE autonomy_games SET checkpoint=$2,
+        opening=CASE WHEN $3='opening' THEN $2 ELSE opening END WHERE id=$1`,
+          [id, point, kind],
+        )
       await event(g.campaign, 'save', { kind, point }, id)
     },
     async recover(point) {
@@ -180,7 +196,16 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
         await event(
           g.campaign,
           'plan',
-          { turn, goal: m.goal, alarm: m.alarm, rival: m.rival, review: m.review, tasks: m.tasks },
+          {
+            turn,
+            goal: m.goal,
+            alarm: m.alarm,
+            rival: m.rival,
+            review: m.review,
+            tasks: m.tasks,
+            plan: m.plan,
+            intel: m.intel,
+          },
           id,
         )
         previousGoal = m.goal
@@ -188,9 +213,9 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
       const key = randomUUID()
       const alternatives = choices.filter((a) => a.task === selected.task && a.priority === selected.priority)
       await pool.query(
-        `INSERT INTO autonomy_decisions(id,game_id,turn,observation_id,goal,choices,selected)
-        VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-        [key, id, turn, w.observationId, m.goal, JSON.stringify(alternatives), selected],
+        `INSERT INTO autonomy_decisions(id,game_id,turn,observation_id,goal,choices,selected,context)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+        [key, id, turn, w.observationId, m.goal, JSON.stringify(alternatives), selected, context(w, m, selected)],
       )
       if (cancelled()) throw new Error('已停止')
       const receipt = await executeVerifiedAction({
@@ -244,6 +269,7 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
 export async function endGame(g: Scheduled, end: GameEnd) {
   const w = end.final.world
   const ok = end.result === 'lost' || end.result === 'won'
+  const diagnosis = await reviewGame(g.id, end)
   const reason = end.result === 'won' ? '胜利' : end.reason
   const status = ok ? 'settled' : 'unresolved'
   await recordTurnSnapshot(g.id, 'auto', end.final, null, w.finished ? { status, result: reason } : undefined)
@@ -254,9 +280,9 @@ export async function endGame(g: Scheduled, end: GameEnd) {
     w.turn,
   ])
   await pool.query(
-    `UPDATE autonomy_games SET result=$2,turn=$3,reason=$4,recovered=$5,ending=$6,metrics=$7,ended_at=now()
+    `UPDATE autonomy_games SET continuation=NULL,result=$2,turn=$3,reason=$4,recovered=$5,ending=$6,metrics=$7,diagnosis=$8,ended_at=now()
     WHERE id=$1`,
-    [g.id, end.result, w.turn, reason, end.recovered, w.terminal ?? null, performanceAt(w, end.result)],
+    [g.id, end.result, w.turn, reason, end.recovered, w.terminal ?? null, performanceAt(w, end.result), diagnosis],
   )
   updateRuntime(g.id, {
     running: false,

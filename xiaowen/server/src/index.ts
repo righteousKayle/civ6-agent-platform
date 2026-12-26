@@ -61,8 +61,12 @@ function tryServeStatic(reqPath: string, res: http.ServerResponse): boolean {
 }
 
 async function main(): Promise<void> {
+  if (process.send) {
+    process.once('disconnect', () => process.exit(1))
+    setInterval(() => process.send?.({ type: 'heartbeat' }), 5000).unref()
+  }
   await ensureSchema()
-  await recoverCampaigns()
+  await recoverCampaigns(process.env.XIAOWEN_RESUME_JOB)
   await ensureCoreMacroStrategies()
   await getAgentGraph()
   startAutonomousIdleSweeper()

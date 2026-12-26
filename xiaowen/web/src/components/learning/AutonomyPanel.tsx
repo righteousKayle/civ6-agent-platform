@@ -37,7 +37,30 @@ const labels: Record<string, string> = {
   archived: '历史版本',
   rolled_back: '已回滚',
 }
+const trainingActions: Record<string, string> = {
+  '': '自动选择',
+  set_production: '城市生产',
+  research: '科技',
+  move_unit: '单位移动',
+  civic: '市政',
+  set_policy_slot: '政策卡',
+  change_government: '政体',
+  appoint_governor: '任命总督',
+  promote_governor: '晋升总督',
+  assign_governor: '派驻总督',
+  send_envoy: '城邦使者',
+  choose_pantheon: '万神殿',
+  choose_dedication: '时代奉献',
+  build_improvement: '改良设施',
+  promote_unit: '单位晋升',
+  trade_route: '商路',
+  ranged_attack: '远程攻击',
+  melee_attack: '近战',
+  city_ranged_attack: '城市远程攻击',
+  air_attack: '空袭',
+}
 const initial = {
+  trainingAction: '',
   mode: 'play' as keyof typeof modes,
   source: 'new',
   challenge: '',
@@ -48,6 +71,7 @@ const initial = {
   map: 'Continents.lua',
   goal: 'science',
   useAdvisor: false,
+  scienceScreen: false,
   games: 1,
   training: 8,
   pairs: 8,
@@ -59,10 +83,12 @@ const initial = {
 type Config = typeof initial
 type Stats = { finished: number; wins: number; total: number }
 type Dashboard = {
+  release: string
+  coverage: { action: string; maps: number; terminal: number }[]
   active: string | null
   recent: {
     id: string
-    config: Config
+    config: Config & { release?: string }
     state: string
     detail: string
     created_at: string
@@ -81,14 +107,24 @@ type Dashboard = {
     version: string
     recovered: number
     reason: string
+    stage: 'noise' | 'screen' | 'full'
+    diagnosis?: {
+      confirmed: number
+      decisions: number
+      focus: string
+      firstLoss?: number
+      findings: { turn: number; kind: string; detail: string }[]
+      window?: { science: number; production: number; rate: number; pop: number }
+    }
     saved_turn?: number
   }[]
   models: {
     id: string
     parent: string
     state: string
-    config: Config
-    model: { maps: number }
+    config: Config & { release?: string }
+    model: { maps: number; actions?: string[] }
+    checks?: { checked: number; changed: number; passed: boolean; failures: string[] }
     changed?: number
     before: number
     after: number
@@ -101,6 +137,7 @@ type Dashboard = {
       alpha: number
       passed: boolean
       interrupted?: boolean
+      screen?: { passed: boolean; reason: string; science?: number; threshold?: number; wins?: number }
     }
   }[]
   events: { kind: string; data: Record<string, unknown> }[]
@@ -109,6 +146,14 @@ type Action = {
   goal: string
   turn: number
   selected: { code: string; task: string; args: Record<string, unknown> }
+  context?: {
+    threat: boolean
+    stage: string
+    reserve: number
+    leadCity?: number
+    target?: string
+    unknown: string[]
+  }
   receipt?: { summary: string }
   choices: { code: string; value: number; args: Record<string, unknown> }[]
 }
@@ -257,14 +302,26 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
   const current = data?.recent.find((c) => c.id === selected) ?? data?.recent[0]
   const rows = data?.games ?? []
   const practice = current?.config.source === 'current'
-  const focus = String(data?.events.find((e) => e.kind === 'focus')?.data.focus ?? '')
+  const selection = data?.events.find((e) => e.kind === 'focus')?.data
+  const focus = String(selection?.focus ?? '')
+  const recentPairs = data?.events.filter((e) => e.kind === 'pair') ?? []
   const focusLabels: Record<string, string> = {
     defence: '防守',
     expansion: '扩城',
     science: '科技',
     open: '探索不同决策',
   }
-  const full = practice ? [] : rows.filter((g) => g.role !== 'alternative')
+  const full = practice
+    ? []
+    : rows.filter((g) => g.role !== 'alternative' && g.stage === 'full' && g.result !== 'skipped')
+  const diagnosis = rows.find((g) => g.id === log?.id)?.diagnosis
+  const stages: Record<string, string> = {
+    emergency: '应急防守',
+    settle: '开局扩张',
+    develop: '发展',
+    race: '胜利冲刺',
+  }
+  const extra = cfg.scienceScreen ? 11 : 0
   const wins = full.filter((g) => g.result === 'won').length
   const complete = wins + full.filter((g) => g.result === 'lost').length
   const total = full.length
@@ -280,8 +337,8 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
         : cfg.mode === 'train'
           ? cfg.training * 2
           : cfg.mode === 'compare'
-            ? 2 * cfg.pairs
-            : 2 * (cfg.training + cfg.pairs) * cfg.rounds
+            ? 2 * (cfg.pairs + extra)
+            : 2 * (cfg.training + cfg.pairs + extra) * cfg.rounds
 
   return (
     <div className="grid min-h-0 flex-1 items-start gap-4 overflow-auto pb-3 xl:grid-cols-[320px_minmax(0,1fr)]">
@@ -300,7 +357,7 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
               '': '本配置最新候选',
               ...Object.fromEntries(
                 (data?.models ?? [])
-                  .filter((v) => ['stable', 'candidate'].includes(v.state))
+                  .filter((v) => v.config.release === data?.release && ['stable', 'candidate'].includes(v.state))
                   .map((v) => [
                     v.id,
                     v.id.slice(0, 12) +
@@ -359,8 +416,19 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
             victory: '冲刺胜利',
           })}
           {cfg.mode === 'play' && fresh && number('games', '新图数量', 1, 100)}
+          {['train', 'cycle'].includes(cfg.mode) && choice('trainingAction', '采集动作', trainingActions)}
           {['train', 'cycle'].includes(cfg.mode) && number('training', '分支训练图', 4, 100)}
           {['compare', 'cycle'].includes(cfg.mode) && number('pairs', '独立验证图', 6, 100)}
+          {['compare', 'cycle'].includes(cfg.mode) && (
+            <label className="col-span-2 flex items-center gap-2 text-xs text-muted">
+              <input
+                type="checkbox"
+                checked={cfg.scienceScreen}
+                onChange={(e) => set({ ...cfg, scienceScreen: e.target.checked })}
+              />
+              先做 T80 科技专项 · 3 张重复基线和 8 张对照图，每轮额外 22 局，均打到终局
+            </label>
+          )}
           {cfg.mode === 'cycle' && number('rounds', '迭代轮数', 1, 10)}
           {number('minutes', '单局上限（分钟）', 1, 4320)}
           {number('saveEvery', '存档间隔（0 关闭）', 0, 200)}
@@ -380,6 +448,19 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
             : '基础策略将直接操作已加载的单人游戏。练习局不参与训练和整局统计。'}
           {cfg.mode === 'deity' ? ' 固定版本，每批 20 张新图至少赢 16 局，全部自主完成。' : ''}
         </p>
+        {!active && (
+          <>
+            <button
+              type="button"
+              disabled={busy}
+              className="mt-3 w-full rounded-lg border border-line py-2 text-xs text-muted hover:text-text"
+              onClick={() => void probe()}
+            >
+              只读预检当前局 · 不执行
+            </button>
+            {preview && <p className="mt-2 break-all text-xs text-muted">{preview}</p>}
+          </>
+        )}
         {active ? (
           <button
             type="button"
@@ -431,7 +512,15 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
           <p className="mt-2 break-words text-xs text-muted">
             {current?.detail || '从一局开始，先验证无人操作能否走到真实胜负。'}
           </p>
-          {focusLabels[focus] && <p className="mt-2 text-xs text-lime">本轮采集重点 · {focusLabels[focus]}</p>}
+          {focusLabels[focus] && (
+            <p className="mt-2 text-xs text-lime">
+              本轮采集重点 · {focusLabels[focus]}
+              {selection?.targetAction
+                ? ` · ${trainingActions[String(selection.targetAction)] ?? String(selection.targetAction)}`
+                : ''}
+              {selection?.targetTurn ? ` · T${String(selection.targetTurn)} 附近` : ''}
+            </p>
+          )}
           {current && (
             <a
               className="mt-2 inline-block text-xs text-muted underline"
@@ -480,7 +569,13 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
                 onClick={() => void view(g.id)}
               >
                 <span className="w-9 font-mono text-muted">#{g.seq}</span>
-                <span>{roles[g.role]}</span>
+                <span>
+                  {g.stage === 'noise'
+                    ? '重复基线'
+                    : g.stage === 'screen'
+                      ? '专项 · ' + roles[g.role]
+                      : roles[g.role]}
+                </span>
                 <span className="font-mono">T{g.turn}</span>
                 <span className={g.result === 'won' ? 'text-lime' : 'text-muted'}>{labels[g.result]}</span>
                 <span className="max-w-52 truncate text-muted" title={g.reason}>
@@ -494,13 +589,39 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
           {log && (
             <div className="mt-2 max-h-64 overflow-auto rounded-lg bg-ink p-3 text-xs">
               <p className="mb-2 text-muted">第 {rows.find((g) => g.id === log.id)?.seq} 局 · 最近 256 项决策</p>
+              {diagnosis && (
+                <div className="mb-3 space-y-1 text-muted">
+                  <p>
+                    核实 {diagnosis.confirmed} / {diagnosis.decisions} 项操作{' '}
+                    {diagnosis.firstLoss ? ' · 首次失城 T' + diagnosis.firstLoss : ''}
+                  </p>
+                  {diagnosis.window && (
+                    <p>
+                      T1–80 科研累计 {diagnosis.window.science.toFixed(1)} · 产能累计{' '}
+                      {diagnosis.window.production.toFixed(1)} · 人口 {diagnosis.window.pop}
+                    </p>
+                  )}
+                  {diagnosis.findings.map((v, i) => (
+                    <p key={i} className="break-words text-amber">
+                      T{v.turn} · {v.detail}
+                    </p>
+                  ))}
+                </div>
+              )}
               {!log.actions.length && '暂无执行记录'}
               {log.actions.map((a, i) => (
                 <details key={i} className="border-t border-line py-2">
                   <summary className="cursor-pointer">
                     T{a.turn} · {a.selected.task} · {a.receipt?.summary || '待核验'}
                   </summary>
-                  <p className="my-1 font-mono text-lime">
+                  {a.context && (
+                    <p className="my-1 text-muted">
+                      {stages[a.context.stage] ?? a.goal} · 预留 {a.context.reserve} 金币
+                      {a.context.target ? ' · 建设目标 ' + a.context.target : ''}
+                      {a.context.unknown.length ? ' · 缺少情报 ' + a.context.unknown.join(' / ') : ''}
+                    </p>
+                  )}
+                  <p className="my-1 break-all font-mono text-lime">
                     {a.selected.code} {JSON.stringify(a.selected.args)}
                   </p>
                   {a.choices.map((x, j) => (
@@ -518,8 +639,34 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
           <p className="mt-2 text-xs leading-5 text-muted">
             冷启动使用基础策略。每个规则配置单独保留稳定版。只有新图实战通过后才切换默认权重。
           </p>
-          {data?.events.find((e) => e.kind === 'insufficient') && (
-            <p className="mt-2 text-xs text-amber">当前批次可靠样本不足，保留原版。</p>
+          {!!data?.coverage.length && (
+            <details className="mt-3 text-xs text-muted">
+              <summary className="cursor-pointer">
+                所选批次配置的可用偏好 · {data.coverage.reduce((n, d) => n + d.maps, 0)} 张图
+              </summary>
+              {data.coverage.map((d) => (
+                <p key={d.action} className="mt-1">
+                  {trainingActions[d.action] ?? d.action} · {d.maps} 张 · 胜负不同 {d.terminal} 张 ·{' '}
+                  {d.maps >= 4 ? '达到最低样本量' : `还差 ${4 - d.maps} 张`}
+                </p>
+              ))}
+            </details>
+          )}
+          {recentPairs.length > 0 && (
+            <p className="mt-2 text-xs text-muted">
+              最近 {recentPairs.length} 对分支 · 胜负不同{' '}
+              {recentPairs.filter((p) => p.data.source === 'terminal').length} 对 · 40 回合偏好{' '}
+              {recentPairs.filter((p) => p.data.source === 'horizon').length} 对 · 未定{' '}
+              {recentPairs.filter((p) => p.data.source === 'undetermined').length} 对 · 短期方向反转{' '}
+              {recentPairs.filter((p) => (p.data.windows as { reversal?: boolean } | undefined)?.reversal).length}{' '}
+              对
+            </p>
+          )}
+          {data?.events.find((e) => ['insufficient', 'fit'].includes(e.kind))?.kind === 'insufficient' && (
+            <p className="mt-2 text-xs text-amber">
+              {String(data.events.find((e) => e.kind === 'insufficient')?.data.reason ?? '可靠样本不足')}
+              ，保留原版。
+            </p>
           )}
           {data?.models.map((v) => (
             <div className="mt-3 border-t border-line pt-3 text-xs" key={v.id}>
@@ -527,7 +674,7 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
                 <span className="font-mono">
                   {v.id.slice(0, 14)} · {labels[v.state]}
                 </span>
-                {v.state === 'stable' && (
+                {v.config.release === data.release && v.state === 'stable' && (
                   <button
                     disabled={active || busy}
                     className="flex gap-1 text-amber disabled:opacity-50"
@@ -543,14 +690,24 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
                 张训练图 · {v.config.challenge ? '原训练集' : ''}验证损失 {v.before.toFixed(3)} →{' '}
                 {v.after.toFixed(3)} · 留出图改选 {v.changed ?? 0} 次
               </div>
+              {v.config.release !== data.release && <p className="mt-1 text-amber">旧版策略 · 仅供查阅</p>}
+              {v.model.actions?.length && (
+                <p className="mt-1 break-all text-muted">
+                  已训练动作 · {v.model.actions.map((a) => trainingActions[a] ?? a).join(' / ')}
+                </p>
+              )}
               <div className="mt-2 flex flex-wrap gap-3 text-muted">
-                <a className="underline" download={v.id + '.json'} href={jsonLink(v)}>
-                  导出权重与配置
+                <a
+                  className="underline"
+                  download={v.id + '.json'}
+                  href={`/api/autonomy/models/${encodeURIComponent(v.id)}`}
+                >
+                  导出权重、配置与训练样本
                 </a>
                 <button
                   type="button"
-                  disabled={active || busy}
-                  className="underline"
+                  disabled={active || busy || v.config.release !== data.release}
+                  className="underline disabled:opacity-50"
                   onClick={() =>
                     set({
                       ...v.config,
@@ -563,25 +720,44 @@ export function AutonomyPanel({ notify }: { notify: (text: string, tone?: 'lime'
                 >
                   使用相同设置
                 </button>
-                {v.state === 'stable' && v.config.difficulty !== 'DIFFICULTY_DEITY' && (
-                  <button
-                    type="button"
-                    disabled={active || busy}
-                    className="underline"
-                    onClick={() =>
-                      set({
-                        ...v.config,
-                        challenge: v.id,
-                        mode: 'compare',
-                        source: 'new',
-                        difficulty: 'DIFFICULTY_DEITY',
-                      })
-                    }
-                  >
-                    准备神级对照
-                  </button>
-                )}
+                {v.config.release === data.release &&
+                  v.state === 'stable' &&
+                  v.config.difficulty !== 'DIFFICULTY_DEITY' && (
+                    <button
+                      type="button"
+                      disabled={active || busy}
+                      className="underline"
+                      onClick={() =>
+                        set({
+                          ...v.config,
+                          challenge: v.id,
+                          mode: 'compare',
+                          source: 'new',
+                          difficulty: 'DIFFICULTY_DEITY',
+                        })
+                      }
+                    >
+                      准备神级对照
+                    </button>
+                  )}
               </div>
+              {v.checks && (
+                <div className="mt-2 text-muted">
+                  开发局回放 {v.checks.checked} 项 · 改选 {v.checks.changed} 项
+                  {v.checks.failures.map((f, i) => (
+                    <p className="text-amber" key={i}>
+                      {f}
+                    </p>
+                  ))}
+                </div>
+              )}
+              {v.evaluation?.screen && (
+                <p className="mt-1 text-muted">
+                  {v.evaluation.screen.reason}
+                  {v.evaluation.screen.science != null &&
+                    ` · ${v.evaluation.screen.wins}/8 张提升 · 中位变化 ${(100 * v.evaluation.screen.science).toFixed(1)}%`}
+                </p>
+              )}
               {v.evaluation?.interrupted && <p className="mt-1 text-amber">整局对照中断，该版本不再参与晋级。</p>}
               {v.evaluation?.p != null && (
                 <div className="mt-1 text-muted">

@@ -1,3 +1,7 @@
+import { context, regress, analyze, scienceScreen } from '../autonomy/review.js'
+import { evaluateActionEvidence } from '../execution/executor.js'
+import type { Continuation } from '../autonomy/game.js'
+import { rankValue, branchWindow } from '../autonomy/model.js'
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { buildWorldStateFromBridge, type WorldState } from '../domain/world.js'
@@ -22,7 +26,7 @@ import {
   type GameOptions,
 } from '../autonomy/game.js'
 import { settings, scopeFor, verifyOpening } from '../autonomy/settings.js'
-import { chooseFocus, schedule } from '../autonomy/campaigns.js'
+import { chooseFocus, targetDecision, schedule } from '../autonomy/campaigns.js'
 
 function snap(world: Partial<WorldState> = {}): Snapshot {
   const cfg = settings({ mode: 'play' })
@@ -372,4 +376,420 @@ test('Congress accepts one proposal at a time before submitting', () => {
   assert.equal(a.code, 'congress_vote')
   m.tried.push(a.key)
   assert.equal(candidates(w, m, baseline)[0].code, 'congress_submit')
+})
+
+test('remembered sightings expire, unknown observations never create attack targets', () => {
+  const w = snap({ visibleHostiles: [{ id: 4, x: 1, y: 1 }] }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  assert.equal(m.plan?.stage, 'emergency')
+  w.turn++
+  w.visibleHostiles = []
+  w.combatObserved = false
+  updateStrategy(w, m, 'science')
+  assert.equal(m.intel?.threats[0].seen, 1)
+  assert.ok(m.intel?.uncertain.includes('combat'))
+  assert.ok(!candidates(w, m, baseline).some((a) => a.code.endsWith('_attack')))
+  w.turn = 5
+  updateStrategy(w, m, 'science')
+  assert.equal(m.intel?.threats.length, 0)
+})
+
+test('an invasion suspends construction, reserves emergency gold and restores the original queue', () => {
+  const w = snap({
+    turn: 110,
+    purchaseOptions: { 1: [{ currency: 'gold', cost: 90, item: 'UNIT_ARCHER' }] },
+  }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  assert.equal(m.plan?.agendas[1].queue[0], 'DISTRICT_CAMPUS')
+  w.visibleHostiles = [{ x: 1, y: 0 }]
+  w.turn++
+  updateStrategy(w, m, 'science')
+  assert.equal(m.plan?.reserve, 90)
+  assert.equal(m.plan?.agendas[1].paused?.goal, 'science')
+  w.visibleHostiles = []
+  w.turn++
+  w.cityDistricts = { 1: ['DISTRICT_CAMPUS'] }
+  updateStrategy(w, m, 'science')
+  assert.equal(m.plan?.agendas[1].queue[0], 'BUILDING_LIBRARY')
+  assert.equal(m.plan?.reserve, 0)
+})
+
+test('technology planner traverses prerequisites, tolerates a cycle and only offers researchable choices', () => {
+  const w = snap({
+    availableResearch: ['TECH_A', 'TECH_B'],
+    techPrerequisites: {
+      TECH_ROCKETRY: ['TECH_MIDDLE'],
+      TECH_MIDDLE: ['TECH_B', 'TECH_ROCKETRY'],
+    },
+  }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  assert.equal(candidates(w, m, baseline)[0].args.item, 'TECH_B')
+  assert.equal(m.plan?.route.TECH_ROCKETRY, undefined)
+})
+
+test('policy allocation leaves restricted cards for slots without alternatives', () => {
+  const w = snap({
+    availablePolicies: { 0: ['POLICY_DISCIPLINE', 'POLICY_TRADE'], 1: ['POLICY_DISCIPLINE'] },
+    policies: ['-', '-'],
+  }).world
+  const list = candidates(w, initialMemory(), baseline).filter((a) => a.code === 'set_policy_slot')
+  assert.equal(list.length, 2)
+  assert.equal(list.find((a) => a.args.slot === 0)?.args.item, 'POLICY_TRADE')
+})
+
+test('new mandatory responses are exact and stacked units cannot be skipped', () => {
+  for (const type of ['CONSIDER_DISLOYAL_CITY', 'EMERGENCY_NEEDS_ATTENTION', 'WORLD_CONGRESS_LOOK']) {
+    const blocker = 'ENDTURN_BLOCKING_' + type
+    const [candidate] = candidates(snap({ blocker }).world, initialMemory(), baseline)
+    assert.equal(candidate.code, 'resolve_mandatory')
+    assert.deepEqual(candidate.args, { blocker })
+  }
+  const base = { type: 'UNIT_WARRIOR', x: 1, y: 1, moves: 1, damage: 0, activity: -1 }
+  const w = snap({
+    blocker: 'ENDTURN_BLOCKING_STACKED_UNITS',
+    units: { 1: { id: 1, ...base }, 2: { id: 2, ...base } },
+    unitActions: { 1: ['skip_unit'], 2: ['skip_unit'] },
+    unitMoveOptions: { 2: [{ x: 2, y: 2 }] },
+  }).world
+  assert.deepEqual(
+    candidates(w, initialMemory(), baseline).map((a) => [a.code, a.args.unit_id]),
+    [['move_unit', 2]],
+  )
+})
+
+test('each trained action needs independent maps, with separate weights and no accidental cross-action transfer', () => {
+  const rows = ['a', 'b', 'c'].map((map) => ({
+    map,
+    source: 'terminal' as const,
+    action: 'research',
+    preferred: { science: 1 },
+    other: { industry: 1 },
+  }))
+  const other = rows.map((r) => ({
+    ...r,
+    action: 'civic',
+    preferred: r.other,
+    other: r.preferred,
+    map: 'other-' + r.map,
+  }))
+  const model = fit(baseline, [...rows, ...other], 'v')!
+  assert.ok(rankValue(model, 0, { science: 1 }, 'research') > 0)
+  assert.ok(rankValue(model, 0, { science: 1 }, 'civic') < 0)
+  assert.equal(rankValue(model, 0, { science: 1 }, 'set_policy_slot'), 0)
+  assert.equal(fit(baseline, [rows[0], rows[1], other[0]], 'bad'), null)
+})
+
+test('regression rejects a learned decision to abandon defence for expansion under threat', () => {
+  const w = snap({ visibleHostiles: [{ x: 1, y: 1 }] }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  const selected = {
+    task: '生产1',
+    code: 'set_production',
+    key: 'a',
+    args: { item: 'UNIT_ARCHER' },
+    priority: 150,
+    x: { defence: 1 },
+    prior: 1,
+    value: 1,
+  }
+  const alternative = {
+    ...selected,
+    key: 'b',
+    args: { item: 'UNIT_SETTLER' },
+    x: { expansion: 1 },
+    prior: 0,
+    value: 0,
+  }
+  const row = {
+    context: context(w, m, selected),
+    turn: 20,
+    selected,
+    choices: [selected, alternative],
+    receipt: { status: 'confirmed', summary: '' },
+  }
+  const regression = regress([row], baseline, { maps: 4, version: 'weak', weights: { expansion: 3 } })
+  assert.equal(regression.passed, false)
+  assert.equal(regression.changed, 1)
+  const lost = snap({ cities: {}, turn: 24 })
+  const analysis = analyze([{ ...row, selected: alternative }], {
+    result: 'lost',
+    final: lost,
+    reason: '战败',
+    recovered: 0,
+  })
+  assert.equal(analysis.firstLoss, 24)
+  assert.equal(analysis.findings[0].alternative, selected.key)
+  assert.equal(analysis.window, null)
+})
+
+test('T80 rejects noisy, incomplete, harmful or isolated gains even if one game is spectacular', () => {
+  const base = { science: 100, production: 100, pop: 9, rate: 4 }
+  const pairs = Array.from({ length: 11 }, (_, i) => ({
+    stable: base,
+    candidate: { ...base, science: i < 3 ? 100 : 110 },
+  }))
+  assert.ok(scienceScreen(pairs).passed)
+  assert.ok(!scienceScreen(pairs.slice(1)).passed)
+  pairs[4].candidate.science = 80
+  assert.ok(!scienceScreen(pairs).passed)
+  pairs[4].candidate.science = 110
+  pairs[0].candidate.science = pairs[1].candidate.science = 130
+  assert.ok(!scienceScreen(pairs).passed)
+  assert.ok(!scienceScreen(pairs.map((p) => ({ ...p, candidate: null }))).passed)
+})
+
+test('a resume point is cleared before issuing a write and cannot migrate between sessions or budgets', async () => {
+  const f = fixture(finished())
+  let first: Continuation | undefined
+  let boundary: Continuation | null = null
+  f.io.boundary = async (v) => {
+    boundary = v
+    if (v && !first) first = structuredClone(v)
+  }
+  const original = f.io.act
+  f.io.act = async (...args) => {
+    assert.equal(boundary, null)
+    return original(...args)
+  }
+  await play(snap(), f.config, f.io)
+  assert.ok(first)
+  await assert.rejects(play(snap({ session: 'new' }), { ...f.config, resume: first }, f.io), /拒绝重放/)
+  await assert.rejects(
+    play(snap(), { ...f.config, resume: first, deadline: first.deadline + 20 }, f.io),
+    /拒绝重放/,
+  )
+  await assert.rejects(play(snap(), { ...f.config, resume: first, maxRecoveries: 0 }, f.io), /拒绝重放/)
+  assert.equal(f.writes.length, 1)
+})
+
+test('combat and trade receipts require action-specific changes', () => {
+  const before = snap({
+    visibleHostiles: [{ id: 7, owner: 1, x: 1, y: 2, damage: 0 }],
+    trade: { used: 0, capacity: 1, targets: [{ city_id: 4, owner: 1, x: 5, y: 1 }] },
+  }).world
+  const after = structuredClone(before)
+  assert.equal(
+    evaluateActionEvidence('trade_route', { unit_id: 1, x: 5, y: 1 }, before, after, true).status,
+    'unverified',
+  )
+  after.trade!.used++
+  assert.equal(
+    evaluateActionEvidence('trade_route', { unit_id: 1, x: 5, y: 1 }, before, after, true).status,
+    'confirmed',
+  )
+  after.visibleHostiles[0].damage = 10
+  assert.equal(
+    evaluateActionEvidence('city_ranged_attack', { city_id: 1, x: 1, y: 2 }, before, after, true).status,
+    'confirmed',
+  )
+})
+
+test('review targets repeated alternatives near the same phase and ignores unsupported actions', () => {
+  const hint = { kind: 'science', turn: 93, action: 'research' }
+  assert.deepEqual(targetDecision('science', [hint]), {})
+  assert.deepEqual(
+    targetDecision('science', [
+      hint,
+      { ...hint, turn: 88 },
+      { ...hint, turn: 95 },
+      { ...hint, action: 'end_turn' },
+      { ...hint, kind: 'defence', turn: 12 },
+    ]),
+    { targetAction: 'research', targetTurn: 93 },
+  )
+})
+test('branch windows are complete, start next turn and never exchange a city or production collapse for science', () => {
+  const base = {
+    ...performanceAt(snap().world, 'horizon'),
+    production: 10,
+    population: 9,
+    cities: 12,
+    science: 5,
+    culture: 3,
+  }
+  const series = Array.from({ length: 41 }, (_, i) => ({
+    ...base,
+    turn: 15 + i,
+    science: i === 0 ? 999 : 5,
+    population: i,
+  }))
+  const short = branchWindow(series, 15, 20)!
+  const full = branchWindow(series, 15, 40)!
+  assert.equal(short.science, 100)
+  assert.equal(full.production, 400)
+  assert.equal(full.culture, 120)
+  assert.equal(full.population, 40)
+  assert.equal(branchWindow(series.slice(2), 15, 40), undefined)
+  assert.equal(branchWindow([...series, series[5]], 15, 40), undefined)
+  assert.equal(
+    branchWindow(
+      series.map((t) => ({ ...t, culture: NaN })),
+      15,
+      40,
+    ),
+    undefined,
+  )
+  const better = { ...full, science: 700 }
+  const x = { science: 1 },
+    y = { industry: 1 }
+  assert.equal(preference('map', better, full, x, y)?.preferred, x)
+  assert.equal(preference('map', { ...better, cities: 11 }, full, x, y), null)
+  assert.equal(preference('map', { ...better, production: 375 }, full, x, y), null)
+  assert.equal(preference('map', { ...better, military: NaN }, full, x, y), null)
+})
+
+test('a restored branch must have identical alternatives including their priors', async () => {
+  const w = snap({ availableResearch: ['TECH_WRITING', 'TECH_MINING'] })
+  const f = fixture(finished())
+  const first = await play(w, { ...f.config, trainAt: 1 }, f.io)
+  const branch = first.branch!
+  assert.ok(branch?.verified)
+  branch.choices[1].prior += 1
+  const g = fixture(finished())
+  const second = await play(w, { ...g.config, alternative: branch }, g.io)
+  assert.match(second.reason, /特征不一致/)
+  assert.equal(g.writes.length, 0)
+})
+test('underfilled policy slots still get a maximum compatible assignment', () => {
+  const w = snap({
+    availablePolicies: { 0: ['POLICY_A', 'POLICY_B'], 1: ['POLICY_A'], 2: ['POLICY_A'] },
+    policies: ['-', '-', '-'],
+  }).world
+  assert.deepEqual(
+    candidates(w, initialMemory(), baseline)
+      .filter((v) => v.code === 'set_policy_slot' && v.args.slot === 0)
+      .map((v) => v.args.item),
+    ['POLICY_B'],
+  )
+})
+test('civilian travel reserves a nearby freshwater site, an escort stays close, the first capital settles now', () => {
+  const units = {
+    1: { type: 'UNIT_SETTLER', x: 5, y: 1, id: 1, damage: 0, activity: -1, moves: 2 },
+    2: { type: 'UNIT_WARRIOR', x: 4, y: 1, id: 2, damage: 0, activity: -1, moves: 2 },
+  }
+  const w = snap({
+    units,
+    readyUnit: 1,
+    unitActions: { 1: ['found_city', 'skip_unit'], 2: ['skip_unit'] },
+    settlerSites: [{ unit_id: 1, x: 6, y: 1, fresh_water: true, distance: 1 }],
+    unitMoveOptions: { 1: [{ x: 6, y: 1 }], 2: [{ x: 3, y: 1 }] },
+  }).world
+  const m = initialMemory()
+  updateStrategy(w, m, 'science')
+  assert.equal(candidates(w, m, baseline)[0].code, 'move_unit')
+  assert.equal(m.tasks[1]?.purpose, 'settle')
+  w.readyUnit = 2
+  assert.equal(candidates(w, m, baseline)[0].code, 'skip_unit')
+  w.readyUnit = 1
+  w.cities = {}
+  assert.equal(candidates(w, m, baseline)[0].code, 'found_city')
+})
+test('only surplus luxuries are offered, contacts cool down and war disallows exchanges', () => {
+  const w = snap({
+    luxuryResources: { RESOURCE_SILK: 2 },
+    extraLuxuries: { RESOURCE_SILK: 1 },
+    metCivs: [{ player_id: 2, leader: 'test', name: 'test', at_war: false, relationship: 0 }],
+    diplomacyDetails: [
+      {
+        player_id: 2,
+        civ_type: 'test',
+        leader_type: 'test',
+        available_actions: ['MAKE_DEAL', 'MAKE_PEACE', 'DECLARE_FRIEND'],
+        is_friend: false,
+        has_delegation: false,
+        has_embassy: false,
+        gold: 0,
+        gold_per_turn: 0,
+        incoming_deal: null,
+        luxury_resources: { RESOURCE_SALT: 2 },
+        our_tradeable_resources: [{ kind: 'LUXURY', item: 'RESOURCE_SILK', duration: 30, max_amount: 1 }],
+        tradeable_resources: [{ kind: 'LUXURY', item: 'RESOURCE_SALT', duration: 30, max_amount: 1 }],
+      },
+    ],
+  }).world
+  const m = initialMemory()
+  const top = () => candidates(w, m, baseline)[0]
+  assert.equal(top().code, 'propose_exchange')
+  w.luxuryResources!.RESOURCE_SILK = 1
+  assert.equal(top().code, 'end_turn')
+  w.metCivs[0].relationship = 10
+  assert.equal(top().args.interaction, 'DECLARE_FRIEND')
+  m.contacts = { 2: 10 }
+  assert.equal(top().code, 'end_turn')
+  w.turn = 11
+  w.metCivs[0].at_war = true
+  m.alarm = true
+  assert.equal(top().args.interaction, 'MAKE_PEACE')
+})
+
+test('directed training never substitutes an unrelated action and uses the same evaluation scope', async () => {
+  const base = settings({ mode: 'cycle' })
+  const focused = settings({ ...base, trainingAction: 'trade_route' })
+  assert.equal(scopeFor(focused), scopeFor(base))
+  assert.throws(() => settings({ ...base, trainingAction: 'end_turn' }))
+  const f = fixture(snap({ ...finished().world, turn: 62 }))
+  const result = await play(
+    snap({ turn: 61, availableResearch: ['TECH_WRITING', 'TECH_MINING'] }),
+    { ...f.config, trainAt: 1, trainingAction: focused.trainingAction },
+    f.io,
+  )
+  assert.equal(result.branch, undefined)
+  assert.equal(result.result, 'won')
+})
+test('branch windows use each own turn once, with no horizon label for a missing observation', async () => {
+  const initial = snap({ availableResearch: ['TECH_WRITING', 'TECH_MINING'] })
+  const turns = Array.from({ length: 40 }, (_, i) => {
+    const s = snap({
+      turn: i + 2,
+      militaryStrength: 40,
+      economy: { science_per_turn: i + 1, culture_per_turn: 1 } as WorldState['economy'],
+    })
+    s.world.cities[1].productionObserved = true
+    s.world.cities[1].productionYield = 2
+    return s
+  })
+  const run = async () => {
+    const f = fixture(...turns, snap({ ...finished().world, turn: 42 }))
+    return (await play(initial, { ...f.config, trainAt: 1 }, f.io)).branch!
+  }
+  const full = await run()
+  assert.equal(full.short?.science, 210)
+  assert.equal(full.horizon?.science, 820)
+  assert.equal(full.horizon?.production, 80)
+  turns[32].world.cities[1].productionObserved = false
+  assert.equal((await run()).horizon, undefined)
+})
+
+test('screen rejects new city losses and a missing rate even with higher science', () => {
+  const base = { science: 100, production: 100, pop: 9, rate: 4 }
+  const pairs = Array.from({ length: 11 }, (_, i) => ({
+    stable: base,
+    candidate: { ...base, science: i < 3 ? 100 : 110, lostCity: i === 9 },
+  }))
+  assert.match(scienceScreen(pairs).reason, /失城/)
+  pairs[9].candidate.lostCity = false
+  pairs[9].candidate.rate = NaN
+  assert.equal(scienceScreen(pairs).passed, false)
+})
+test('an unverified resource commitment prevents a second purchase against stale funds', async () => {
+  const f = fixture(finished())
+  const s = snap({
+    visibleHostiles: [{ x: 1, y: 0 }],
+    economy: { gold: 200 } as WorldState['economy'],
+    purchaseOptions: {
+      1: [
+        { item: 'UNIT_ARCHER', cost: 100, currency: 'gold' },
+        { item: 'UNIT_SLINGER', cost: 75, currency: 'gold' },
+      ],
+    },
+  })
+  const original = f.io.act
+  f.io.act = async (...args) => ({ ...(await original(...args)), status: 'unverified' })
+  const end = await play(s, f.config, f.io)
+  assert.equal(end.result, 'incomplete')
+  assert.deepEqual(f.writes, ['purchase_item'])
 })

@@ -23,6 +23,7 @@ interface TurnInput {
   stalledCycles: number
   mode: ExecuteActionRequest['actionMode']
   stopTurn: number | null
+  opponentPolls?: number
 }
 
 interface TurnIO extends Reader {
@@ -110,7 +111,7 @@ export async function observeTurn(input: TurnInput, io: TurnIO): Promise<TurnRes
       }
       return { kind: 'ready', snapshot: obs }
     }
-    if (polls >= MAX_OPPONENT_POLLS) {
+    if (polls >= (input.opponentPolls ?? MAX_OPPONENT_POLLS)) {
       return pause('timeout', `T${world.turn} 等待对手回合超时，阻塞项 ${world.blocker}，已暂停。`)
     }
     if (polls++ === 0) io.report(world.turn, 'observing', `T${world.turn} 等待对手回合或外交回应...`)

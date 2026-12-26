@@ -1177,6 +1177,29 @@ export function evaluateActionEvidence(
     }
   }
 
+  if (actionCode === 'trade_route') {
+    const increased = before.trade && after.trade && after.trade.used > before.trade.used
+    const available = before.trade?.targets.some(t => t.x === params.x && t.y === params.y &&
+      t.legal !== false && (t.unit_id == null || t.unit_id === params.unit_id))
+    const evidence = { used_before: before.trade?.used, used_after: after.trade?.used, target_available: available }
+    if (increased && available) return { status: 'confirmed', summary: '已核实新增商路和可用目标', evidence }
+    return { status: isFinalAttempt ? 'unverified' : 'pending', summary: '等待商路占用增加', evidence }
+  }
+  if (['city_ranged_attack', 'ranged_attack', 'air_attack', 'melee_attack'].includes(actionCode)) {
+    const target = before.visibleHostiles.find(h => h.x === params.x && h.y === params.y)
+    const remaining = after.visibleHostiles.find(h => h.id === target?.id && h.owner === target?.owner)
+    const unit = String(params.unit_id)
+    const changed = before.units[unit] && after.units[unit] && before.units[unit].moves > after.units[unit].moves
+    const damaged = target?.id != null && target.damage != null &&
+      remaining?.damage != null && remaining.damage > target.damage
+    const evidence = {
+      target: target?.id, damage_before: target?.damage, damage_after: remaining?.damage, moves_spent: !!changed,
+    }
+    if (damaged || (target?.id != null && changed && after.combatObserved && !remaining))
+      return { status: 'confirmed', summary: '攻击后已核实目标受损或消失', evidence }
+    return { status: isFinalAttempt ? 'unverified' : 'pending', summary: '未能核实攻击结果', evidence }
+  }
+
   // Conservative fallback for other actions
   const uid = params.unit_id != null ? String(params.unit_id) : null
   if (uid) {

@@ -4,8 +4,38 @@ local function action()
         if blocker == nil or NotificationManager.GetFirstEndTurnBlocking(me) ~= blocker then
             return "blocked|The requested choice is no longer pending"
         end
-        if args.blocker == "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" then
-            local city = player:GetCities():GetNextCapturedCity()
+        if args.blocker == "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK" then
+            local look = PlayerOperations.WORLD_CONGRESS_LOOKED_AT_AVAILABLE
+            if look == nil then return "blocked|Congress acknowledgement unavailable" end
+            return submit(function() return UI.RequestPlayerOperation(me, look, {}) end)
+        end
+        if args.blocker == "ENDTURN_BLOCKING_EMERGENCY_NEEDS_ATTENTION" then
+            local manager = Game.GetEmergencyManager and Game.GetEmergencyManager()
+            local reject = PlayerOperations.REJECT_EMERGENCY
+            local pending
+            for _, entry in pairs(manager and manager:GetEmergencyInfoTable(me) or {}) do
+                if entry.HasBegun == false and entry.TargetID ~= me and entry.TargetID ~= nil
+                    and entry.EmergencyType ~= nil then
+                    if pending then return "blocked|Ambiguous emergency response" end
+                    pending = entry
+                end
+            end
+            if not pending or not reject then return "blocked|No identifiable emergency to decline" end
+            local choice = {
+                [PlayerOperations.PARAM_EMERGENCY_TYPE] = pending.EmergencyType,
+                [PlayerOperations.PARAM_OTHER_PLAYER] = pending.TargetID
+            }
+            return submit(function() return UI.RequestPlayerOperation(me, reject, choice) end)
+        end
+        if args.blocker == "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY" or
+            args.blocker == "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY" then
+            local cities = player:GetCities()
+            local city
+            if args.blocker == "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY" then
+                city = cities:GetNextRebelledCity()
+            else
+                city = cities:GetNextCapturedCity()
+            end
             if not city or city:GetOwner() ~= me or not CityDestroyDirectives or CityDestroyDirectives.KEEP == nil then
                 return "blocked|No captured city can be kept"
             end

@@ -41,8 +41,10 @@ def player(description, operation, parameters=None, **options):
 
 
 ACTIONS = {
-    "resolve_mandatory": Action("player", "Resolve a matching required single-player choice. Keep captured cities, attribute an artifact to its origin, or escape by city center.",
+    "resolve_mandatory": Action("player", "Resolve a matching required single-player choice. Keep cities, attribute artifacts, escape by city center, acknowledge Congress or decline an emergency.",
                                 {"blocker": {"type": "string", "enum": [
+                                    "ENDTURN_BLOCKING_CONSIDER_DISLOYAL_CITY", "ENDTURN_BLOCKING_WORLD_CONGRESS_LOOK",
+                                    "ENDTURN_BLOCKING_EMERGENCY_NEEDS_ATTENTION",
                                     "ENDTURN_BLOCKING_CONSIDER_RAZE_CITY", "ENDTURN_BLOCKING_ARTIFACT",
                                     "ENDTURN_BLOCKING_SPY_CHOOSE_ESCAPE_ROUTE", "ENDTURN_BLOCKING_SPY_CHOOSE_DRAGNET_PRIORITY",
                                 ]}}, {"mandatory": True}),

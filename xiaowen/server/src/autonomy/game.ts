@@ -1,8 +1,17 @@
 import { createHash, randomBytes } from 'node:crypto'
 import type { WorldState } from '../domain/world.js'
 import { observeTurn, verifyTerminal, type Snapshot } from '../agent/turnController.js'
-import { candidates, initialMemory, updateStrategy, type Choice, type Memory, type Objective } from './policy.js'
-import type { Model, Performance, Result } from './model.js'
+import { coordinate } from './planning.js'
+import {
+  trainable,
+  candidates,
+  initialMemory,
+  updateStrategy,
+  type Choice,
+  type Memory,
+  type Objective,
+} from './policy.js'
+import { branchWindow, identicalFeatures, type Model, type Performance, type Result } from './model.js'
 import type { ExecuteActionOutcome } from '../execution/executor.js'
 
 export type Checkpoint = {
@@ -15,11 +24,27 @@ export type Checkpoint = {
 export interface Branch {
   checkpoint: Checkpoint
   choices: [Choice, Choice]
+  short?: Performance
   horizon?: Performance
   verified: boolean
 }
 export type Focus = 'defence' | 'expansion' | 'science' | 'open'
+export interface Continuation {
+  digest: string
+  identity: string
+  session: string
+  memory: Memory
+  deadline: number
+  model: string
+  recovered: number
+  actions: number
+  stalled: number
+  turn: number
+}
 export interface GameOptions {
+  resume?: Continuation
+  trainingAction?: string
+  targetAction?: string
   focus?: Focus
   model: Model
   goal: Objective
@@ -39,6 +64,7 @@ export interface GameEnd {
   branch?: Branch
 }
 export interface GameIO extends ParametersForObservation {
+  boundary?: (value: Continuation | null) => Promise<void>
   save: (point: Checkpoint, kind: 'backup' | 'branch' | 'opening') => Promise<void>
   recover: (point: Checkpoint) => Promise<Snapshot>
   advise: (w: WorldState, memory: Memory) => Promise<Objective | null>
@@ -57,6 +83,27 @@ export function signature(world: WorldState) {
         w.player,
         w.turn,
         w.ruleset,
+        w.matchMeta?.leader_type,
+        w.matchMeta?.difficulty_type,
+        w.matchMeta?.game_speed_type,
+        w.matchMeta?.map_script,
+        w.matchMeta?.map_size_type,
+        (w.gameModes ?? []).map((g) => g.id).sort(),
+        w.economy?.government,
+        w.economy?.envoys_available,
+        w.readyUnit,
+        w.canEnd,
+        w.dialogue?.id,
+        w.dialogue?.serial,
+        (w.diplomacyDetails ?? []).map((d) => [d.player_id, d.is_friend, d.pending_deal, d.incoming_deal]).sort(),
+        w.metCivs.map((d) => [d.player_id, d.at_war]).sort(),
+        Object.entries(w.luxuryResources ?? {}).sort(),
+        Object.entries(w.strategicResources ?? {})
+          .map(([id, v]) => [id, v.amount, v.per_turn])
+          .sort(),
+        w.governors?.points_available,
+        w.trade?.used,
+        w.dedications?.remaining,
         w.active,
         w.finished,
         w.blocker,
@@ -75,7 +122,7 @@ export function signature(world: WorldState) {
           c.productionType,
           c.production_progress,
         ]),
-        byId(Object.values(w.units)).map((u) => [u.id, u.type, u.x, u.y, u.moves, u.damage]),
+        byId(Object.values(w.units)).map((u) => [u.id, u.type, u.x, u.y, u.moves, u.damage, u.activity]),
       ]),
     )
     .digest('hex')
@@ -119,20 +166,34 @@ function diagnosis(w: WorldState) {
 export async function play(initial: Snapshot, options: GameOptions, io: GameIO): Promise<GameEnd> {
   let current = initial
   let backup = options.start ?? options.alternative?.checkpoint
-  if (backup) validateRestore(initial, backup)
-  let memory = structuredClone(backup?.memory ?? initialMemory())
+  if (backup && !options.resume) validateRestore(initial, backup)
+  const resume = options.resume
+  if (
+    resume &&
+    (resume.identity !== initial.rawState.game.save_identity ||
+      resume.session !== initial.world.session ||
+      resume.digest !== signature(initial.world) ||
+      resume.turn !== initial.world.turn ||
+      resume.model !== options.model.version ||
+      resume.deadline !== options.deadline ||
+      resume.recovered >= options.maxRecoveries)
+  )
+    throw new Error('服务恢复时局面、版本或预算已变化，拒绝重放')
+  let memory = structuredClone(resume?.memory ?? backup?.memory ?? initialMemory())
   const identity = initial.rawState.game.save_identity
-  let recovered = 0
+  let recovered = resume ? resume.recovered + 1 : 0
   let branch: Branch | undefined = options.alternative && {
     ...options.alternative,
     verified: false,
     horizon: undefined,
+    short: undefined,
   }
+  const series: Performance[] = []
   let firstChoice = Boolean(options.alternative)
   let override: string | undefined
   let pending = true
-  let actions = 0
-  let stalled = 0
+  let actions = resume?.actions ?? 0
+  let stalled = resume?.stalled ?? 0
   let seenTurn = current.world.turn
   let lastSaved = backup?.turn ?? 0
   let lastSignature = ''
@@ -140,9 +201,39 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
   const stop = (result: Result, reason: string): GameEnd => ({ result, reason, final: current, recovered, branch })
   const timedOut = () => Date.now() >= options.deadline
   const interrupted = () => io.cancelled() || timedOut()
+  // Store enough to continue after a process crash without granting permission to replay a write.
+  const safePoint = async (world: WorldState) => {
+    if (
+      !io.boundary ||
+      !identity ||
+      !world.active ||
+      world.finished ||
+      world.dialogue ||
+      firstChoice ||
+      interrupted() ||
+      recovered >= options.maxRecoveries
+    )
+      return
+    await io.boundary({
+      digest: signature(world),
+      session: world.session,
+      turn: world.turn,
+      identity,
+      deadline: options.deadline,
+      model: options.model.version,
+      memory,
+      recovered,
+      actions: world.turn === seenTurn ? actions : 0,
+      stalled: world.turn === seenTurn ? stalled : 0,
+    })
+  }
   const reader = {
     ...io,
     paused: interrupted,
+    dismissExit: async (...args: Parameters<GameIO['dismissExit']>) => {
+      await io.boundary?.(null)
+      return io.dismissExit(...args)
+    },
     capture: async (params: Parameters<GameIO['capture']>[0]) => {
       if (pending) {
         pending = false
@@ -171,6 +262,7 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
         stalledCycles: stalled,
         mode: 'auto',
         stopTurn: null,
+        opponentPolls: 120,
       },
       reader,
     )
@@ -178,6 +270,7 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       if (observed.reason === 'requested')
         return stop(io.cancelled() ? 'intervened' : 'incomplete', observed.message)
       if (observed.reason === 'observation' && backup && !interrupted() && recovered < options.maxRecoveries) {
+        await io.boundary?.(null)
         const restored = await io.recover(backup)
         validateRestore(restored, backup)
         current = restored
@@ -200,7 +293,6 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       current = verified.snapshot
       if (io.cancelled()) return stop('intervened', '手动停止')
       if (!verified.outcome) return stop('unverified', '游戏已结束，胜负证据不足')
-      if (branch && !branch.horizon) branch.horizon = performanceAt(current.world, verified.outcome)
       return stop(verified.outcome, verified.outcome === 'won' ? '胜利' : diagnosis(current.world))
     }
     // Only compare stable own-turn states. Diplomacy and opponent turns may change asynchronously.
@@ -219,21 +311,33 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       seenTurn = w.turn
       actions = stalled = 0
     }
+    await safePoint(w)
     if (++actions > 256) return stop('incomplete', '单回合动作预算耗尽')
     if (
       branch &&
       !branch.horizon &&
       w.active &&
-      w.turn >= branch.checkpoint.turn + 40 &&
-      w.economy &&
+      w.turn > branch.checkpoint.turn &&
+      w.turn <= branch.checkpoint.turn + 40 &&
+      !w.dialogue &&
+      series.at(-1)?.turn !== w.turn &&
+      w.economy?.science_per_turn != null &&
+      w.economy.culture_per_turn != null &&
+      Object.values(w.cities).every((c) => c.productionObserved !== false) &&
       w.militaryStrength != null
     ) {
-      branch.horizon = performanceAt(w, 'horizon')
+      series.push(performanceAt(w, 'horizon'))
+      const elapsed = w.turn - branch.checkpoint.turn
+      if (elapsed === 20) branch.short = branchWindow(series, branch.checkpoint.turn, 20)
+      if (elapsed === 40) branch.horizon = branchWindow(series, branch.checkpoint.turn, 40)
     }
     const review = updateStrategy(w, memory, options.goal)
     if (review && options.useAdvisor && !memory.alarm && !w.dialogue && !interrupted()) {
       const goal = await io.advise(w, memory).catch(() => null)
-      if (goal) memory.goal = goal
+      if (goal) {
+        memory.goal = goal
+        coordinate(w, memory)
+      }
     }
     if (
       w.active &&
@@ -255,6 +359,22 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
         `没有可核验操作 · ${w.blocker} · ${w.dialogue?.type ?? w.readyUnit ?? '无待命单位'}`,
       )
     if (firstChoice && branch) {
+      // A matching save alone is insufficient if available choices or their inputs changed.
+      if (
+        top.key !== branch.choices[0].key ||
+        !branch.choices.every((c) =>
+          list.some(
+            (v) =>
+              v.key === c.key &&
+              v.priority === c.priority &&
+              v.task === c.task &&
+              v.prior === c.prior &&
+              identicalFeatures(v.x, c.x),
+          ),
+        )
+      ) {
+        return stop('incomplete', '分支恢复后首选、备选或决策特征不一致')
+      }
       override = branch.choices[1].key
       firstChoice = false
     } else if (
@@ -263,7 +383,9 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       w.active &&
       w.turn >= options.trainAt &&
       !w.dialogue &&
-      ['set_production', 'research', 'move_unit'].includes(top.code) &&
+      (!options.trainingAction || top.code === options.trainingAction) &&
+      trainable.has(top.code) &&
+      (!options.targetAction || options.targetAction === top.code || w.turn >= options.trainAt + 15) &&
       Object.keys(top.x).length
     ) {
       const focus = options.focus
@@ -272,7 +394,7 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
           v.task === top.task &&
           v.code === top.code &&
           v.priority === top.priority &&
-          JSON.stringify(v.x) !== JSON.stringify(top.x) &&
+          !identicalFeatures(v.x, top.x) &&
           (!focus ||
             focus === 'open' ||
             w.turn >= options.trainAt! + 15 ||
@@ -288,6 +410,8 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
     const selected = override ? list.find((v) => v.key === override) : top
     if (!selected || selected.priority !== top.priority || selected.task !== top.task)
       return stop('incomplete', '分支选项已失效')
+    if (interrupted()) continue
+    await io.boundary?.(null)
     if (interrupted()) continue
     const receipt = await io.act(current, list, selected, memory)
     if (override && branch) {
@@ -335,6 +459,17 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       return stop('incomplete', receipt.verificationSummary)
     // Do not resubmit uncertain operations. A fresh observation selects another legal option.
     if (!waiting) memory.tried.push(selected.key)
+    // A late purchase acknowledgement could spend the same budget twice via another choice.
+    if (
+      receipt.status === 'unverified' &&
+      receipt.evidence.deal_outcome !== 'refused' &&
+      ['purchase_item', 'purchase_plot', 'upgrade_unit', 'propose_exchange'].includes(selected.code)
+    ) {
+      return stop('incomplete', '资源支出或交易结果待核实，已停止后续操作 · ' + receipt.verificationSummary)
+    }
+    if (!preflight && ['open_diplomacy', 'propose_exchange'].includes(selected.code)) {
+      memory.contacts = { ...memory.contacts, [String(selected.args.target_player)]: w.turn + 10 }
+    }
     if (receipt.status === 'confirmed' && selected.code === 'move_unit') {
       const u = receipt.afterWorld?.units[String(selected.args.unit_id)]
       if (u) memory.visited.unshift(`${u.x}:${u.y}`)
@@ -342,5 +477,6 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
     const stamp = signature(w)
     stalled = stamp === lastSignature && !preflight && receipt.status !== 'confirmed' ? stalled + 1 : 0
     lastSignature = stamp
+    if (receipt.status === 'confirmed' && receipt.afterWorld) await safePoint(receipt.afterWorld)
   }
 }

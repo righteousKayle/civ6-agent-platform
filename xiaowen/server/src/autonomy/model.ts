@@ -21,12 +21,14 @@ export const features = [
   'newTile',
   'combat',
   'health',
+  'enemyDamage',
 ] as const
 export type Feature = (typeof features)[number]
 export type Vector = Partial<Record<Feature, number>>
 export interface Model {
   version: string
   weights: Vector
+  heads?: Record<string, Vector>
   actions?: string[]
   maps: number
 }
@@ -44,12 +46,39 @@ export function score(weights: Vector, x: Vector): number {
 }
 export function rankValue(model: Model, prior: number, x: Vector, action: string) {
   if (model.actions && !model.actions.includes(action)) return prior
-  const delta = score(model.weights, x)
+  const delta = score(model.heads?.[action] ?? model.weights, x)
   return Math.abs(delta) < 0.05 ? prior : prior + Math.max(-4, Math.min(4, delta))
 }
 
 /** Regularised pairwise logistic regression. One opening has at most one vote per gradient step. */
 export function fit(parent: Model, samples: Preference[], version: string): Model | null {
+  const groups = new Map<string, Preference[]>()
+  for (const sample of samples) {
+    const code = sample.action ?? 'generic'
+    const group = groups.get(code) ?? []
+    group.push(sample)
+    groups.set(code, group)
+  }
+  const heads = { ...parent.heads }
+  const fitted: Preference[] = []
+  let weights: Vector | undefined
+  for (const [action, group] of groups) {
+    const learned = fitHead(parent.heads?.[action] ?? (parent.heads ? {} : parent.weights), group)
+    if (!learned) continue
+    heads[action] = learned
+    weights = learned
+    fitted.push(...group)
+  }
+  if (!weights) return null
+  return {
+    version,
+    weights: Object.keys(heads).length === 1 ? weights : {},
+    heads,
+    actions: Object.keys(heads),
+    maps: new Set(fitted.map((v) => v.map)).size,
+  }
+}
+function fitHead(parent: Vector, samples: Preference[]): Vector | null {
   const counts = new Map<string, number>()
   const valid = samples.filter(
     (p) =>
@@ -62,7 +91,7 @@ export function fit(parent: Model, samples: Preference[], version: string): Mode
   )
   for (const p of valid) counts.set(p.map, (counts.get(p.map) ?? 0) + 1)
   if (counts.size < 3) return null
-  const weights: Vector = { ...parent.weights }
+  const weights: Vector = { ...parent }
   const diff = valid.map((p) => ({
     prior: p.priorDelta ?? 0,
     weight: (p.source === 'terminal' ? 1 : 0.35) / counts.get(p.map)! / counts.size,
@@ -77,14 +106,13 @@ export function fit(parent: Model, samples: Preference[], version: string): Mode
     let change = 0
     for (const k of features) {
       const current = weights[k] ?? 0
-      const step = 0.4 * (gradient[k]! - 0.1 * (current - (parent.weights[k] ?? 0)))
+      const step = 0.4 * (gradient[k]! - 0.1 * (current - (parent[k] ?? 0)))
       weights[k] = Math.min(3, Math.max(-3, current + step))
       change = Math.max(change, Math.abs(step))
     }
     if (change < 1e-6) break
   }
-  const actions = [...new Set([...(parent.actions ?? []), ...valid.flatMap((p) => (p.action ? [p.action] : []))])]
-  return { weights, version, maps: counts.size, actions }
+  return weights
 }
 
 export type Result = 'won' | 'lost' | 'incomplete' | 'intervened' | 'unverified'
@@ -100,6 +128,30 @@ export interface Performance {
 }
 export const completed = (p: Pick<Performance, 'result'>) => p.result === 'won' || p.result === 'lost'
 
+/** Rates are summed over complete turns. Stock measures use the last observation. */
+export function branchWindow(series: Performance[], start: number, length: 20 | 40): Performance | undefined {
+  const turns = series.filter((t) => t.turn > start && t.turn <= start + length)
+  if (
+    turns.length !== length ||
+    turns.some(
+      (t, i) =>
+        t.result !== 'horizon' ||
+        t.turn !== start + i + 1 ||
+        ![t.cities, t.population, t.production, t.science, t.culture, t.military].every(Number.isFinite),
+    )
+  )
+    return
+  const total = (k: 'science' | 'culture' | 'production') => turns.reduce((sum, t) => sum + t[k], 0)
+  return {
+    ...turns[length - 1],
+    science: total('science'),
+    culture: total('culture'),
+    production: total('production'),
+  }
+}
+
+export const identicalFeatures = (a: Vector, b: Vector) => features.every((k) => (a[k] ?? 0) === (b[k] ?? 0))
+
 /** Same choice point, same continuation. Never assign a label from a failed or one-sided rollout. */
 export function preference(map: string, a: Performance, b: Performance, x: Vector, y: Vector): Preference | null {
   if (!map) return null
@@ -112,7 +164,15 @@ export function preference(map: string, a: Performance, b: Performance, x: Vecto
     relative(a[k], b[k]),
   )
   const mean = effect.reduce((s, v) => s + v, 0) / effect.length
-  if (Math.abs(mean) < 0.05 || effect.some((v) => v * Math.sign(mean) < -0.1)) return null
+  const direction = Math.sign(mean)
+  if (
+    !Number.isFinite(mean) ||
+    Math.abs(mean) <= 0.05 ||
+    effect.some((v) => v * direction < -0.1) ||
+    effect[0] * direction < 0 ||
+    effect[2] * direction < -0.05
+  )
+    return null
   return { map, preferred: mean > 0 ? x : y, other: mean > 0 ? y : x, source: 'horizon' }
 }
 

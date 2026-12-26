@@ -488,3 +488,11 @@ CREATE TABLE IF NOT EXISTS autonomy_events (
   game_id text, kind text NOT NULL, data jsonb NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS autonomy_events_campaign ON autonomy_events(campaign,id);
+
+-- A continuation is valid only between verified actions. NULL also fences in-flight commands.
+ALTER TABLE autonomy_games ADD COLUMN IF NOT EXISTS continuation jsonb;
+ALTER TABLE autonomy_games ADD COLUMN IF NOT EXISTS opening jsonb;
+ALTER TABLE autonomy_games ADD COLUMN IF NOT EXISTS diagnosis jsonb;
+ALTER TABLE autonomy_decisions ADD COLUMN IF NOT EXISTS context jsonb;
+CREATE INDEX IF NOT EXISTS autonomy_games_campaign_running ON autonomy_games(campaign) WHERE result='running';
+ALTER TABLE autonomy_games ADD COLUMN IF NOT EXISTS stage text NOT NULL DEFAULT 'full';
