@@ -76,7 +76,7 @@ if GameConfiguration.IsAnyMultiplayer() or Game.GetLocalPlayer() < 0
 end
 """ % (req["turn"], lua_literal(req["identity"]))
         if op == "menu":
-            return guard + 'respond("requested")\nEvents.ExitToMainMenu()'
+            return guard + 'if UI and UI.ReleasePauseEvent then pcall(UI.ReleasePauseEvent) end\nrespond("requested")\nEvents.ExitToMainMenu()'
         return guard + """
 local file = { Name = %s, Location = SaveLocations.LOCAL_STORAGE, Type = SaveTypes.SINGLE_PLAYER,
     IsAutosave = false, IsQuicksave = false }

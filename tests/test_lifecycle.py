@@ -96,6 +96,9 @@ class TestLifecycle(unittest.TestCase):
         for op in ("load", "resume"):
             script = script_for(dict(op=op, slot=slot))
             self.assertIn("Automation.SetAutoStartEnabled(true)", script)
+        menu_script = script_for(dict(op="menu", identity="aaaa-bbbb-cccc-dddd", turn=83))
+        self.assertIn("UI.ReleasePauseEvent", menu_script)
+        self.assertIn("Events.ExitToMainMenu()", menu_script)
 
     def test_operate_closes_tuner_only_on_scene_transitions(self):
         slot = "XW_" + "c" * 24
