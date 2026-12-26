@@ -28,6 +28,7 @@ interface TurnInput {
 
 interface TurnIO extends Reader {
   report: (turn: number, phase: 'observing' | 'executing', detail: string) => void
+  settle?: (world: WorldState) => Promise<void>
   dismissExit: (world: WorldState, dialogue: LiveInspectDialogue) =>
     Promise<Pick<ExecuteActionOutcome, 'status' | 'verificationSummary' | 'terminalObservation'>>
 }
@@ -115,6 +116,7 @@ export async function observeTurn(input: TurnInput, io: TurnIO): Promise<TurnRes
       return pause('timeout', `T${world.turn} 等待对手回合超时，阻塞项 ${world.blocker}，已暂停。`)
     }
     if (polls++ === 0) io.report(world.turn, 'observing', `T${world.turn} 等待对手回合或外交回应...`)
+    else if (io.settle && polls % 4 === 1) await io.settle(world).catch(() => {})
     waitMs = 1500
   }
   return pause('requested', '已响应暂停请求')

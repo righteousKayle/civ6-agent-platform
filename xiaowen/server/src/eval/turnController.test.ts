@@ -167,3 +167,31 @@ test('unknown teams are not losses, while explicit elimination is sufficient', (
   assert.equal(gameOutcome({ ...win, winner_team: -1 }), null)
   assert.equal(gameOutcome({ ...win, own_team: NaN }), null)
 })
+
+test('observeTurn invokes settle periodically during locked opponent waits only', async () => {
+  const settles: number[] = []
+  const run = replay(
+    snapshot({ active: false }),
+    snapshot({ active: false }),
+    snapshot({ active: false }),
+    snapshot({ active: false }),
+    snapshot({ active: false }),
+    snapshot({ turn: 41 }),
+  )
+  run.io.settle = async (w) => { settles.push(w.turn) }
+  const result = await observeTurn(input, run.io)
+  assert.equal(result.kind, 'ready')
+  assert.deepEqual(settles, [40])
+
+  const skipped: number[] = []
+  for (const s of [
+    snapshot(),
+    snapshot({ active: false, dialogue: { ...exit, choices: ['ACCEPT', 'EXIT'] } }),
+    snapshot({ finished: true, active: false, terminal: win }),
+  ]) {
+    const r = replay(s)
+    r.io.settle = async (w) => { skipped.push(w.turn) }
+    await observeTurn(input, r.io)
+  }
+  assert.deepEqual(skipped, [])
+})

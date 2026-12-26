@@ -6,6 +6,7 @@ import { broadcastMatchEvent, recordTurnSnapshot, updateRuntime } from '../agent
 import { captureTrustedWorldState, persistObservation, type WorldState } from '../domain/world.js'
 import type { Snapshot } from '../agent/turnController.js'
 import { extractJsonObject, streamLocalChatCompletion } from '../agent/llmClient.js'
+import { callMcpTool } from '../bridge/mcpClient.js'
 import { executeVerifiedAction, extractPlannedBaseline } from '../execution/executor.js'
 import { computeSpawnFingerprint, saveIdentityKey } from '../learning/experiments.js'
 import type { Settings } from './settings.js'
@@ -130,7 +131,7 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
   let turn = 0
   let session = ''
   let previousGoal = ''
-  let waitingTurn: { id: string; session: string; turn: number } | undefined
+  let waitingTurn: { id: string; requestId: string; session: string; turn: number } | undefined
   const pendingMoves = new Map<number, QueuedMove>()
   const wake = (phase: 'observing' | 'executing', detail: string, num: number) => {
     updateRuntime(id, { running: true, phase, turnNumber: num, phaseDetail: detail })
@@ -204,6 +205,18 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
     paused: cancelled,
     cancelled,
     report: (n, phase, msg) => wake(phase, msg, n),
+    settle: async (w) => {
+      if (!waitingTurn || waitingTurn.session !== w.session || waitingTurn.turn !== w.turn) return
+      await callMcpTool('execute_game_action', {
+        session: w.session,
+        turn: w.turn,
+        action: 'end_turn',
+        parameters: {},
+        request_id: waitingTurn.requestId,
+        check_only: false,
+        settle_only: true,
+      })
+    },
     dismissExit: (w, d) =>
       executeVerifiedAction({
         matchId: id,
@@ -297,7 +310,10 @@ export function liveIO(g: Scheduled, c: Settings, adapter: SessionAdapter, cance
         plannedBaseline: extractPlannedBaseline(selected.code, selected.args, w),
       })
       if (selected.code === 'end_turn') {
-        waitingTurn = receipt.status === 'waiting' ? { id: key, turn: w.turn, session: w.session } : undefined
+        waitingTurn =
+          receipt.status === 'waiting'
+            ? { id: key, requestId: receipt.requestId, turn: w.turn, session: w.session }
+            : undefined
       }
       const queued = selected.code === 'move_unit' && receipt.evidence.queued === true
       if (queued) {

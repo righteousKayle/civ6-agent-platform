@@ -85,19 +85,27 @@ class Connection:
             raise ConnectionError("Unexpected FireTuner frame size")
         return self.read(size, deadline).rstrip(b"\0").decode("utf-8", errors="replace")
 
-    def contexts(self):
+    def contexts(self, include_all=False):
         deadline = time.monotonic() + 5
         self.send(4, "LSQ:", deadline)
         found = {}
+        soft_deadline = None
         while True:
-            message = self.receive(deadline)
+            try:
+                message = self.receive(soft_deadline if soft_deadline is not None else deadline)
+            except TimeoutError:
+                if include_all and found:
+                    return found
+                raise
             fields = re.split(r"[:\0\r\n]+", message)
             for index, name in zip(fields, fields[1:]):
                 idx_s, name_s = index.strip(), name.strip()
                 if idx_s.isdigit() and name_s:
                     found[name_s] = int(idx_s)
             if "InGame" in found:
-                return found
+                if not include_all:
+                    return found
+                soft_deadline = min(deadline, time.monotonic() + 0.25)
 
     def game_context(self):
         return self.contexts()["InGame"]
@@ -173,7 +181,7 @@ class Tuner:
         """Close non-decision celebration/movie popups that lock PopupManager and block end_turn."""
         closed_names = []
         try:
-            connection, ctx_map = self._contexts_with_reconnect(lambda conn: conn.contexts())
+            connection, ctx_map = self._contexts_with_reconnect(lambda conn: conn.contexts(include_all=True))
             for name in DISMISSIBLE_POPUP_CONTEXTS:
                 index = ctx_map.get(name)
                 if index is None:

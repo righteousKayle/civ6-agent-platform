@@ -140,6 +140,22 @@ class TestLifecycle(unittest.TestCase):
         self.assertIn("for radius = 1, 3 do", inspect_lua)
         self.assertIn("if #available > 0 then break end", inspect_lua)
 
+    def test_connection_contexts_drains_all_frames_when_include_all(self):
+        from civ6_advisor.actions.tuner import Connection
+        proc = Mock()
+        proc.stdin.fileno.return_value = 10
+        with patch("civ6_advisor.actions.tuner.os.set_blocking"):
+            conn = Connection(proc)
+        with patch.object(conn, "send"), \
+                patch.object(conn, "receive", side_effect=["LS:1:InGame", "LS:9:NaturalDisasterPopup", TimeoutError()]):
+            partial = conn.contexts(include_all=False)
+        self.assertEqual(partial, {"InGame": 1})
+
+        with patch.object(conn, "send"), \
+                patch.object(conn, "receive", side_effect=["LS:1:InGame", "LS:9:NaturalDisasterPopup", TimeoutError()]):
+            full = conn.contexts(include_all=True)
+        self.assertEqual(full, {"InGame": 1, "NaturalDisasterPopup": 9})
+
 
 class TestTunerReconnect(unittest.TestCase):
     def test_ensure_connection_respawns_when_tunnel_exited(self):
