@@ -134,6 +134,12 @@ class TestLifecycle(unittest.TestCase):
             self.assertEqual(operate(dict(op="save", identity="aaaa-bbbb-cccc-dddd", turn=10, slot=slot), tuner), "saved")
         tuner.close.assert_not_called()
 
+    def test_inspect_lua_expands_move_options_to_ring_3_when_ring_1_empty(self):
+        from pathlib import Path
+        inspect_lua = Path("civ6_advisor/actions/inspect.lua").read_text(encoding="utf-8")
+        self.assertIn("for radius = 1, 3 do", inspect_lua)
+        self.assertIn("if #available > 0 then break end", inspect_lua)
+
 
 class TestTunerReconnect(unittest.TestCase):
     def test_ensure_connection_respawns_when_tunnel_exited(self):

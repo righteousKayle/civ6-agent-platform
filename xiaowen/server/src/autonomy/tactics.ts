@@ -1,7 +1,7 @@
 import type { WorldCity, WorldState, WorldUnit } from '../domain/world.js'
 import { defender } from '../learning/policy.js'
 import { unitHasOngoingOrder } from '../domain/unitActivity.js'
-import { distance, tile } from './planning.js'
+import { distance, isCombatHostile, tile } from './planning.js'
 import type { Memory } from './policy.js'
 
 export interface Deployment {
@@ -10,7 +10,7 @@ export interface Deployment {
 }
 const lineUnit = (u: WorldUnit) => defender(u) && !/SCOUT|RANGER|SKIRMISHER|SPEC_OPS/.test(u.type)
 const nearbyEnemies = (w: WorldState, c: WorldCity) =>
-  w.visibleHostiles.filter((h) => distance(w, c, h) <= 4).length
+  w.visibleHostiles.filter((h) => isCombatHostile(h) && distance(w, c, h) <= 4).length
 /** Give each exposed city a distinct defender before assigning spare troops to settlers. */
 export function deploy(w: WorldState, m: Memory): Deployment {
   const posts: Record<string, number> = {},

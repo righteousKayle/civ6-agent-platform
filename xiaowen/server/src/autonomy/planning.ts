@@ -33,6 +33,8 @@ export interface Plan {
   route: Record<string, number>
 }
 export const tile = (t: Tile) => t.x + ':' + t.y
+export const isCombatHostile = (h: { type?: string }) =>
+  !/^UNIT_(BUILDER|SETTLER|TRADER|GREAT_)/.test(h.type ?? '')
 export const distance = (w: WorldState, a: Tile, b: Tile) =>
   hexDistance(a, b, w.mapInfo?.wrap_x ? w.mapInfo.width : undefined)
 
@@ -120,7 +122,8 @@ function owned(w: WorldState, c: WorldCity) {
 }
 export function coordinate(w: WorldState, m: Memory) {
   const cities = Object.values(w.cities).sort((a, b) => b.productionYield - a.productionYield || a.id - b.id)
-  const danger = (c: WorldCity) => c.under_siege || w.visibleHostiles.some((h) => distance(w, c, h) <= 4)
+  const danger = (c: WorldCity) =>
+    c.under_siege || w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, c, h) <= 4)
   const front = cities
     .filter(danger)
     .sort((a, b) => Number(b.under_siege ?? false) - Number(a.under_siege ?? false) || a.defense - b.defense)[0]

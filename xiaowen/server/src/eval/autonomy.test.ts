@@ -1275,3 +1275,82 @@ test('repeatable district projects do not outrank permanent infrastructure while
   const withVictory = candidates(w, m, baseline).filter((c) => c.code === 'set_production')
   assert.equal(withVictory[0].args.item, 'PROJECT_LAUNCH_EARTH_SATELLITE')
 })
+
+test('T44: trapped stacked unit skips illegal skip_unit and asks fortified ring-1 neighbor to step aside', () => {
+  const w = snap({
+    turn: 44,
+    blocker: 'ENDTURN_BLOCKING_UNITS',
+    canEnd: true,
+    readyUnit: 1703952,
+    units: {
+      '1245189': { id: 1245189, type: 'UNIT_ARCHER', x: 29, y: 16, moves: 2, damage: 0, activity: -793848223 },
+      '1703952': { id: 1703952, type: 'UNIT_ARCHER', x: 29, y: 16, moves: 2, damage: 0, activity: 1797587246 },
+      '1376264': { id: 1376264, type: 'UNIT_WARRIOR', x: 30, y: 16, moves: 2, damage: 0, activity: -793848223 },
+    },
+    unitActions: {
+      '1703952': [],
+      '1245189': ['alert_unit'],
+      '1376264': ['alert_unit'],
+    },
+    unitMoveOptions: {
+      '1703952': [],
+      '1245189': [],
+      '1376264': [{ x: 31, y: 17 }],
+    },
+  }).world
+  const opts = candidates(w, initialMemory(), baseline)
+  assert.ok(!opts.some((c) => c.code === 'skip_unit'))
+  assert.ok(opts.some((c) => c.code === 'move_unit' && c.args.unit_id === 1376264 && c.args.x === 31 && c.args.y === 17))
+})
+
+test('civilian hostiles do not trigger alarm and surplus combat units curb wartime archer spam', () => {
+  const baseCity = {
+    id: 1,
+    name: '西安',
+    x: 25,
+    y: 17,
+    population: 6,
+    productionType: '',
+    productionHash: 0,
+    productionYield: 15,
+    turnsLeft: -1,
+    defense: 30,
+    food: 12,
+    science: 8,
+    gold: 6,
+    loyalty: 100,
+  }
+  const builderThreat = snap({
+    turn: 44,
+    cities: { '1': baseCity },
+    visibleHostiles: [{ id: 1, owner: 63, type: 'UNIT_BUILDER', x: 26, y: 17, damage: 0 }],
+  }).world
+  const m1 = initialMemory()
+  updateStrategy(builderThreat, m1, 'science')
+  assert.equal(m1.alarm, false)
+
+  const units: Record<string, WorldState['units'][string]> = {}
+  for (let i = 1; i <= 8; i++) {
+    units[String(i)] = { id: i, type: 'UNIT_ARCHER', x: 20 + i, y: 17, moves: 2, damage: 0, activity: -1 }
+  }
+  const surplusAlarm = snap({
+    turn: 44,
+    cities: { '1': baseCity },
+    units,
+    visibleHostiles: [{ id: 99, owner: 63, type: 'UNIT_WARRIOR', x: 26, y: 17, damage: 0 }],
+    availableProduction: { '1': ['UNIT_ARCHER', 'BUILDING_WALLS', 'BUILDING_LIBRARY'] },
+    productionOptions: {
+      '1': [
+        { item: 'UNIT_ARCHER', turns: 4, cost: 60, progress: 0 },
+        { item: 'BUILDING_WALLS', turns: 6, cost: 80, progress: 0 },
+        { item: 'BUILDING_LIBRARY', turns: 6, cost: 90, progress: 0 },
+      ],
+    },
+  }).world
+  const m2 = initialMemory()
+  updateStrategy(surplusAlarm, m2, 'science')
+  assert.equal(m2.alarm, true)
+  const prod = candidates(surplusAlarm, m2, baseline).filter((c) => c.code === 'set_production')
+  assert.equal(prod[0].args.item, 'BUILDING_WALLS')
+  assert.ok(prod.findIndex((c) => c.args.item === 'UNIT_ARCHER') > 0)
+})

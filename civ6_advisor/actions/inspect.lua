@@ -259,22 +259,25 @@ local function inspect()
                     local width, height = Map.GetGridSize()
                     local wrap = Map.IsWrapX and Map.IsWrapX()
                     local ux, uy = unit:GetX(), unit:GetY()
-                    for dx = -1, 1 do
-                        local x = ux + dx
-                        if wrap then x = (x + width) % width end
-                        for y = math.max(0, uy - 1), math.min(height - 1, uy + 1) do
-                            if x >= 0 and x < width and Map.GetPlotDistance(ux, uy, x, y) == 1 then
-                                local params = {[UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y}
-                                local canMove = UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, params)
-                                if canMove and UnitManager.GetMoveToPath then
-                                    local target = Map.GetPlot(x, y)
-                                    if target and target.GetIndex then
-                                        local okPath, path = pcall(UnitManager.GetMoveToPath, unit, target:GetIndex())
-                                        if okPath and type(path) == "table" and #path == 0 then canMove = false end
+                    for radius = 1, 3 do
+                        if #available > 0 then break end
+                        for dx = -radius, radius do
+                            local x = ux + dx
+                            if wrap then x = (x + width) % width end
+                            for y = math.max(0, uy - radius), math.min(height - 1, uy + radius) do
+                                if x >= 0 and x < width and Map.GetPlotDistance(ux, uy, x, y) == radius then
+                                    local params = {[UnitOperationTypes.PARAM_X] = x, [UnitOperationTypes.PARAM_Y] = y}
+                                    local canMove = UnitManager.CanStartOperation(unit, UnitOperationTypes.MOVE_TO, nil, params)
+                                    if canMove and UnitManager.GetMoveToPath then
+                                        local target = Map.GetPlot(x, y)
+                                        if target and target.GetIndex then
+                                            local okPath, path = pcall(UnitManager.GetMoveToPath, unit, target:GetIndex())
+                                            if okPath and type(path) == "table" and #path == 0 then canMove = false end
+                                        end
                                     end
-                                end
-                                if canMove then
-                                    table.insert(available, x .. ":" .. y)
+                                    if canMove then
+                                        table.insert(available, x .. ":" .. y)
+                                    end
                                 end
                             end
                         end

@@ -6,6 +6,7 @@ import { victorySummary } from '../domain/cityHealth.js'
 import {
   coordinate,
   distance,
+  isCombatHostile,
   tile,
   intelligence,
   sequenceBenefit,
@@ -97,7 +98,9 @@ export function updateStrategy(w: WorldState, m: Memory, preferred: Objective) {
   const changed = intelligence(w, m)
   m.preferred = preferred
   const cities = Object.values(w.cities)
-  const alarm = cities.some((c) => c.under_siege || w.visibleHostiles.some((h) => distance(w, h, c) <= 4))
+  const alarm = cities.some(
+    (c) => c.under_siege || w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, c) <= 4),
+  )
   if (!changed && m.review > w.turn && m.alarm === alarm) {
     coordinate(w, m)
     return false
@@ -168,9 +171,10 @@ function production(w: WorldState, m: Memory, id: number, item: string, adjacent
     !units.some((u) => u.type === 'UNIT_SETTLER') &&
     !Object.values(w.cities).some((c) => c.productionType === 'UNIT_SETTLER')
   const builders = units.filter((u) => u.type === 'UNIT_BUILDER').length
-  const enoughTroops =
-    units.filter((u) => !/BUILDER|SETTLER|TRADER|GREAT_|SCOUT/.test(u.type)).length >=
-    Object.keys(w.cities).length + 1
+  const combatUnits = units.filter((u) => !/BUILDER|SETTLER|TRADER|GREAT_|SCOUT/.test(u.type)).length
+  const enoughTroops = combatUnits >= Object.keys(w.cities).length + 1
+  const surplusTroops = combatUnits >= Math.max(6, Object.keys(w.cities).length * 2 + 2)
+  const defenceWeight = m.alarm ? (item.startsWith('UNIT_') && surplusTroops ? 1 : 9) : enoughTroops ? -1 : 2.6
   let prior =
     2 * x.strategy +
     2 * progress +
@@ -181,7 +185,7 @@ function production(w: WorldState, m: Memory, id: number, item: string, adjacent
     1.7 * culture +
     1.6 * gold +
     10 * victory +
-    defence * (m.alarm ? 9 : enoughTroops ? -1 : 2.6)
+    defence * defenceWeight
   if (expansion) prior += needSettler ? (w.turn < 120 ? 5 : 2) : -6
   if (repeatableProject) prior -= 2.5
   if (growth) prior += item === 'UNIT_BUILDER' ? (builders === 0 ? 3 : -2) : 1.2
@@ -677,8 +681,9 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
         },
       )
     }
+    const actionsKnown = w.unitActions != null && id in w.unitActions
     for (const code of ['fortify_unit', 'skip_unit', 'sleep_unit'])
-      if (actions.includes(code) || (code === 'skip_unit' && id === ready)) {
+      if (actions.includes(code) || (code === 'skip_unit' && id === ready && !actionsKnown)) {
         add(
           120,
           task,
@@ -695,6 +700,26 @@ export function candidates(w: WorldState, m: Memory, model: Model): Choice[] {
       }
   }
   if (stacked) return ranked().filter((v) => v.code === 'move_unit' && v.priority === 166)
+  // If the ready unit is trapped on a stacked tile and surrounded by friendly units, ask a ring-1 neighbor to step aside.
+  if (list.length === 0 && ready != null && w.units[ready]) {
+    const trapped = w.units[ready]
+    for (const neighbor of Object.values(w.units)) {
+      if (neighbor.id === trapped.id || neighbor.moves <= 0 || distance(w, neighbor, trapped) !== 1) continue
+      for (const pos of w.unitMoveOptions?.[neighbor.id] ?? []) {
+        if (tile(pos) === tile(neighbor) || tile(pos) === tile(trapped)) continue
+        const danger = +w.visibleHostiles.some((h) => isCombatHostile(h) && distance(w, h, pos) <= 2)
+        add(
+          166,
+          '疏通堆叠',
+          'move_unit',
+          { unit_id: neighbor.id, x: pos.x, y: pos.y },
+          distance(w, pos, trapped) - 2 * danger,
+          { danger, distance: distance(w, pos, trapped) },
+        )
+      }
+    }
+    if (list.length > 0) return ranked()
+  }
   if (
     w.canEnd &&
     (ready == null || (w.units[ready]?.moves ?? 0) <= 0) &&
