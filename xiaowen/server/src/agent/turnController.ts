@@ -7,7 +7,7 @@ import type { ExecuteActionOutcome, ExecuteActionRequest } from '../execution/ex
 export type Snapshot = Extract<ObservationBuildResult, { ok: true }>
 export const MAX_STALLED_CYCLES = 3
 const MAX_OPPONENT_POLLS = 20
-const MAX_EXIT_DIALOGUES = 3
+const MAX_EXIT_DIALOGUES = 12
 const MAX_REFRESHES = 2
 
 interface Reader {

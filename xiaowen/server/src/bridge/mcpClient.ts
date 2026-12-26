@@ -170,6 +170,7 @@ export interface LiveInspectResult {
     x: number
     y: number
     damage?: number
+    wall_damage?: number
     distance_to_own_city?: number
   }>
   attack_options?: Array<{

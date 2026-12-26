@@ -1092,3 +1092,77 @@ test('a stop during the first observation of the new turn keeps that snapshot wi
   assert.equal(end.final, next)
   assert.deepEqual(f.writes, ['end_turn'])
 })
+
+test('attack evidence confirms ranged kills, city kills, and wall damage, and rejects unchanged attacks', () => {
+  const rangedBefore = snap({
+    combatObserved: true,
+    units: {
+      '10': { id: 10, type: 'UNIT_ARCHER', x: 1, y: 1, moves: 2, damage: 0, activity: -1 },
+    },
+    visibleHostiles: [{ id: 7, owner: 1, x: 2, y: 1, damage: 60, wall_damage: 0 }],
+  }).world
+  const rangedKilled = structuredClone(rangedBefore)
+  rangedKilled.visibleHostiles = []
+  rangedKilled.units['10'].moves = 0
+  assert.equal(
+    evaluateActionEvidence('ranged_attack', { unit_id: 10, x: 2, y: 1 }, rangedBefore, rangedKilled, true).status,
+    'confirmed',
+  )
+  assert.equal(
+    evaluateActionEvidence('ranged_attack', { unit_id: 10, x: 2, y: 1 }, rangedBefore, rangedBefore, true).status,
+    'unverified',
+  )
+
+  const cityBefore = snap({
+    combatObserved: true,
+    visibleHostiles: [{ id: 8, owner: 1, x: 2, y: 2, damage: 50, wall_damage: 0 }],
+    attackOptions: [{ action: 'city_ranged_attack', parameters: { city_id: 1, x: 2, y: 2 } }],
+  }).world
+  const cityKilled = structuredClone(cityBefore)
+  cityKilled.visibleHostiles = []
+  cityKilled.attackOptions = []
+  assert.equal(
+    evaluateActionEvidence('city_ranged_attack', { city_id: 1, x: 2, y: 2 }, cityBefore, cityKilled, true).status,
+    'confirmed',
+  )
+
+  const wallDamaged = structuredClone(cityBefore)
+  wallDamaged.visibleHostiles[0].wall_damage = 25
+  assert.equal(
+    evaluateActionEvidence('city_ranged_attack', { city_id: 1, x: 2, y: 2 }, cityBefore, wallDamaged, true).status,
+    'confirmed',
+  )
+})
+
+test('a 4-resolution world congress session submits all votes and submits turn without stalling', async () => {
+  const resolutions = [1, 2, 3, 4].map((n) => ({
+    hash: 100 + n,
+    type: `WC_RES_${n}`,
+    name: `议案${n}`,
+    options: 2,
+  }))
+  const voting = snap({
+    turn: 120,
+    canEnd: false,
+    blocker: 'ENDTURN_BLOCKING_WORLD_CONGRESS_SESSION',
+    worldCongress: { voting_open: true, favor: 80, resolutions },
+  })
+  const f = fixture(voting, voting, voting, voting, voting, snap({ turn: 121 }))
+  const run = f.io.act
+  f.io.act = async (s, choices, selected, m, strategy) => {
+    const out = await run(s, choices, selected, m, strategy)
+    if (selected.code === 'congress_vote') {
+      return { ...out, status: 'unverified', submitStatus: 'submitted', afterWorld: voting.world }
+    }
+    return { ...out, status: 'confirmed', submitStatus: 'submitted', afterWorld: snap({ turn: 121 }).world }
+  }
+  const end = await play(voting, { ...f.config, stopBeforeTurn: 121 }, f.io)
+  assert.equal(end.result, 'practice')
+  assert.deepEqual(f.writes, [
+    'congress_vote',
+    'congress_vote',
+    'congress_vote',
+    'congress_vote',
+    'congress_submit',
+  ])
+})

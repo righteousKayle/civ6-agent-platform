@@ -129,6 +129,8 @@ class Tuner:
             process.stdout.close()
 
     def _ensure_connection(self):
+        if self.connection is not None and self.connection.process.poll() is not None:
+            self.close()
         if self.connection is None:
             process = subprocess.Popen(self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
             self.connection = Connection(process, port=self.tuner_port)
@@ -145,10 +147,23 @@ class Tuner:
             if message.startswith("ERR:"):
                 raise TunerScriptError(message.strip())
 
-    def run(self, lua, timeout=5.0):
+    def _contexts_with_reconnect(self, lookup):
+        # Only reconnect on read-only LSQ: context lookup before any Lua CMD: is sent.
         try:
             connection = self._ensure_connection()
-            index = connection.game_context()
+            return connection, lookup(connection)
+        except OSError:
+            self.close()
+            connection = self._ensure_connection()
+            return connection, lookup(connection)
+
+    def run(self, lua, timeout=5.0):
+        try:
+            connection, index = self._contexts_with_reconnect(lambda conn: conn.game_context())
+        except OSError:
+            self.close()
+            raise
+        try:
             return self._run_index(connection, index, lua, timeout=timeout)
         except OSError:
             self.close()
@@ -158,8 +173,7 @@ class Tuner:
         """Close non-decision celebration/movie popups that lock PopupManager and block end_turn."""
         closed_names = []
         try:
-            connection = self._ensure_connection()
-            ctx_map = connection.contexts()
+            connection, ctx_map = self._contexts_with_reconnect(lambda conn: conn.contexts())
             for name in DISMISSIBLE_POPUP_CONTEXTS:
                 index = ctx_map.get(name)
                 if index is None:

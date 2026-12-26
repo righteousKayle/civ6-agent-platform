@@ -1,9 +1,10 @@
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from civ6_advisor.actions.catalog import ACTIONS, validate
 from civ6_advisor.actions.lifecycle import operate, script_for
 from civ6_advisor.actions.service import game_script
+from civ6_advisor.actions.tuner import Tuner
 
 
 class TestLifecycle(unittest.TestCase):
@@ -60,3 +61,53 @@ class TestLifecycle(unittest.TestCase):
             self.assertNotIn("ACCEPT_EMERGENCY", script)
         with self.assertRaises(ValueError):
             validate(action, {"blocker": "ENDTURN_BLOCKING_UNKNOWN"})
+
+
+class TestTunerReconnect(unittest.TestCase):
+    def test_ensure_connection_respawns_when_tunnel_exited(self):
+        tuner = Tuner("win-host")
+        dead_proc = Mock()
+        dead_proc.poll.return_value = 0
+        dead_conn = Mock(process=dead_proc)
+        tuner.connection = dead_conn
+
+        fresh_proc = Mock()
+        fresh_proc.poll.return_value = None
+        fresh_proc.stdin.fileno.return_value = 10
+        with patch("civ6_advisor.actions.tuner.subprocess.Popen", return_value=fresh_proc) as popen, \
+                patch("civ6_advisor.actions.tuner.os.set_blocking"):
+            conn = tuner._ensure_connection()
+
+        self.assertIsNot(conn, dead_conn)
+        self.assertIs(conn.process, fresh_proc)
+        dead_proc.stdin.close.assert_called_once()
+        popen.assert_called_once()
+
+    def test_run_reconnects_once_on_context_lookup_oserror(self):
+        tuner = Tuner("win-host")
+        first = Mock()
+        first.game_context.side_effect = BrokenPipeError("stale tunnel")
+        second = Mock()
+        second.game_context.return_value = 42
+        with patch.object(tuner, "_ensure_connection", side_effect=[first, second]) as ensure, \
+                patch.object(tuner, "close") as close, \
+                patch.object(tuner, "_run_index", return_value="ready") as run_index:
+            result = tuner.run('respond("ready")')
+
+        self.assertEqual(result, "ready")
+        self.assertEqual(ensure.call_count, 2)
+        close.assert_called_once()
+        run_index.assert_called_once_with(second, 42, 'respond("ready")', timeout=5.0)
+
+    def test_run_never_retries_command_after_oserror(self):
+        tuner = Tuner("win-host")
+        conn = Mock()
+        conn.game_context.return_value = 7
+        with patch.object(tuner, "_ensure_connection", return_value=conn), \
+                patch.object(tuner, "close") as close, \
+                patch.object(tuner, "_run_index", side_effect=BrokenPipeError("during write")) as run_index:
+            with self.assertRaises(BrokenPipeError):
+                tuner.run('respond("write")')
+
+        run_index.assert_called_once()
+        close.assert_called_once()

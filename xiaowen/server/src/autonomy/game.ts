@@ -619,7 +619,8 @@ export async function play(initial: Snapshot, options: GameOptions, io: GameIO):
       if (u) memory.visited.unshift(`${u.x}:${u.y}`)
     }
     const stamp = signature(w)
-    stalled = stamp === lastSignature && !preflight && receipt.status !== 'confirmed' ? stalled + 1 : 0
+    const voting = selected.code === 'congress_vote' && receipt.submitStatus === 'submitted'
+    stalled = stamp === lastSignature && !preflight && !voting && receipt.status !== 'confirmed' ? stalled + 1 : 0
     lastSignature = stamp
     if (receipt.status === 'confirmed' && receipt.afterWorld) await safePoint(receipt.afterWorld)
   }
