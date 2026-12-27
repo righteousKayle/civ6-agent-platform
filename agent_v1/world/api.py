@@ -33,6 +33,12 @@ VERBS = (
     "project",
     "wait",
     "query",
+    "civic",
+    "set_policy_slot",
+    "move_unit",
+    "melee_attack",
+    "ranged_attack",
+    "air_attack",
 )
 FIELDS = (
     "x y population production faith_pressure converted_civs religion_needed "
