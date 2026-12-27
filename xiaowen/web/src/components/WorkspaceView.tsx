@@ -19,6 +19,8 @@ import {
   choiceLabel,
   scopes,
   statuses,
+  type DaggerItem,
+  type DaggerResult,
   type Decision,
   type Entry,
   type Health,
@@ -749,21 +751,39 @@ export function WorkspaceView({
   const rows = state.records
   const [splitFilter, setSplitFilter] = useState<'all' | 'train' | 'dev'>('all')
   const [scopeFilter, setScopeFilter] = useState<string>('all')
+  const [dagger, setDagger] = useState<DaggerResult | null>(null)
+  const [onlyDagger, setOnlyDagger] = useState(false)
 
   const trainCount = rows.filter((r) => r.split === 'train').length
   const devCount = rows.filter((r) => r.split === 'dev').length
   const teacherCount = rows.filter((r) => Boolean(r.proposals.teacher)).length
   const confirmedCount = rows.filter((r) => r.receipt?.status === 'confirmed').length
-  const modelCount = Object.keys(state.models).length
+  const modelNames = Object.keys(state.models)
+  const modelCount = modelNames.length
+  const latestModel = modelNames.at(-1) || ''
+
+  const daggerMap = new Map<string, DaggerItem>(
+    (dagger?.items ?? []).map((item) => [item.qid, item]),
+  )
 
   const presentScopes = Array.from(new Set(rows.map((r) => r.scope)))
 
   const filtered = rows.filter(
     (r) =>
       (splitFilter === 'all' || r.split === splitFilter) &&
-      (scopeFilter === 'all' || r.scope === scopeFilter),
+      (scopeFilter === 'all' || r.scope === scopeFilter) &&
+      (!onlyDagger || daggerMap.has(r.id)),
   )
   const chosen = filtered.find((r) => r.id === selected) ?? filtered[0]
+
+  const runDaggerScan = async () => {
+    if (!latestModel) return
+    const res = (await act('dagger', { model: latestModel, limit: 12 })) as DaggerResult | undefined
+    if (res && res.items) {
+      setDagger(res)
+      if (res.items[0]) setSelected(res.items[0].qid)
+    }
+  }
 
   const teacherPct = rows.length ? `${Math.round((teacherCount / rows.length) * 100)}%` : undefined
   const turnSpark = rows
@@ -835,37 +855,70 @@ export function WorkspaceView({
             />
           </div>
 
-          {/* Scope Chips */}
-          {presentScopes.length > 1 && (
-            <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setScopeFilter('all')}
-                className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                  scopeFilter === 'all'
-                    ? 'border-lime bg-[rgba(198,255,61,0.10)] text-lime'
-                    : 'border-line bg-ink text-muted hover:border-line-strong hover:text-text'
-                }`}
-              >
-                全部范围
-              </button>
-              {presentScopes.map((sc) => {
-                const active = scopeFilter === sc
-                return (
+          {/* Scope & DAgger Filter Chips */}
+          {(presentScopes.length > 1 || modelCount > 0) && (
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {presentScopes.length > 1 && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setScopeFilter('all')}
+                      className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                        scopeFilter === 'all'
+                          ? 'border-lime bg-[rgba(198,255,61,0.10)] text-lime'
+                          : 'border-line bg-ink text-muted hover:border-line-strong hover:text-text'
+                      }`}
+                    >
+                      全部范围
+                    </button>
+                    {presentScopes.map((sc) => {
+                      const active = scopeFilter === sc
+                      return (
+                        <button
+                          key={sc}
+                          type="button"
+                          onClick={() => setScopeFilter(sc)}
+                          className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                            active
+                              ? 'border-lime bg-[rgba(198,255,61,0.10)] text-lime'
+                              : 'border-line bg-ink text-muted hover:border-line-strong hover:text-text'
+                          }`}
+                        >
+                          {scopes[sc] || sc}
+                        </button>
+                      )
+                    })}
+                  </>
+                )}
+              </div>
+
+              {modelCount > 0 && (
+                <div className="flex items-center gap-1.5">
+                  {dagger && (
+                    <button
+                      type="button"
+                      onClick={() => setOnlyDagger((v) => !v)}
+                      className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
+                        onlyDagger
+                          ? 'border-amber bg-[rgba(255,181,71,0.12)] text-amber'
+                          : 'border-line bg-ink text-muted hover:text-text'
+                      }`}
+                    >
+                      仅看优先补标 ({dagger.items.length})
+                    </button>
+                  )}
                   <button
-                    key={sc}
                     type="button"
-                    onClick={() => setScopeFilter(sc)}
-                    className={`rounded-full border px-2.5 py-1 text-[11.5px] font-medium transition-colors ${
-                      active
-                        ? 'border-lime bg-[rgba(198,255,61,0.10)] text-lime'
-                        : 'border-line bg-ink text-muted hover:border-line-strong hover:text-text'
-                    }`}
+                    disabled={busy}
+                    onClick={() => void runDaggerScan()}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-line bg-raised px-2.5 py-1 text-[11.5px] font-medium text-text transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-40"
                   >
-                    {scopes[sc] || sc}
+                    <ScanEye className="h-3.5 w-3.5 text-lime" />
+                    DAgger 优先补标扫描
                   </button>
-                )
-              })}
+                </div>
+              )}
             </div>
           )}
 
@@ -891,6 +944,7 @@ export function WorkspaceView({
               {filtered.map((r) => {
                 const isSelected = r.id === chosen?.id
                 const st = statusTone(r)
+                const dag = daggerMap.get(r.id)
                 return (
                   <button
                     key={r.id}
@@ -913,12 +967,23 @@ export function WorkspaceView({
                     </span>
 
                     <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="truncate text-[13.5px] font-semibold text-text">
                           {scopes[r.scope] || r.scope}
                         </span>
                         {r.subject !== null && (
                           <span className="font-mono text-[11px] text-faint">#{r.subject}</span>
+                        )}
+                        {dag && (
+                          <span
+                            className={`rounded-full border px-2 py-0.5 font-mono text-[10px] font-medium num ${
+                              dag.disagree
+                                ? 'border-[rgba(255,181,71,0.4)] bg-[rgba(255,181,71,0.12)] text-amber'
+                                : 'border-line-strong bg-raised text-muted'
+                            }`}
+                          >
+                            {dag.reasons[0]} · Δp {(dag.margin * 100).toFixed(0)}%
+                          </span>
                         )}
                       </div>
                       <div className="mt-0.5 truncate text-[12px] text-muted">

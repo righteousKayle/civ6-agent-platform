@@ -50,6 +50,41 @@ VERBS = (
     "activate_great_person",
     "remove_feature",
     "harvest_resource",
+    "explore",
+    "build_improvement",
+    "repair_improvement",
+    "remove_improvement",
+    "pillage",
+    "upgrade_unit",
+    "promote_unit",
+    "trade_route",
+    "spread_religion",
+    "spy_travel",
+    "spy_mission",
+    "purchase_item",
+    "purchase_plot",
+    "swap_tile",
+    "manage_citizen",
+    "city_ranged_attack",
+    "send_envoy",
+    "appoint_governor",
+    "assign_governor",
+    "promote_governor",
+    "change_government",
+    "choose_pantheon",
+    "found_religion",
+    "add_belief",
+    "recruit_great_person",
+    "reject_great_person",
+    "patronize_great_person",
+    "open_diplomacy",
+    "respond_to_deal",
+    "respond_to_dialogue",
+    "propose_exchange",
+    "congress_vote",
+    "congress_submit",
+    "choose_dedication",
+    "resolve_mandatory",
 )
 FIELDS = (
     "x y population production faith_pressure converted_civs religion_needed "
@@ -79,6 +114,35 @@ LABELS = (
     "policy",
     "topic",
     "terrain",
+    "target_player",
+    "individual_id",
+    "resolution",
+    "option",
+    "target_index",
+    "votes",
+    "dialogue_id",
+    "statement_serial",
+    "currency",
+    "interaction",
+    "choice",
+    "offer",
+    "offer_amount",
+    "offer_duration",
+    "request",
+    "request_amount",
+    "request_duration",
+    "blocker",
+    "accept",
+    "locked",
+    "append",
+    "query_kind",
+    "city_id",
+    "player_id",
+    "government",
+    "category",
+    "leader",
+    "feature",
+    "improvement",
 )
 
 
@@ -125,10 +189,15 @@ def categories(n, **tokens):
     # Feature hashing, never hashes arbitrary metadata, keys or entity identifiers.
     vector = [0.0] * n
     for name, val in tokens.items():
-        if isinstance(val, str):
-            bits = hashlib.blake2s(f"{name}={val}".encode()).digest()
-            for j in range(4):
-                vector[bits[j] % n] += 0.5 if bits[j + 4] & 1 else -0.5
+        if type(val) is bool:
+            encoded = "true" if val else "false"
+        elif isinstance(val, str) or type(val) is int:
+            encoded = str(val)
+        else:
+            continue
+        bits = hashlib.blake2s(f"{name}={encoded}".encode()).digest()
+        for j in range(4):
+            vector[bits[j] % n] += 0.5 if bits[j + 4] & 1 else -0.5
     return vector
 
 
@@ -231,7 +300,10 @@ def encode(input: dict) -> dict:
             float(dest is not None),
         ]
         features += states[dest][:16] if dest is not None else [0.0] * 16
-        actions.append(features + categories(32, verb=verb, **labels(args)))
+        cat_dim = 64 - len(features)
+        if cat_dim <= 0:
+            raise ValueError("action feature overflow")
+        actions.append(features + categories(cat_dim, verb=verb, **labels(args)))
     if not any(legal):
         return refresh("no_legal_action")
     return dict(

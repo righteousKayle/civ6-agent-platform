@@ -1,13 +1,15 @@
-import type { ReactNode } from 'react'
+import { useState, type ReactNode } from 'react'
 import {
   ArrowRight,
   BookOpen,
   ChartNoAxesCombined,
   Check,
   Database,
+  FolderPlus,
   RefreshCw,
   Scale,
   ShieldAlert,
+  X,
 } from 'lucide-react'
 import type { Book, Health, State } from '../api'
 
@@ -19,6 +21,7 @@ interface AppShellProps {
   books: Book[]
   selectedBook: string
   onSelectBook: (name: string) => void
+  onCreateBook: (name: string) => Promise<void>
   state?: State
   health?: Health
   busy: boolean
@@ -53,6 +56,7 @@ export function AppShell({
   books,
   selectedBook,
   onSelectBook,
+  onCreateBook,
   state,
   health,
   busy,
@@ -60,6 +64,8 @@ export function AppShell({
   onRefresh,
   children,
 }: AppShellProps) {
+  const [creating, setCreating] = useState(false)
+  const [newBookName, setNewBookName] = useState('')
   const navItems: Array<{
     id: NavTab
     label: string
@@ -182,6 +188,19 @@ export function AppShell({
                   </span>
                 </div>
               ))}
+              {health?.compute && (
+                <div className="flex items-center justify-between border-t border-line pt-1.5">
+                  <span className="text-muted">算力</span>
+                  <span
+                    className={`truncate max-w-[125px] font-mono text-[11px] ${
+                      health.compute.cuda ? 'text-lime' : 'text-muted'
+                    }`}
+                    title={health.compute.device || 'CPU'}
+                  >
+                    {health.compute.cuda ? 'CUDA 就绪' : 'CPU 模式'}
+                  </span>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -271,7 +290,7 @@ export function AppShell({
                   disabled={busy}
                   value={selectedBook}
                   onChange={(e) => onSelectBook(e.target.value)}
-                  className="max-w-[180px] sm:max-w-[220px] truncate bg-panel text-[13px] font-medium text-text focus:outline-none disabled:opacity-50"
+                  className="max-w-[160px] sm:max-w-[200px] truncate bg-panel text-[13px] font-medium text-text focus:outline-none disabled:opacity-50"
                 >
                   {books.map((b) => (
                     <option key={b.name} value={b.name} className="bg-panel text-text">
@@ -280,6 +299,59 @@ export function AppShell({
                   ))}
                 </select>
               </div>
+            )}
+
+            {creating ? (
+              <form
+                className="flex items-center gap-1.5 rounded-[10px] border border-lime/50 bg-panel px-2 py-1"
+                onSubmit={(e) => {
+                  e.preventDefault()
+                  const trimmed = newBookName.trim()
+                  if (!trimmed) return
+                  void onCreateBook(trimmed).then(() => {
+                    setNewBookName('')
+                    setCreating(false)
+                  })
+                }}
+              >
+                <input
+                  value={newBookName}
+                  onChange={(e) => setNewBookName(e.target.value)}
+                  placeholder="新库名，如 dev-02"
+                  pattern="[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}"
+                  required
+                  className="w-32 bg-ink rounded-[6px] border border-line px-2 py-1 text-[12px] text-text placeholder:text-faint focus:border-lime focus:outline-none"
+                />
+                <button
+                  type="submit"
+                  disabled={busy || !newBookName.trim()}
+                  className="h-7 rounded-[6px] bg-lime px-2 text-[12px] font-semibold text-ink disabled:opacity-40"
+                >
+                  创建
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCreating(false)
+                    setNewBookName('')
+                  }}
+                  aria-label="取消新建库"
+                  className="h-7 rounded-[6px] px-1.5 text-muted hover:text-text"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </form>
+            ) : (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => setCreating(true)}
+                title="新建独立实机教学库"
+                className="inline-flex h-9 items-center gap-1.5 rounded-[10px] border border-line bg-panel px-2.5 text-[13px] font-medium text-muted transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-50"
+              >
+                <FolderPlus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span className="hidden xl:inline">新建库</span>
+              </button>
             )}
 
             <button

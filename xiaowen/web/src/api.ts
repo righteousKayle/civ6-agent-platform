@@ -37,24 +37,110 @@ export type Entry = {
   proposals: Record<string, Decision>
   receipt?: { status: string; request: string; evidence?: unknown }
 }
-type Score = { accuracy: number; count: number; nll: number }
+export type Score = { accuracy: number; count: number; nll: number }
 export type Model = {
   candidate_digest: string
+  initial?: string
+  parent_path?: string | null
+  device?: string
+  bf16?: boolean
   steps: number
-  history: { loss: number; kl: number }[]
+  history: { loss: number; kl: number; grad_norm?: number; changed?: number }[]
   train_before: Score
   train_after: Score
   dev_before: Score | null
   dev_after: Score | null
 }
 export type Trial = {
+  trial_id?: number
   mode: string
   pending?: boolean
   attempt: number
   passed: boolean
   valid: boolean
+  candidate?: string
+  parent?: string | null
   reasons: string[]
   metrics: Record<string, number | number[] | string[]>
+}
+export type JudgeStatus = {
+  stable: string | null
+  consecutive_compare_failures: number
+  auto_promotion_paused: boolean
+  transitions: { id: number; model: string; action: string; trial_id: number | null }[]
+  trials: {
+    trial_id: number
+    mode: string
+    attempt: number
+    candidate: string
+    parent: string | null
+    synthetic: boolean
+    settled: boolean
+    valid: boolean | null
+    passed: boolean | null
+  }[]
+}
+export type CurriculumTier = {
+  index: number
+  name: string
+  difficulty: string
+  size: string
+  speed: string
+  is_practice: boolean
+  unlocked: boolean
+  verified: boolean
+  verified_model_id: string | null
+  best_win_rate: number | null
+  real_batches_count: number
+  synthetic_batches_count: number
+}
+export type CurriculumSummary = {
+  current_tier: string
+  highest_verified_tier: string | null
+  ladder: CurriculumTier[]
+  regression_tasks_due: { tier: string; triggered_by_tier: string; status: string }[]
+  regression_failures: { tier: string; triggered_by_tier: string; status: string }[]
+  disclaimer: string
+}
+export type AblationReport = {
+  scope: string
+  synthetic: boolean
+  steps: number
+  device: string
+  held_out_maps: number
+  train_count: number
+  dev_count: number
+  mean_nll_delta: number
+  variants: {
+    with_plan: { dev_before: Score | null; dev_after: Score | null; train_after: Score | null }
+    without_plan: { dev_before: Score | null; dev_after: Score | null; train_after: Score | null }
+  }
+}
+export type BenchmarkResult = {
+  iterations: number
+  device: string
+  mean_ms: number
+  p50_ms: number
+  p95_ms: number
+  p99_ms: number
+  meets_250ms_target: boolean
+}
+export type DaggerItem = {
+  qid: string
+  turn: number
+  scope: string
+  split: string
+  margin: number
+  entropy: number
+  predicted_key: string
+  disagree: boolean
+  reasons: string[]
+  priority: number
+}
+export type DaggerResult = {
+  model: string
+  total: number
+  items: DaggerItem[]
 }
 export type Book = { name: string; synthetic: boolean }
 export type State = Book & {
@@ -62,8 +148,11 @@ export type State = Book & {
   records: Entry[]
   models: Record<string, Model>
   trials: Trial[]
+  judge?: JudgeStatus
+  curriculum?: CurriculumSummary
+  ablation?: AblationReport | null
   allowSubmit: boolean
-  job?: { name: string; steps: number; book: string }
+  job?: { name: string; steps: number; book: string; device?: string; parent?: string | null }
   error?: string
 }
 export type Health = {
@@ -75,6 +164,7 @@ export type Health = {
     error?: string
   }
   coach: { ready: boolean; model?: string; error?: string }
+  compute?: { cuda: boolean; device: string | null }
 }
 export async function api<T>(path: string, body?: object): Promise<T> {
   const res = await fetch(

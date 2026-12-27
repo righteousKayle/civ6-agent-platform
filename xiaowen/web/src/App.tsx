@@ -8,12 +8,18 @@ import { TrainingView } from './components/TrainingView'
 import { WorkspaceView, type ActionFn } from './components/WorkspaceView'
 
 const ACTION_TOASTS: Record<string, string> = {
+  create_book: '已新建实机教学库',
   capture: '已采集当前局面',
   human: '已记录人工选择',
   teach: '教练已完成事前标注',
   submit: '已向实机提交示范动作',
   reconcile: '已刷新原请求核验回执',
   fit: '已启动行为克隆后台训练',
+  ablation: '计划记忆局部消融对比已完成',
+  benchmark: '本地前向推理测速已完成',
+  dagger: 'DAgger 优先补标扫描已完成',
+  promote: '已将正式候选晋级为稳定版',
+  rollback: '已回滚稳定版本',
 }
 
 export default function App() {
@@ -90,9 +96,14 @@ export default function App() {
     setError('')
     setDismissed(false)
     try {
-      const result = await api<any>(op, { book, ...body })
+      const result = await api<any>(op, op === 'create_book' ? body : { book, ...body })
       if (result.qid) setSelected(result.qid)
-      await refresh()
+      if (op === 'create_book' && result.book) {
+        setBook(result.book)
+        setSelected('')
+      } else {
+        await refresh()
+      }
       if (ACTION_TOASTS[op]) notify(ACTION_TOASTS[op], 'lime')
       return result
     } catch (e) {
@@ -127,6 +138,9 @@ export default function App() {
       books={state?.books ?? books}
       selectedBook={book}
       onSelectBook={handleSelectBook}
+      onCreateBook={async (name) => {
+        await act('create_book', { name })
+      }}
       state={state}
       health={health}
       busy={busy}
@@ -173,13 +187,17 @@ export default function App() {
         <TrainingView
           key={book}
           state={state}
+          health={health}
           busy={busy || Boolean(state.job)}
-          train={(steps) => void act('fit', { steps })}
+          train={(opts) => void act('fit', opts)}
+          act={act}
           notify={notify}
         />
       )}
 
-      {state && tab === 'evaluation' && <EvaluationView state={state} />}
+      {state && tab === 'evaluation' && (
+        <EvaluationView state={state} busy={busy} act={act} />
+      )}
 
       <Toast toast={toast} />
     </AppShell>

@@ -47,6 +47,9 @@ def main():
     fit = commands.add_parser("fit")
     fit.add_argument("folder", type=Path)
     fit.add_argument("--steps", type=int, default=12)
+    fit.add_argument("--parent", type=Path)
+    fit.add_argument("--device", default="cpu")
+    fit.add_argument("--bf16", action="store_true")
     args = parser.parse_args()
     action = args.command
     if action == "init":
@@ -109,7 +112,14 @@ def main():
         out = reconcile(store, bridge, args.qid)
     elif action == "fit":
         with exclusive(store.root, "gpu"):
-            out = train(store, args.folder, steps=args.steps)
+            out = train(
+                store,
+                args.folder,
+                steps=args.steps,
+                parent_path=args.parent,
+                device=args.device,
+                bf16=args.bf16,
+            )
     elif action == "shadow":
         manifest = json.loads(args.model.with_name("manifest.json").read_text())
         model = load(args.model)

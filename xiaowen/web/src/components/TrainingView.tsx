@@ -8,13 +8,17 @@ import {
   Copy,
   Cpu,
   Database,
+  FlaskConical,
+  Gauge,
   Play,
   Sparkles,
   Target,
 } from 'lucide-react'
-import type { Model, State } from '../api'
+import type { AblationReport, BenchmarkResult, Health, Model, State } from '../api'
 import { buildAreaPath, buildMonotonePath, niceFloatTicks } from '../lib/chart'
 import { KpiCard } from './KpiCard'
+import { SegmentedControl } from './SegmentedControl'
+import type { ActionFn } from './WorkspaceView'
 
 const formatPct = (n: number) => `${(Math.round(n * 1000) / 10).toFixed(1)}%`
 
@@ -324,23 +328,34 @@ function LossCurveChart({ model }: { model: Model }) {
 
 export function TrainingView({
   state,
+  health,
   busy,
   train,
+  act,
   notify,
 }: {
   state: State
+  health?: Health
   busy: boolean
-  train: (steps: number) => void
+  train: (opts: { steps: number; parent?: string; device: 'cpu' | 'cuda'; bf16: boolean }) => void
+  act: ActionFn
   notify: (text: string, tone?: 'lime' | 'amber') => void
 }) {
   const [steps, setSteps] = useState(12)
   const [selection, setSelection] = useState('')
+  const [parentModel, setParentModel] = useState('')
+  const [device, setDevice] = useState<'cpu' | 'cuda'>('cpu')
   const [showDigest, setShowDigest] = useState(false)
   const [copied, setCopied] = useState(false)
+  const [benchmark, setBenchmark] = useState<BenchmarkResult | null>(null)
+  const [benchIters, setBenchIters] = useState(200)
 
+  const cudaAvailable = Boolean(health?.compute?.cuda)
+  const effectiveDevice: 'cpu' | 'cuda' = cudaAvailable ? device : 'cpu'
   const names = Object.keys(state.models)
   const active = selection && state.models[selection] ? selection : names.at(-1) || ''
   const model = active ? state.models[active] : undefined
+  const ablation: AblationReport | null = state.ablation ?? null
 
   const usableCount = state.records.filter(
     (r) =>
@@ -588,11 +603,11 @@ export function TrainingView({
                 </div>
                 <div>
                   <h2 className="font-display text-[16px] font-semibold text-text">行为克隆</h2>
-                  <p className="text-[12px] text-muted">离线监督策略拟合</p>
+                  <p className="text-[12px] text-muted">持久 AdamW · 支持父权重续训</p>
                 </div>
               </div>
               <span className="rounded-full border border-line bg-raised px-2.5 py-0.5 font-mono text-[11px] text-lime">
-                CPU
+                {effectiveDevice === 'cuda' ? 'CUDA · BF16' : 'CPU'}
               </span>
             </div>
 
@@ -602,8 +617,12 @@ export function TrainingView({
                 <span className="font-mono font-semibold text-text num">{usableCount} 条</span>
               </div>
               <div className="flex items-center justify-between py-2.5">
-                <span className="text-muted">训练设备</span>
-                <span className="font-mono text-[12px] text-text">本机 · 2 线程</span>
+                <span className="text-muted">硬件环境</span>
+                <span className="truncate max-w-[190px] font-mono text-[12px] text-text">
+                  {cudaAvailable && effectiveDevice === 'cuda'
+                    ? health?.compute?.device || 'CUDA GPU'
+                    : '本机 CPU · 2 线程'}
+                </span>
               </div>
             </div>
 
@@ -612,9 +631,56 @@ export function TrainingView({
               onSubmit={(e) => {
                 e.preventDefault()
                 setSelection('')
-                train(steps)
+                train({
+                  steps,
+                  parent: parentModel || undefined,
+                  device: effectiveDevice,
+                  bf16: effectiveDevice === 'cuda',
+                })
               }}
             >
+              {cudaAvailable && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-[12px] font-medium text-muted">训练设备</span>
+                    {health?.coach.ready && effectiveDevice === 'cuda' && (
+                      <span className="text-[11px] text-amber">Qwen 占显存时请先卸载或用 CPU</span>
+                    )}
+                  </div>
+                  <SegmentedControl
+                    size="sm"
+                    fullWidth
+                    ariaLabel="训练设备"
+                    value={effectiveDevice}
+                    onChange={setDevice}
+                    options={[
+                      { id: 'cpu', label: 'CPU（安全）' },
+                      { id: 'cuda', label: 'CUDA BF16' },
+                    ]}
+                  />
+                </div>
+              )}
+
+              {names.length > 0 && (
+                <label className="block space-y-1.5 text-[12px] font-medium text-muted">
+                  <span>初始化方式 / 父权重续训</span>
+                  <select
+                    value={parentModel}
+                    onChange={(e) => setParentModel(e.target.value)}
+                    className="w-full rounded-[10px] border border-line bg-ink px-3 py-2 font-mono text-[12px] text-text focus:border-lime focus:outline-none"
+                  >
+                    <option value="" className="bg-panel text-text">
+                      从零随机初始化
+                    </option>
+                    {[...names].reverse().map((n) => (
+                      <option key={n} value={n} className="bg-panel text-text">
+                        续训父版 · {n}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              )}
+
               <label className="block space-y-1.5 text-[12px] font-medium text-muted">
                 <span>更新步数（1 – 100）</span>
                 <input
@@ -651,7 +717,7 @@ export function TrainingView({
                 className="flex h-10 w-full items-center justify-center gap-2 rounded-[10px] bg-lime px-4 text-[13px] font-semibold text-ink transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 <Play className="h-4 w-4" strokeWidth={2.2} />
-                训练新候选
+                {parentModel ? '基于父权重续训候选' : '训练新候选'}
               </button>
             </form>
 
@@ -660,6 +726,139 @@ export function TrainingView({
                 确认至少一条实机示范后即可启动行为克隆训练。
               </p>
             )}
+          </section>
+
+          {/* Offline Diagnostics: Latency Benchmark & Plan/Memory Ablation */}
+          <section className="rounded-[16px] border border-line bg-panel p-5 space-y-4">
+            <div className="flex items-center gap-2.5">
+              <div className="flex h-8 w-8 items-center justify-center rounded-[10px] bg-raised text-lime">
+                <Gauge className="h-4 w-4" strokeWidth={1.75} />
+              </div>
+              <div>
+                <h3 className="font-display text-[15px] font-semibold text-text">离线诊断工具</h3>
+                <p className="text-[12px] text-muted">本地推理测速与计划记忆消融</p>
+              </div>
+            </div>
+
+            {active && (
+              <div className="space-y-2.5 rounded-[12px] border border-line bg-ink/60 p-3.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[12.5px] font-semibold text-text">本地前向测速 (P95)</span>
+                  <div className="flex items-center gap-1">
+                    {[200, 1000].map((n) => (
+                      <button
+                        key={n}
+                        type="button"
+                        onClick={() => setBenchIters(n)}
+                        className={`rounded-md border px-2 py-0.5 font-mono text-[11px] num ${
+                          benchIters === n
+                            ? 'border-lime bg-[rgba(198,255,61,0.10)] text-lime'
+                            : 'border-line bg-panel text-muted'
+                        }`}
+                      >
+                        {n} 次
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={busy}
+                  onClick={async () => {
+                    const res = (await act('benchmark', {
+                      model: active,
+                      iterations: benchIters,
+                      device: effectiveDevice,
+                    })) as BenchmarkResult | undefined
+                    if (res) setBenchmark(res)
+                  }}
+                  className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[8px] border border-line bg-raised text-[12px] font-medium text-text transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-40"
+                >
+                  <Gauge className="h-3.5 w-3.5 text-lime" />
+                  测试 {active} ({effectiveDevice.toUpperCase()})
+                </button>
+                {benchmark && (
+                  <div className="space-y-2 pt-1">
+                    <div className="grid grid-cols-3 gap-1.5 text-center font-mono">
+                      {[
+                        ['P50', `${benchmark.p50_ms.toFixed(2)}ms`],
+                        ['P95', `${benchmark.p95_ms.toFixed(2)}ms`],
+                        ['P99', `${benchmark.p99_ms.toFixed(2)}ms`],
+                      ].map(([k, v]) => (
+                        <div key={k} className="rounded-[8px] border border-line bg-panel py-1.5">
+                          <div className="text-[10px] text-faint">{k}</div>
+                          <div className="text-[12px] font-semibold text-text num">{v}</div>
+                        </div>
+                      ))}
+                    </div>
+                    <div className="flex items-center justify-between font-mono text-[11px]">
+                      <span className="text-muted">
+                        {benchmark.iterations} 次 · {benchmark.device}
+                      </span>
+                      <span
+                        className={
+                          benchmark.meets_250ms_target ? 'text-lime font-semibold' : 'text-amber'
+                        }
+                      >
+                        {benchmark.meets_250ms_target ? '≤ 250ms 达标' : '> 250ms 超标'}
+                      </span>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="space-y-2.5 rounded-[12px] border border-line bg-ink/60 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[12.5px] font-semibold text-text">计划记忆消融</span>
+                <span className="rounded-full border border-line bg-panel px-2 py-0.5 font-mono text-[10px] text-muted">
+                  局部模仿测试
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => void act('ablation', { steps: 6, device: effectiveDevice })}
+                className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-[8px] border border-line bg-raised text-[12px] font-medium text-text transition-colors hover:border-lime/50 hover:text-lime disabled:opacity-40"
+              >
+                <FlaskConical className="h-3.5 w-3.5 text-lime" />
+                对比 with_plan vs without_plan
+              </button>
+              {ablation && (
+                <div className="space-y-1.5 pt-1 font-mono text-[11.5px]">
+                  <div className="flex items-center justify-between">
+                    <span className="text-muted">留出 NLL 差 (有 − 无)</span>
+                    <span
+                      className={`font-semibold num ${
+                        ablation.mean_nll_delta <= 0 ? 'text-lime' : 'text-amber'
+                      }`}
+                    >
+                      {ablation.mean_nll_delta >= 0 ? '+' : ''}
+                      {ablation.mean_nll_delta.toFixed(4)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-muted">
+                    <span>有计划留出准确率</span>
+                    <span className="text-text num">
+                      {ablation.variants.with_plan.dev_after
+                        ? formatPct(ablation.variants.with_plan.dev_after.accuracy)
+                        : '—'}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-muted">
+                    <span>无计划留出准确率</span>
+                    <span className="text-text num">
+                      {ablation.variants.without_plan.dev_after
+                        ? formatPct(ablation.variants.without_plan.dev_after.accuracy)
+                        : '—'}
+                    </span>
+                  </div>
+                  <p className="text-[11px] font-sans text-faint">
+                    {ablation.held_out_maps} 张留出地图族 · 仅局部模仿对比，不可推断实机胜率
+                  </p>
+                </div>
+              )}
+            </div>
           </section>
 
           {/* Candidate Version List */}

@@ -1,23 +1,44 @@
 """Offline command line, no environment credentials or game endpoints."""
 
-import argparse, json
+import argparse
+import json
 from pathlib import Path
 from agent_v1.data.dataset import read_jsonl, write_jsonl
 from agent_v1.player.api import build_model, load
-from agent_v1.trainer.runner import export
+from agent_v1.world.api import encode
 from .demo import demo
+from .pipeline import replay, shadow, ablation, metadata, check_dataset
+from .runner import DaggerSampler
 from .session import persist
-from .pipeline import replay, shadow, fit, ablation, metadata, check_dataset
+from .training import benchmark_inference, calibrate_value, train_objective
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("command", choices=["demo", "replay", "shadow", "fit", "ablation"])
+    p.add_argument(
+        "command",
+        choices=[
+            "demo",
+            "replay",
+            "shadow",
+            "fit",
+            "ablation",
+            "calibrate",
+            "benchmark",
+            "dagger",
+        ],
+    )
     p.add_argument("--input", type=Path)
     p.add_argument("--out", type=Path, required=True, help="new output directory")
     p.add_argument("--model", type=Path)
     p.add_argument("--seed", type=int, default=7)
     p.add_argument("--objective", choices=["bc", "pair", "value", "ppo"], default="bc")
+    p.add_argument("--epochs", type=int, default=1)
+    p.add_argument("--lr", type=float)
+    p.add_argument("--device", default="cpu")
+    p.add_argument("--bf16", action="store_true")
+    p.add_argument("--iterations", type=int, default=1000)
+    p.add_argument("--limit", type=int, default=20)
     p.add_argument(
         "--synthetic",
         action="store_true",
@@ -42,6 +63,23 @@ def main():
         p.error("--input must be a development JSONL export")
     events = read_jsonl(a.input)
     check_dataset(events)
+    if a.command == "fit":
+        report = train_objective(
+            events,
+            a.out,
+            objective=a.objective,
+            parent_path=a.model,
+            epochs=a.epochs,
+            lr=a.lr,
+            seed=a.seed,
+            device=a.device,
+            bf16=a.bf16,
+            synthetic=a.synthetic,
+        )
+        persist(a.out / "update.json", report)
+        print(a.out)
+        return
+
     model = load(a.model) if a.model else build_model(a.seed)
     a.out.mkdir(parents=True, exist_ok=False)
     run = metadata(model, events, a.command)
@@ -55,13 +93,23 @@ def main():
         if a.model:
             p.error("ablation creates two identically initialized models")
         persist(a.out / "ablation.json", ablation(events, seed=a.seed))
-    else:
-        candidate, info = fit(
-            model, events, a.objective, synthetic=a.synthetic, seed=a.seed
+    elif a.command == "calibrate":
+        persist(
+            a.out / "calibration.json",
+            calibrate_value(model, events, synthetic=a.synthetic),
         )
-        persist(a.out / "update.json", info)
-        if candidate is not None:
-            export(candidate, info, a.out)
+    elif a.command == "benchmark":
+        encoded = [encode(e["input"]) for e in events]
+        encoded = [enc for enc in encoded if enc.get("status") != "refresh"]
+        persist(
+            a.out / "benchmark.json",
+            benchmark_inference(
+                model, encoded, iterations=a.iterations, device=a.device
+            ),
+        )
+    elif a.command == "dagger":
+        selected = DaggerSampler().select_uncertain(events, model, limit=a.limit)
+        persist(a.out / "dagger.json", dict(count=len(selected), items=selected))
     print(a.out)
 
 
