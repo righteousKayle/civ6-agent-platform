@@ -1,72 +1,92 @@
 {
   "synthetic/diplomacy": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/movement": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/plan_interruption": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/production": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/purchase": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/receipts": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/religion": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/research": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/terminal": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   },
   "synthetic/victory": {
+    "encoded_collisions": 0,
     "mapped": 10,
     "missing": 0,
     "scenes": 10,
     "unknown": 5,
+    "unknown_verbs": 0,
     "visible": 10
   }
 }

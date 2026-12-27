@@ -1,5 +1,4 @@
 import unittest, json
-from copy import deepcopy
 from pathlib import Path
 from agent_v1.world.api import (
     encode,
@@ -99,3 +98,10 @@ class WorldTest(unittest.TestCase):
         self.assertEqual(len(calls), 2)
         with self.assertRaises(ValueError):
             q.read("x", self.a["items"][0], print)
+
+    def test_unrepresented_arguments(self):
+        for i, a in enumerate(self.a["items"][:2]):
+            a["args"] = {"unencoded": i}
+        report = audit([self.e])["synthetic/other"]
+        self.assertEqual(report["encoded_collisions"], 1)
+        self.assertEqual(report["mapped"], 1)
