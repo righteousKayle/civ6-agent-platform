@@ -11,3 +11,5 @@ CUDA_VISIBLE_DEVICES='' OMP_NUM_THREADS=2 "$HOME/project/anaconda3/envs/rt_agent
 ```
 
 仅离线 CPU 合成验证，协议 xw.agent.v1.0。实机交接和真实指标待验。交接给 I 集成。
+
+模型身份包含网络配置与张量类型，防止相同权重不同记忆开关混入 PPO。9 项通过。

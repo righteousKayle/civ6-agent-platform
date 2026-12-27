@@ -6,11 +6,26 @@ import torch
 from .api import require, checked_logp, selected, losses, advantages
 
 
-def digest(model):
+def digest(model, *, weights_only=False):
     h = hashlib.sha256()
+    h.update(
+        json.dumps(
+            {} if weights_only else getattr(model, "config", {}),
+            sort_keys=True,
+            allow_nan=False,
+        ).encode()
+    )
     for name, t in model.state_dict().items():
-        h.update(name.encode())
-        h.update(t.detach().cpu().contiguous().view(torch.uint8).numpy().tobytes())
+        h.update(json.dumps([name, list(t.shape), str(t.dtype)]).encode())
+        h.update(
+            t.detach()
+            .cpu()
+            .contiguous()
+            .reshape(-1)
+            .view(torch.uint8)
+            .numpy()
+            .tobytes()
+        )
     return h.hexdigest()
 
 

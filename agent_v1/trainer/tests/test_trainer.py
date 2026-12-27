@@ -158,3 +158,9 @@ class Training(unittest.TestCase):
         result = losses(self.out, self.t, objective="bc")
         self.assertEqual(result["metrics"]["plan_op"], 1)
         self.assertTrue(torch.isfinite(result["loss"]))
+
+    def test_configuration_is_part_of_model_identity(self):
+        self.parent.config = {"memory": True}
+        a = digest(self.parent)
+        self.parent.config["memory"] = False
+        self.assertNotEqual(digest(self.parent), a)
