@@ -1,0 +1,72 @@
+{
+  "synthetic/diplomacy": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/movement": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/plan_interruption": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/production": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/purchase": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/receipts": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/religion": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/research": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/terminal": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  },
+  "synthetic/victory": {
+    "mapped": 10,
+    "missing": 0,
+    "scenes": 10,
+    "unknown": 5,
+    "visible": 10
+  }
+}
