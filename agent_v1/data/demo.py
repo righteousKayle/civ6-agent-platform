@@ -1,7 +1,6 @@
 """Create all four fixture sets for integration without accessing any games."""
 
 import json, argparse
-from copy import deepcopy
 from pathlib import Path
 from .testing import select
 from .dataset import write_jsonl
@@ -18,6 +17,7 @@ def event(episode="demo", mode="demo", key="a2", outcome=None):
     e["result"].update(key=key, request_id="req-" + episode)
     e["decision"]["key"] = key
     if mode == "rollout":
+        e["meta"]["episode_start"] = True
         e["decision"].update(source="student", logp=-0.69, value=0.4)
     if mode == "branch":
         e["meta"].update(

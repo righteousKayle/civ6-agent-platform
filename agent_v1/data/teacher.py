@@ -53,6 +53,15 @@ def validate_input(inp):
         raise ValueError("hidden or future state")
     if any(e["step"] > m["through_step"] or e["turn"] > s["turn"] for e in m["events"]):
         raise ValueError("future memory")
+    historic = list(m.get("milestones", [])) + list(m.get("pending", {}).values())
+    if m.get("plan"):
+        historic.append(m["plan"])
+    if any(
+        h.get("turn", s["turn"]) > s["turn"]
+        or h.get("step", m["through_step"]) > m["through_step"]
+        for h in historic
+    ):
+        raise ValueError("future memory")
     keys = set()
     for item in a["items"]:
         if not item["key"] or item["key"] in keys or type(item["legal"]) != bool:

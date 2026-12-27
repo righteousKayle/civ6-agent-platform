@@ -11,3 +11,5 @@ python3 -m unittest discover -s agent_v1/data/tests -p 'test_*.py'
 ```
 
 仅离线 CPU 合成验证，协议 xw.agent.v1.0。实机交接和真实指标待验。交接给 I 集成。
+
+后续加固后 10 项通过。rollout 从 step=0 开始或首条带 meta.episode_start=true，后续步不得重复首标。拒绝截头轨迹、伪装的代选和带未来时间的历史。
