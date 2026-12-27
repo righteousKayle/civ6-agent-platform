@@ -90,6 +90,7 @@ def train(store, folder, *, steps=12, seed=7):
 
     report = dict(
         synthetic=store.synthetic,
+        book=store.root.name,
         dev_reference="teacher proposals",
         seed=seed,
         steps=steps,

@@ -1,235 +1,113 @@
-import type {
-  AgentRuntimeStatus,
-  MatchConfig,
-  MatchLlmTruncationSummary,
-  MatchSummary,
-  MatchTurn,
-  OverviewResponse,
-  StrategicPlanResponse,
-  StrategyItem,
-  WikiEntry,
-} from './types'
-
-export async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(path, {
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers || {}),
-    },
-    ...init,
-  })
-  const data = (await resp.json()) as T & { error?: string }
-  if (!resp.ok) {
-    throw new Error(data.error || `请求失败 (${resp.status})`)
+export type Choice = {
+  key: string
+  actor: string
+  verb: string
+  args: Record<string, string | number>
+  legal: boolean
+}
+export type Decision = {
+  key: string
+  model?: string
+  expectation?: string
+  condition?: string
+  value?: number
+  plan?: {
+    op: string
+    target: string | null
+    metric: string
+    review_turn: number
   }
+}
+export type Entry = {
+  id: string
+  scope: string
+  map_family: string
+  split: string
+  subject: number | null
+  episode_id?: string
+  input: {
+    state: {
+      turn: number
+      values: Record<string, unknown>
+      entities: { id: string; kind: string; values: Record<string, unknown> }[]
+    }
+    actions: { items: Choice[] }
+    memory: unknown
+  }
+  proposals: Record<string, Decision>
+  receipt?: { status: string; request: string; evidence?: unknown }
+}
+type Score = { accuracy: number; count: number; nll: number }
+export type Model = {
+  candidate_digest: string
+  steps: number
+  history: { loss: number; kl: number }[]
+  train_before: Score
+  train_after: Score
+  dev_before: Score | null
+  dev_after: Score | null
+}
+export type Trial = {
+  mode: string
+  pending?: boolean
+  attempt: number
+  passed: boolean
+  valid: boolean
+  reasons: string[]
+  metrics: Record<string, number | number[] | string[]>
+}
+export type Book = { name: string; synthetic: boolean }
+export type State = Book & {
+  books: Book[]
+  records: Entry[]
+  models: Record<string, Model>
+  trials: Trial[]
+  allowSubmit: boolean
+  job?: { name: string; steps: number; book: string }
+  error?: string
+}
+export type Health = {
+  collector: { connected: boolean; turn?: number }
+  game: {
+    ready: boolean
+    choices?: Record<string, { subject: number | null; count: number }[]>
+    detail?: string
+    error?: string
+  }
+  coach: { ready: boolean; model?: string; error?: string }
+}
+export async function api<T>(path: string, body?: object): Promise<T> {
+  const res = await fetch(
+    '/api/' + path,
+    body
+      ? {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Xiaowen': 'v1' },
+          body: JSON.stringify(body),
+        }
+      : { cache: 'no-store' },
+  )
+  const data = await res.json()
+  if (!res.ok) throw new Error(data.error || '请求失败')
   return data
 }
-
-export const api = {
-  getOverview: () => request<OverviewResponse>('/api/overview'),
-  getHealth: () => request<{ status: string; model_preset: string; database: { connected: boolean; tables: Record<string, number> } }>('/api/health'),
-
-  getMatches: (status?: 'ongoing' | 'completed') =>
-    request<{ items: MatchSummary[] }>(status ? `/api/matches?status=${status}` : '/api/matches'),
-
-  createMatch: (payload: Record<string, unknown>) =>
-    request<{ item: MatchSummary }>('/api/matches', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  updateExperimentGroup: (matchId: string, group: string) =>
-    request<{ experimentGroup: string; runIndex: number }>(
-      `/api/learning/${encodeURIComponent(matchId)}/experiment-group`,
-      { method: 'POST', body: JSON.stringify({ group }) },
-    ),
-
-  startLiveMatch: (payload: MatchConfig) =>
-    request<{ match: MatchSummary; config: MatchConfig; turn: MatchTurn; agent_status: AgentRuntimeStatus }>('/api/matches/start-live', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  deleteMatch: (matchId: string) =>
-    request<{ deleted: boolean; id: string }>(`/api/matches/${encodeURIComponent(matchId)}`, {
-      method: 'DELETE',
-    }),
-
-  deleteAllMatches: () =>
-    request<{ deleted_all: boolean }>('/api/matches', {
-      method: 'DELETE',
-    }),
-
-  getAgentStatus: (matchId: string) =>
-    request<{ agent_status: AgentRuntimeStatus }>(`/api/matches/${encodeURIComponent(matchId)}/agent-status`),
-
-  startAgentLoop: (matchId: string) =>
-    request<{ agent_status: AgentRuntimeStatus }>(`/api/matches/${encodeURIComponent(matchId)}/agent/start`, {
-      method: 'POST',
-    }),
-
-  pauseAgentLoop: (matchId: string) =>
-    request<{ agent_status: AgentRuntimeStatus }>(`/api/matches/${encodeURIComponent(matchId)}/agent/pause`, {
-      method: 'POST',
-    }),
-
-  syncMatchTurn: (matchId: string) =>
-    request<{ turn: MatchTurn }>(`/api/matches/${encodeURIComponent(matchId)}/sync-turn`, {
-      method: 'POST',
-    }),
-
-  thinkMatchTurn: (matchId: string) =>
-    request<{ agent_status: AgentRuntimeStatus }>(`/api/matches/${encodeURIComponent(matchId)}/think`, {
-      method: 'POST',
-    }),
-
-  chatTurn: (
-    matchId: string,
-    payload: { turn_number: number; message: string; mode: 'ask' | 'rethink' }
-  ) =>
-    request<{ mode: 'ask' | 'rethink'; turn: MatchTurn; agent_status?: AgentRuntimeStatus }>(
-      `/api/matches/${encodeURIComponent(matchId)}/chat`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
-
-  runNextStep: (matchId: string, turnNumber: number) =>
-    request<{ agent_status: AgentRuntimeStatus }>(
-      `/api/matches/${encodeURIComponent(matchId)}/next-step`,
-      {
-        method: 'POST',
-        body: JSON.stringify({ turn_number: turnNumber }),
-      }
-    ),
-
-  executeUnitAction: (
-    matchId: string,
-    payload: {
-      turn_number: number
-      unit_id: number
-      action_code: string
-      parameters?: Record<string, unknown>
-    }
-  ) =>
-    request<{ result: unknown; turn: MatchTurn }>(
-      `/api/matches/${encodeURIComponent(matchId)}/execute-action`,
-      {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      }
-    ),
-
-  getMatchDetail: (matchId: string) =>
-    request<{
-      match: MatchSummary
-      config: MatchConfig
-      turns: MatchTurn[]
-      truncations?: MatchLlmTruncationSummary
-    }>(`/api/matches/${encodeURIComponent(matchId)}`),
-
-  updateMatchConfig: (matchId: string, config: Partial<MatchConfig>) =>
-    request<{ config: MatchConfig; agent_status?: AgentRuntimeStatus }>(
-      `/api/matches/${encodeURIComponent(matchId)}/config`,
-      {
-        method: 'PUT',
-        body: JSON.stringify(config),
-      }
-    ),
-
-  getStrategicPlan: (matchId: string, turnNumber?: number) => {
-    const qs = typeof turnNumber === 'number' ? `?turn=${encodeURIComponent(String(turnNumber))}` : ''
-    return request<StrategicPlanResponse>(`/api/matches/${encodeURIComponent(matchId)}/strategic-plan${qs}`)
-  },
-
-  refreshStrategicPlan: (matchId: string, userNote?: string) =>
-    request<StrategicPlanResponse>(
-      `/api/matches/${encodeURIComponent(matchId)}/strategic-plan/refresh`,
-      {
-        method: 'POST',
-        body: JSON.stringify(userNote ? { user_note: userNote } : {}),
-      }
-    ),
-
-  patchStrategicPlan: (
-    matchId: string,
-    payload: {
-      plan_id?: string
-      locked_by_user?: boolean
-      phase_name?: string
-      grand_thesis?: string
-      plan_updates?: Array<Record<string, unknown>>
-    }
-  ) =>
-    request<StrategicPlanResponse>(`/api/matches/${encodeURIComponent(matchId)}/strategic-plan`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
-
-  getTurnDetail: (matchId: string, turnNumber: number) =>
-    request<{ turn: MatchTurn; turn_numbers: number[] }>(
-      `/api/matches/${encodeURIComponent(matchId)}/turns/${turnNumber}`
-    ),
-
-  getStrategies: (params?: { category?: string; scope?: string; q?: string }) => {
-    const usp = new URLSearchParams()
-    if (params?.category && params.category !== 'all') usp.set('category', params.category)
-    if (params?.scope && params.scope !== 'all') usp.set('scope', params.scope)
-    if (params?.q) usp.set('q', params.q)
-    const qs = usp.toString()
-    return request<{ items: StrategyItem[] }>(qs ? `/api/strategies?${qs}` : '/api/strategies')
-  },
-
-  createStrategy: (payload: Partial<StrategyItem>) =>
-    request<{ item: StrategyItem }>('/api/strategies', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  updateStrategy: (id: string, payload: Partial<StrategyItem>) =>
-    request<{ item: StrategyItem }>(`/api/strategies/${encodeURIComponent(id)}`, {
-      method: 'PATCH',
-      body: JSON.stringify(payload),
-    }),
-
-  deleteStrategy: (id: string) =>
-    request<{ deleted: boolean }>(`/api/strategies/${encodeURIComponent(id)}`, {
-      method: 'DELETE',
-    }),
-
-  getWiki: (
-    params?: { category?: string; q?: string; brief?: boolean; page?: number; page_size?: number },
-    signal?: AbortSignal
-  ) => {
-    const usp = new URLSearchParams()
-    if (params?.category && params.category !== 'all') usp.set('category', params.category)
-    if (params?.q) usp.set('q', params.q)
-    if (params?.brief) usp.set('brief', '1')
-    if (params?.page !== undefined) usp.set('page', String(params.page))
-    if (params?.page_size !== undefined) usp.set('page_size', String(params.page_size))
-    const qs = usp.toString()
-    return request<{
-      items: WikiEntry[]
-      total?: number
-      page?: number
-      page_size?: number
-      categories: Array<{ category: string; count: number }>
-    }>(qs ? `/api/wiki?${qs}` : '/api/wiki', { signal })
-  },
-
-  getWikiEntry: (id: number) =>
-    request<{ item: WikiEntry }>(`/api/wiki/${id}`),
-
-  syncWiki: (pullRemote = false) =>
-    request<{ total: number; official_count?: number; curated_count?: number; fetched_live: boolean; live_note: string }>('/api/wiki/sync', {
-      method: 'POST',
-      body: JSON.stringify({ pull_remote: pullRemote }),
-    }),
-
-  createWikiEntry: (payload: Partial<WikiEntry>) =>
-    request<{ item: WikiEntry }>('/api/wiki', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+export const scopes: Record<string, string> = {
+  research: '科技研究',
+  civic: '市政研究',
+  production: '城市生产',
+  policy: '政策卡',
+  movement: '单位移动',
+  attack: '单位攻击',
+}
+export const statuses: Record<string, string> = {
+  confirmed: '已确认',
+  submitted: '待核验',
+  unknown: '结果未知',
+  pending: '待核验',
+  rejected: '已拒绝',
+  blocked: '已阻止',
+}
+export function choiceLabel(c: Choice) {
+  const a = c.args
+  return a.item || `${c.verb} · (${a.x}, ${a.y})`
 }

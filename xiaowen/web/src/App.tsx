@@ -1,546 +1,671 @@
-import { LearningView } from './components/LearningView'
-import { useCallback, useEffect, useRef, useState } from 'react'
-import { api } from './api'
-import { AppShell } from './components/AppShell'
-import { SettingsDrawer } from './components/SettingsDrawer'
-import { Toast, type ToastMessage } from './components/Toast'
-import { MatchDetailView } from './components/matches/MatchDetailView'
-import { MatchesView } from './components/matches/MatchesView'
-import { StrategiesView } from './components/strategies/StrategiesView'
-import { WikiView } from './components/wiki/WikiView'
-import { useReducedMotion } from './hooks/useReducedMotion'
-import type {
-  AgentRuntimeStatus,
-  DisplaySettings,
-  LiveStreamSnapshot,
-  MatchConfig,
-  MatchLlmTruncationSummary,
-  MatchSummary,
-  MatchTurn,
-  NavSection,
-  OverviewResponse,
-  StrategyItem,
-} from './types'
+import { useState, useEffect, useCallback } from 'react'
+import {
+  BookOpen,
+  ChartNoAxesCombined,
+  Scale,
+  RefreshCw,
+  Layers,
+  Database,
+  Monitor,
+  BrainCircuit,
+  Check,
+  ChevronRight,
+  LoaderCircle,
+  TriangleAlert,
+  ArrowRight,
+  Plus,
+  ScanEye,
+} from 'lucide-react'
+import {
+  api,
+  scopes,
+  statuses,
+  choiceLabel,
+  type State,
+  type Book,
+  type Health,
+  type Entry,
+  type Decision,
+} from './api'
+import { Training, Evaluation } from './Results'
+
+const tabs = ['教学工作台', '模型训练', '独立评测']
+const icons = [BookOpen, ChartNoAxesCombined, Scale]
+type Action = (op: string, body: object) => Promise<any>
+
+function Connectivity({
+  health,
+  refresh,
+  loading,
+}: {
+  health?: Health
+  refresh: () => void
+  loading: boolean
+}) {
+  const collector = health?.collector,
+    game = health?.game,
+    coach = health?.coach
+  const rows = [
+    [
+      Database,
+      '日志采集',
+      collector?.connected,
+      collector?.connected ? `第 ${collector.turn ?? '—'} 回合` : '离线',
+    ],
+    [
+      Monitor,
+      'FireTuner',
+      game?.ready,
+      game?.ready ? '可读取局面' : '连接中断',
+    ],
+    [
+      BrainCircuit,
+      'Qwen 35B',
+      coach?.ready,
+      coach?.ready ? '已加载' : '未启动',
+    ],
+  ] as const
+  return (
+    <section className="connection">
+      {rows.map(([Icon, name, ok, label]) => (
+        <div key={name}>
+          <Icon size={17} />
+          <strong>{name}</strong>
+          <span className={ok ? 'ok' : 'muted'}>
+            <i />
+            {health ? label : '检测中'}
+          </span>
+        </div>
+      ))}
+      <button onClick={refresh} disabled={loading} title="重新检测服务">
+        <RefreshCw size={15} className={loading ? 'spin' : ''} />
+        刷新
+      </button>
+    </section>
+  )
+}
+
+function Capture({
+  health,
+  act,
+  busy,
+}: {
+  health?: Health
+  act: Action
+  busy: boolean
+}) {
+  const [scope, setScope] = useState('research')
+  const available = health?.game.choices
+  const choices = available?.[scope] ?? []
+  useEffect(() => {
+    if (available && !available[scope] && Object.keys(available).length)
+      setScope(Object.keys(available)[0])
+  }, [available, scope])
+  const needsSubject = !['research', 'civic'].includes(scope)
+  const [split, setSplit] = useState('train')
+  return (
+    <section className="panel capture">
+      <div className="panelTitle">
+        <h2>采集局面</h2>
+        <span className="tag">单步教学</span>
+      </div>
+      <form
+        onSubmit={(e) => {
+          e.preventDefault()
+          const data = Object.fromEntries(new FormData(e.currentTarget))
+          void act('capture', {
+            ...data,
+            scope,
+            split,
+            subject: needsSubject ? Number(data.subject) : null,
+          })
+        }}
+      >
+        <label>
+          决策范围
+          <select value={scope} onChange={(e) => setScope(e.target.value)}>
+            {Object.entries(scopes).map(([k, v]) => (
+              <option key={k} value={k} disabled={!!available && !available[k]}>
+                {v}
+              </option>
+            ))}
+          </select>
+        </label>
+        {needsSubject && (
+          <label>
+            {scope === 'policy'
+              ? '槽位编号'
+              : scope === 'production'
+                ? '城市编号'
+                : '单位编号'}
+            {available ? (
+              <select name="subject" required>
+                {choices.map((c) => (
+                  <option key={c.subject} value={c.subject ?? ''}>
+                    {c.subject} · {c.count} 个候选
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input name="subject" type="number" min="0" required />
+            )}
+          </label>
+        )}
+        <div className="fields">
+          <label>
+            地图族
+            <input name="family" placeholder="map-01" required />
+          </label>
+          <label>
+            局号
+            <input name="episode" placeholder="game-01" required />
+          </label>
+        </div>
+        <label>
+          环境版本
+          <input name="environment" placeholder="游戏与规则版本" required />
+        </label>
+        <div className="switch">
+          {['train', 'dev'].map((v, i) => (
+            <button
+              type="button"
+              key={v}
+              className={v === split ? 'selected' : ''}
+              onClick={() => setSplit(v)}
+            >
+              {i ? '开发验证' : '训练示范'}
+            </button>
+          ))}
+        </div>
+        <button
+          className="primary full"
+          disabled={busy || !health?.game.ready || !choices.length}
+        >
+          <Plus size={16} />
+          采集当前局面
+        </button>
+      </form>
+      {available && !choices.length && <p>当前回合暂无可标注的多选局面。</p>}
+      {health && !health.game.ready && (
+        <div className="notice">
+          <TriangleAlert size={16} />
+          <span>
+            {health.game.detail?.includes('4318')
+              ? 'Windows 端口 4318 无法连接。打开 FireTuner 后刷新服务状态。'
+              : health.game.detail || health.game.error || '等待游戏连接'}
+          </span>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function Detail({
+  row,
+  state,
+  health,
+  busy,
+  act,
+}: {
+  row: Entry
+  state: State
+  health?: Health
+  busy: boolean
+  act: Action
+}) {
+  const [choice, setChoice] = useState('')
+  const [shadow, setShadow] = useState<Decision>()
+  const [model, setModel] = useState(Object.keys(state.models).at(-1) || '')
+  const [source, setSource] = useState('')
+  const qid = row.id
+  const list = row.input.actions.items
+  const proposals = row.proposals
+  const label = (d: Decision) => {
+    const item = list.find((c) => c.key === d.key)
+    return item ? choiceLabel(item) : d.key
+  }
+  const canWrite =
+    state.allowSubmit &&
+    !state.synthetic &&
+    row.scope !== 'attack' &&
+    row.split === 'train' &&
+    !row.receipt
+  return (
+    <section className="panel detail">
+      <div className="panelTitle">
+        <h2>
+          {scopes[row.scope]} · 第 {row.input.state.turn} 回合
+        </h2>
+        <span className="tag">
+          {row.split === 'dev' ? '开发验证' : '训练示范'}
+        </span>
+      </div>
+      <p className="meta">
+        {row.map_family} {row.episode_id}{' '}
+        {row.subject !== null && ' · 对象 ' + row.subject}
+      </p>
+      <details>
+        <summary>可见状态与记忆</summary>
+        <pre>
+          {JSON.stringify(
+            { state: row.input.state, memory: row.input.memory },
+            null,
+            2,
+          )}
+        </pre>
+      </details>
+      <h3>合法候选</h3>
+      {list
+        .filter((c) => c.legal)
+        .map((c) => (
+          <label key={c.key} className="choice">
+            <input
+              type="radio"
+              disabled={!!proposals.human || !!row.receipt}
+              checked={choice === c.key}
+              onChange={() => setChoice(c.key)}
+            />
+            {choiceLabel(c)}
+          </label>
+        ))}
+      <div className="actions">
+        <button
+          disabled={busy || !choice || !!proposals.human || !!row.receipt}
+          onClick={() => act('human', { qid, key: choice })}
+        >
+          记录我的选择
+        </button>
+        <button
+          disabled={
+            busy || !!proposals.teacher || !!row.receipt || !health?.coach.ready
+          }
+          onClick={() => act('teach', { qid })}
+        >
+          <BrainCircuit size={16} />
+          请教练标注
+        </button>
+      </div>
+      {Object.entries(proposals).map(([key, p]) => (
+        <div className="proposal" key={key}>
+          <strong>
+            {key === 'teacher' ? '教练建议' : '我的选择'} · {label(p)}
+          </strong>
+          {p.plan && (
+            <p>
+              {p.plan.op} · {p.plan.metric} · 第 {p.plan.review_turn} 回合复查
+            </p>
+          )}
+          {p.expectation && (
+            <p>
+              {p.expectation} · {p.condition}
+            </p>
+          )}
+          {canWrite && (
+            <button
+              disabled={busy || !health?.game.ready}
+              onClick={() => setSource(key)}
+            >
+              提交该示范
+            </button>
+          )}
+        </div>
+      ))}
+      {source && canWrite && (
+        <div className="notice">
+          <span>在游戏中执行 {label(proposals[source])}？</span>
+          <button onClick={() => setSource('')}>取消</button>
+          <button
+            disabled={busy}
+            onClick={() => {
+              setSource('')
+              act('submit', { qid, source })
+            }}
+          >
+            确认执行
+          </button>
+        </div>
+      )}
+      {row.receipt && (
+        <div className="proposal">
+          <strong>
+            实机回执 · {statuses[row.receipt.status] || row.receipt.status}
+          </strong>
+          <p>{row.receipt.request}</p>
+          {!['confirmed', 'rejected'].includes(row.receipt.status) && (
+            <button disabled={busy} onClick={() => act('reconcile', { qid })}>
+              核验原请求
+            </button>
+          )}
+        </div>
+      )}
+      {Object.keys(state.models).length > 0 && (
+        <div className="actions">
+          <select
+            aria-label="影子模型"
+            value={model}
+            onChange={(e) => {
+              setModel(e.target.value)
+              setShadow(undefined)
+            }}
+          >
+            {Object.keys(state.models).map((k) => (
+              <option key={k}>{k}</option>
+            ))}
+          </select>
+          <button
+            disabled={busy}
+            onClick={async () => setShadow(await act('shadow', { qid, model }))}
+          >
+            <ScanEye size={16} />
+            影子推理
+          </button>
+        </div>
+      )}
+      {shadow && (
+        <div className="proposal">
+          <strong>学生选择 · {label(shadow)}</strong>
+          <p>价值预测 {((shadow.value ?? 0) * 100).toFixed(1)}% · 未校准</p>
+        </div>
+      )}
+    </section>
+  )
+}
+
+function Workspace({
+  state,
+  health,
+  selected,
+  setSelected,
+  act,
+  busy,
+}: {
+  state: State
+  health?: Health
+  selected: string
+  setSelected: (v: string) => void
+  act: Action
+  busy: boolean
+}) {
+  const rows = state.records
+  const [filter, setFilter] = useState('')
+  const filtered = rows.filter((r) => !filter || r.split === filter)
+  const chosen = filtered.find((r) => r.id === selected) ?? filtered[0]
+  const counts = [
+    rows.length,
+    rows.filter((r) => r.proposals.teacher).length,
+    rows.filter((r) => r.receipt?.status === 'confirmed').length,
+    Object.keys(state.models).length,
+  ]
+  return (
+    <>
+      <div className="stats">
+        {['已采集局面', '教练标注', '确认示范', '候选模型'].map((s, i) => (
+          <div key={s}>
+            <span>{s}</span>
+            <strong>{counts[i]}</strong>
+          </div>
+        ))}
+      </div>
+      <div className="columns">
+        <section className="panel list">
+          <div className="panelTitle">
+            <h2>局面记录</h2>
+            <select
+              aria-label="局面分区"
+              value={filter}
+              onChange={(e) => setFilter(e.target.value)}
+            >
+              <option value="">全部分区</option>
+              <option value="train">训练示范</option>
+              <option value="dev">开发验证</option>
+            </select>
+          </div>
+          {filtered.length === 0 ? (
+            <div className="empty">
+              <Layers size={32} />
+              <h3>{rows.length ? '此分区暂无记录' : '等待首个局面'}</h3>
+              {!rows.length && (
+                <p>
+                  连接游戏后，按决策范围采集局面。
+                  <br />
+                  标注并确认示范后即可训练学生。
+                </p>
+              )}
+            </div>
+          ) : (
+            <div className="rows">
+              {filtered.map((r) => (
+                <button
+                  className={r.id === chosen?.id ? 'chosen' : ''}
+                  key={r.id}
+                  onClick={() => setSelected(r.id)}
+                >
+                  <span className="turn">T{r.input.state.turn}</span>
+                  <span>
+                    <strong>{scopes[r.scope]}</strong>
+                    <small>
+                      {r.map_family} · {r.split === 'train' ? '训练' : '验证'}
+                    </small>
+                  </span>
+                  <span className="tag">
+                    {r.receipt
+                      ? statuses[r.receipt.status]
+                      : r.proposals.teacher
+                        ? '已标注'
+                        : '待标注'}
+                  </span>
+                  <ChevronRight size={15} />
+                </button>
+              ))}
+            </div>
+          )}
+        </section>
+        {chosen ? (
+          <Detail
+            key={chosen.id}
+            row={chosen}
+            state={state}
+            health={health}
+            busy={busy}
+            act={act}
+          />
+        ) : (
+          !state.synthetic && <Capture health={health} act={act} busy={busy} />
+        )}
+        {chosen && !state.synthetic && (
+          <div className="extra">
+            <Capture health={health} act={act} busy={busy} />
+          </div>
+        )}
+      </div>
+    </>
+  )
+}
 
 export default function App() {
-  const prefersReduced = useReducedMotion()
-  const [nav, setNav] = useState<NavSection>(location.hash === '#learning' ? 'learning' : 'matches')
-  const [overview, setOverview] = useState<OverviewResponse | null>(null)
-  const [matches, setMatches] = useState<MatchSummary[]>([])
-  const [strategies, setStrategies] = useState<StrategyItem[]>([])
-
-  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null)
-  const [matchDetail, setMatchDetail] = useState<{
-    match: MatchSummary
-    config: MatchConfig
-    turns: MatchTurn[]
-    truncations?: MatchLlmTruncationSummary
-  } | null>(null)
-  const [selectedTurn, setSelectedTurn] = useState<{
-    turn: MatchTurn
-    turnNumbers: number[]
-  } | null>(null)
-  const [agentStatus, setAgentStatus] = useState<AgentRuntimeStatus | null>(null)
-  const [liveStream, setLiveStream] = useState<LiveStreamSnapshot | null>(null)
-  const lastStatusSigRef = useRef<string>('')
-  const selectedTurnNumRef = useRef<number | null>(null)
-  const [startingLive, setStartingLive] = useState(false)
-  const [syncingTurn, setSyncingTurn] = useState(false)
-  const [thinkingTurn, setThinkingTurn] = useState(false)
-  const [runningNextStep, setRunningNextStep] = useState(false)
-  const [chatSubmitting, setChatSubmitting] = useState<'ask' | 'rethink' | null>(null)
-  const [strategicPlanRefreshToken, setStrategicPlanRefreshToken] = useState(0)
-
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [settings, setSettings] = useState<DisplaySettings>(() => ({
-    animateCharts: !prefersReduced,
-    showToolPayloadsByDefault: false,
-    compactRows: false,
-  }))
-  const [toast, setToast] = useState<ToastMessage | null>(null)
-
-  const notify = useCallback((text: string, tone: 'lime' | 'amber' = 'lime') => {
-    setToast({ id: Date.now(), text, tone })
-  }, [])
-
-  useEffect(() => {
-    if (!toast) return
-    const timer = setTimeout(() => setToast(null), 3000)
-    return () => clearTimeout(timer)
-  }, [toast])
-
-  const loadBootstrap = useCallback(async () => {
+  const [tab, setTab] = useState(0)
+  const [book, setBook] = useState('')
+  const [state, setState] = useState<State>()
+  const [health, setHealth] = useState<Health>()
+  const [error, setError] = useState('')
+  const [dismissed, setDismissed] = useState(false)
+  const [busy, setBusy] = useState(false)
+  const [checking, setChecking] = useState(false)
+  const [selected, setSelected] = useState('')
+  const refresh = useCallback(async () => {
+    if (!book) return
     try {
-      const [ov, mRes, sRes] = await Promise.all([
-        api.getOverview(),
-        api.getMatches(),
-        api.getStrategies(),
-      ])
-      setOverview(ov)
-      setMatches(mRes.items)
-      setStrategies(sRes.items)
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '加载数据失败', 'amber')
+      setState(await api<State>('state?book=' + encodeURIComponent(book)))
+    } catch (e) {
+      setError(String(e))
     }
-  }, [notify])
-
-  useEffect(() => {
-    loadBootstrap()
-  }, [loadBootstrap])
-
-  const openMatch = useCallback(
-    async (matchId: string, turnNumber?: number) => {
-      try {
-        const [detail, stRes] = await Promise.all([
-          api.getMatchDetail(matchId),
-          api.getAgentStatus(matchId),
-        ])
-        setSelectedMatchId(matchId)
-        setMatchDetail(detail)
-        setAgentStatus(stRes.agent_status)
-        lastStatusSigRef.current = `${stRes.agent_status.phase}:${stRes.agent_status.turnNumber}:${stRes.agent_status.updatedAt}`
-        setSelectedTurn(null)
-        if (turnNumber !== undefined) {
-          const { turn, turn_numbers } = await api.getTurnDetail(matchId, turnNumber)
-          setSelectedTurn({ turn, turnNumbers: turn_numbers })
-        }
-      } catch (err) {
-        notify(err instanceof Error ? err.message : '加载对局详情失败', 'amber')
-      }
-    },
-    [notify]
-  )
-
-  useEffect(() => {
-    selectedTurnNumRef.current = selectedTurn?.turn.turn_number ?? null
-  }, [selectedTurn])
-
-  // Real-time SSE subscription for streaming thinking tokens & instant turn updates
-  useEffect(() => {
-    if (!selectedMatchId) {
-      setLiveStream(null)
-      return
-    }
-    let disposed = false
-    const es = new EventSource(`/api/matches/${encodeURIComponent(selectedMatchId)}/stream`)
-
-    const refreshMatchAndTurn = async (preferredTurn?: number) => {
-      try {
-        const detail = await api.getMatchDetail(selectedMatchId)
-        if (disposed) return
-        setMatchDetail(detail)
-        const viewingTurn = selectedTurnNumRef.current
-        if (viewingTurn !== null) {
-          const targetTurn =
-            preferredTurn && preferredTurn > viewingTurn ? preferredTurn : viewingTurn
-          try {
-            const tRes = await api.getTurnDetail(selectedMatchId, targetTurn)
-            if (!disposed) {
-              setSelectedTurn({ turn: tRes.turn, turnNumbers: tRes.turn_numbers })
-            }
-          } catch {
-            // ignore if turn not ready
-          }
-        }
-        await loadBootstrap()
-      } catch {
-        // transient error
-      }
-    }
-
-    es.addEventListener('status', (ev) => {
-      if (disposed) return
-      try {
-        const st = JSON.parse((ev as MessageEvent).data) as AgentRuntimeStatus
-        const prevSig = lastStatusSigRef.current
-        const nextSig = `${st.phase}:${st.turnNumber}:${st.updatedAt}`
-        setAgentStatus(st)
-        if (nextSig !== prevSig) {
-          lastStatusSigRef.current = nextSig
-          void refreshMatchAndTurn(st.turnNumber)
-          if (prevSig && !prevSig.startsWith('waiting_human:') && st.phase === 'waiting_human') {
-            notify(`T${st.turnNumber} 思考完成，已自动刷新，可直接点击「下一步」`)
-          }
-        }
-      } catch {
-        // ignore parse error
-      }
-    })
-
-    es.addEventListener('stream', (ev) => {
-      if (disposed) return
-      try {
-        const snap = JSON.parse((ev as MessageEvent).data) as LiveStreamSnapshot
-        setLiveStream(snap.active ? snap : null)
-      } catch {
-        // ignore
-      }
-    })
-
-    es.addEventListener('turn_updated', (ev) => {
-      if (disposed) return
-      setStrategicPlanRefreshToken((n) => n + 1)
-      try {
-        const data = JSON.parse((ev as MessageEvent).data) as { turnNumber?: number }
-        void refreshMatchAndTurn(data.turnNumber)
-      } catch {
-        void refreshMatchAndTurn()
-      }
-    })
-
-    es.addEventListener('strategic_plan_updated', () => {
-      if (disposed) return
-      setStrategicPlanRefreshToken((n) => n + 1)
-    })
-
-    return () => {
-      disposed = true
-      es.close()
-    }
-  }, [selectedMatchId, loadBootstrap, notify])
-
-  const openTurn = useCallback(
-    async (turnNumber: number) => {
-      if (!selectedMatchId) return
-      try {
-        const res = await api.getTurnDetail(selectedMatchId, turnNumber)
-        setSelectedTurn({ turn: res.turn, turnNumbers: res.turn_numbers })
-      } catch (err) {
-        notify(err instanceof Error ? err.message : '加载回合详情失败', 'amber')
-      }
-    },
-    [selectedMatchId, notify]
-  )
-
-  const handleSaveConfig = async (nextConfig: MatchConfig) => {
-    if (!selectedMatchId) return
-    const res = await api.updateMatchConfig(selectedMatchId, nextConfig)
-    setMatchDetail((prev) => (prev ? { ...prev, config: res.config } : prev))
-    if (res.agent_status) setAgentStatus(res.agent_status)
-    await loadBootstrap()
-    notify(
-      res.config.action_mode === 'auto'
-        ? '已切换为自动执行，小文将自动继续'
-        : '对局配置已保存到 PostgreSQL'
-    )
-  }
-
-  const handleSwitchActionMode = async (mode: 'auto' | 'manual' | 'advise_only') => {
-    if (!selectedMatchId || !matchDetail) return
-    await handleSaveConfig({ ...matchDetail.config, action_mode: mode })
-  }
-
-  const handleCreateMatch = async (payload: Record<string, unknown>) => {
-    const res = await api.createMatch(payload)
-    await loadBootstrap()
-    notify(`已创建对局：${res.item.title}`)
-    await openMatch(res.item.id)
-  }
-
-  const handleUpdateExperimentGroup = async (matchId: string, group: string) => {
-    const result = await api.updateExperimentGroup(matchId, group)
-    await loadBootstrap()
-    notify(result.experimentGroup ? '实验组已更新' : '已移出实验组')
-  }
-
-  const handleStartLiveMatch = async (config: MatchConfig) => {
-    setStartingLive(true)
+  }, [book])
+  async function check() {
+    setChecking(true)
     try {
-      const res = await api.startLiveMatch(config)
-      await loadBootstrap()
-      await openMatch(res.match.id, res.turn.turn_number)
-      notify(`已接入实机对局：${res.match.title}（T${res.match.current_turn}）`)
+      setHealth(await api<Health>('health'))
+    } catch (e) {
+      setError(String(e))
     } finally {
-      setStartingLive(false)
+      setChecking(false)
     }
   }
-
-  const handleSyncTurn = async () => {
-    if (!selectedMatchId) return
-    setSyncingTurn(true)
-    try {
-      const res = await api.syncMatchTurn(selectedMatchId)
-      const detail = await api.getMatchDetail(selectedMatchId)
-      setMatchDetail(detail)
-      if (selectedTurn) {
-        const tRes = await api.getTurnDetail(selectedMatchId, res.turn.turn_number)
-        setSelectedTurn({ turn: tRes.turn, turnNumbers: tRes.turn_numbers })
-      }
-      await loadBootstrap()
-      notify(`已同步实机回合 T${res.turn.turn_number}`)
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '同步实机回合失败', 'amber')
-    } finally {
-      setSyncingTurn(false)
-    }
-  }
-
-  const handleThinkTurn = async () => {
-    if (!selectedMatchId) return
-    setThinkingTurn(true)
-    try {
-      const res = await api.thinkMatchTurn(selectedMatchId)
-      setAgentStatus(res.agent_status)
-      notify('已启动本回合思考，完成后将自动更新步骤')
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '启动思考失败', 'amber')
-    } finally {
-      setThinkingTurn(false)
-    }
-  }
-
-  const handleChatTurn = async (message: string, mode: 'ask' | 'rethink') => {
-    if (!selectedMatchId || !selectedTurn) return
-    setChatSubmitting(mode)
-    try {
-      const res = await api.chatTurn(selectedMatchId, {
-        turn_number: selectedTurn.turn.turn_number,
-        message,
-        mode,
-      })
-      if (res.agent_status) setAgentStatus(res.agent_status)
-      const detail = await api.getMatchDetail(selectedMatchId)
-      setMatchDetail(detail)
-      const tRes = await api.getTurnDetail(selectedMatchId, res.turn.turn_number)
-      setSelectedTurn({ turn: tRes.turn, turnNumbers: tRes.turn_numbers })
-      await loadBootstrap()
-      notify(
-        mode === 'rethink'
-          ? '已收到指令，小文正在重新推演本回合步骤...'
-          : '小文已回复你的提问'
+  useEffect(() => {
+    api<Book[]>('books')
+      .then((books) =>
+        setBook((books.find((b) => !b.synthetic) ?? books[0]).name),
       )
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '与小文交互失败', 'amber')
+      .catch((e) => setError(String(e)))
+    void check()
+  }, [])
+  useEffect(() => {
+    void refresh()
+  }, [refresh])
+  useEffect(() => {
+    if (!state?.job) return
+    const timer = setInterval(refresh, 1500)
+    return () => clearInterval(timer)
+  }, [state?.job, refresh])
+  const act: Action = async (op, body) => {
+    setBusy(true)
+    setError('')
+    setDismissed(false)
+    try {
+      const result = await api<any>(op, { book, ...body })
+      if (result.qid) setSelected(result.qid)
+      await refresh()
+      return result
+    } catch (e) {
+      setError(String(e))
+      await refresh()
     } finally {
-      setChatSubmitting(null)
+      setBusy(false)
     }
   }
-
-  const handleRunNextStep = async () => {
-    if (!selectedMatchId || !selectedTurn) return
-    setRunningNextStep(true)
-    try {
-      const res = await api.runNextStep(selectedMatchId, selectedTurn.turn.turn_number)
-      setAgentStatus(res.agent_status)
-      notify('已确认「下一步」：小文正在执行本回合，完成后将自动进入下一回合')
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '执行下一步失败', 'amber')
-    } finally {
-      setRunningNextStep(false)
-    }
-  }
-
-  const handleStartLoop = async () => {
-    if (!selectedMatchId) return
-    try {
-      const res = await api.startAgentLoop(selectedMatchId)
-      setAgentStatus(res.agent_status)
-      notify('小文已开始运行')
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '启动运行失败', 'amber')
-    }
-  }
-
-  const handlePauseLoop = async () => {
-    if (!selectedMatchId) return
-    try {
-      const res = await api.pauseAgentLoop(selectedMatchId)
-      setAgentStatus(res.agent_status)
-      notify('已发送暂停请求，当前步骤完成后停在人工确认处')
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '暂停运行失败', 'amber')
-    }
-  }
-
-  const handleToggleStrategy = async (id: string, enabled: boolean) => {
-    const res = await api.updateStrategy(id, { enabled })
-    setStrategies((prev) => prev.map((s) => (s.id === id ? res.item : s)))
-    await loadBootstrap()
-    notify(enabled ? `已启用策略「${res.item.title}」` : `已停用策略「${res.item.title}」`)
-  }
-
-  const handleCreateStrategy = async (payload: Partial<StrategyItem>) => {
-    const res = await api.createStrategy(payload)
-    await loadBootstrap()
-    notify(`已新增策略：${res.item.title}`)
-  }
-
-  const handleDeleteStrategy = async (id: string) => {
-    await api.deleteStrategy(id)
-    await loadBootstrap()
-    notify('策略已删除')
-  }
-
-  const handleDeleteMatch = async (matchId: string, title?: string) => {
-    const label = title ? `「${title}」` : '该对局'
-    if (!window.confirm(`确定删除对局记录${label}？此操作会同时删除该对局下的所有回合记录且不可恢复。`)) {
-      return
-    }
-    try {
-      await api.deleteMatch(matchId)
-      if (selectedMatchId === matchId) {
-        setSelectedMatchId(null)
-        setMatchDetail(null)
-        setSelectedTurn(null)
-        setAgentStatus(null)
-      }
-      await loadBootstrap()
-      notify(`已删除对局记录${label}`)
-    } catch (err) {
-      notify(err instanceof Error ? err.message : '删除对局失败', 'amber')
-    }
-  }
-
-  const handleSyncWiki = async (pullRemote = false) => {
-    const res = await api.syncWiki(pullRemote)
-    await loadBootstrap()
-    notify(`${res.live_note}（共 ${res.total} 篇）`)
-  }
-
-  const handleSelectNav = (nextNav: NavSection) => {
-    setNav(nextNav)
-    history.replaceState(
-      null,
-      '',
-      location.pathname + location.search + (nextNav === 'learning' ? '#learning' : '')
-    )
-    if (nextNav !== 'matches') {
-      setSelectedMatchId(null)
-      setMatchDetail(null)
-      setSelectedTurn(null)
-    }
-  }
-
-  const pageMeta = (() => {
-    if (nav === 'learning')
-      return { title: '复盘与学习', subtitle: '全局经验库、多轮对照实验与单局回合复盘' }
-    if (nav === 'strategies') {
-      return {
-        title: '策略库',
-        subtitle: '管理与开关全局战术规则 · 新建对局默认全量加载',
-      }
-    }
-    if (nav === 'wiki') {
-      return {
-        title: '文明 6 知识',
-        subtitle: '玩法导览、胜利条件、文明特性、单位与外交城邦百科全书',
-      }
-    }
-    if (matchDetail && selectedTurn) {
-      return {
-        title: `T${selectedTurn.turn.turn_number} 回合详情`,
-        subtitle: `${matchDetail.match.title} · 资源属性与 Agent 思考链路`,
-      }
-    }
-    if (matchDetail) {
-      return {
-        title: matchDetail.match.title,
-        subtitle: `${matchDetail.match.civilization} · ${matchDetail.match.leader} · 对局配置与回合查看`,
-      }
-    }
-    return {
-      title: '对局记录',
-      subtitle: '查看正在进行与已完成对局，进入详情管理配置或审查单回合思考链路',
-    }
-  })()
-
   return (
-    <AppShell
-      activeNav={nav}
-      onSelectNav={handleSelectNav}
-      pageTitle={pageMeta.title}
-      pageSubtitle={pageMeta.subtitle}
-      ongoingCount={overview?.counts.ongoing_matches ?? matches.filter((m) => m.status === 'ongoing').length}
-      strategyCount={overview?.counts.total_strategies ?? strategies.length}
-      wikiCount={overview?.counts.wiki_entries ?? 0}
-      onOpenSettings={() => setSettingsOpen(true)}
-    >
-      {nav === 'matches' && !matchDetail && (
-        <MatchesView
-          matches={matches}
-          overview={overview}
-          animateCharts={settings.animateCharts}
-          startingLive={startingLive}
-          strategies={strategies}
-          onSelectMatch={openMatch}
-          onCreateMatch={handleCreateMatch}
-          onStartLiveMatch={handleStartLiveMatch}
-          onUpdateExperimentGroup={handleUpdateExperimentGroup}
-          onDeleteMatch={handleDeleteMatch}
-        />
-      )}
-
-      {nav === 'matches' && matchDetail && (
-        <MatchDetailView
-          match={matchDetail.match}
-          config={matchDetail.config}
-          turns={matchDetail.turns}
-          truncations={matchDetail.truncations}
-          strategies={strategies}
-          modelPreset={overview?.model_preset}
-          selectedTurn={selectedTurn?.turn ?? null}
-          turnNumbers={selectedTurn?.turnNumbers ?? []}
-          agentStatus={agentStatus}
-          liveStream={liveStream}
-          strategicPlanRefreshToken={strategicPlanRefreshToken}
-          showToolPayloadsByDefault={settings.showToolPayloadsByDefault}
-          compactRows={settings.compactRows}
-          syncingTurn={syncingTurn}
-          thinkingTurn={thinkingTurn}
-          runningNextStep={runningNextStep}
-          chatSubmitting={chatSubmitting}
-          onBackToMatches={() => {
-            setSelectedMatchId(null)
-            setMatchDetail(null)
-            setSelectedTurn(null)
-            setAgentStatus(null)
+    <>
+      <header>
+        <div className="wrap top">
+          <div className="brand">
+            <span>
+              <Layers size={22} />
+            </span>
+            小文<small>Agent V1</small>
+          </div>
+          <nav>
+            {tabs.map((t, i) => {
+              const Icon = icons[i]
+              return (
+                <button
+                  key={t}
+                  className={tab === i ? 'active' : ''}
+                  onClick={() => setTab(i)}
+                >
+                  <Icon size={17} />
+                  {t}
+                </button>
+              )
+            })}
+          </nav>
+          {state && (
+            <select
+              aria-label="教学库"
+              disabled={busy}
+              value={book}
+              onChange={(e) => {
+                setState(undefined)
+                setSelected('')
+                setBook(e.target.value)
+                setError('')
+              }}
+            >
+              {state.books.map((b) => (
+                <option key={b.name} value={b.name}>
+                  {b.synthetic ? '合成' : '实机'} · {b.name}
+                </option>
+              ))}
+            </select>
+          )}
+        </div>
+      </header>
+      <main className="wrap">
+        <div className="heading">
+          <div>
+            <div className="eyebrow">
+              文明 VI / {state?.synthetic ? '合成试验' : '开发局'}
+            </div>
+            <h1>{tabs[tab]}</h1>
+          </div>
+          {state && (
+            <div className="actions">
+              {tab === 0 && (
+                <button onClick={() => setTab(1)}>
+                  查看训练 <ArrowRight size={15} />
+                </button>
+              )}
+              {tab === 1 && (
+                <button onClick={() => setTab(2)}>
+                  查看评测 <ArrowRight size={15} />
+                </button>
+              )}
+              {state.synthetic && <span className="tag amber">合成数据</span>}
+            </div>
+          )}
+        </div>
+        <Connectivity
+          health={health}
+          refresh={() => {
+            void refresh()
+            void check()
           }}
-          onSaveConfig={handleSaveConfig}
-          onSelectTurn={openTurn}
-          onBackToTurns={() => setSelectedTurn(null)}
-          onSyncTurn={handleSyncTurn}
-          onThinkTurn={handleThinkTurn}
-          onRunNextStep={handleRunNextStep}
-          onChatTurn={handleChatTurn}
-          onStartLoop={handleStartLoop}
-          onPauseLoop={handlePauseLoop}
-          onSwitchActionMode={handleSwitchActionMode}
-          onDeleteMatch={() => handleDeleteMatch(matchDetail.match.id, matchDetail.match.title)}
+          loading={checking}
         />
-      )}
-
-      {nav === 'learning' && <LearningView matches={matches} notify={notify} />}
-      {nav === 'strategies' && (
-        <StrategiesView
-          strategies={strategies}
-          onImported={loadBootstrap}
-          notify={notify}
-          onToggleStrategy={handleToggleStrategy}
-          onCreateStrategy={handleCreateStrategy}
-          onDeleteStrategy={handleDeleteStrategy}
-        />
-      )}
-
-      {nav === 'wiki' && (
-        <WikiView onSyncWiki={handleSyncWiki} />
-      )}
-
-      <SettingsDrawer
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        settings={settings}
-        onChange={setSettings}
-        onReset={() => {
-          setSettings({
-            animateCharts: !prefersReduced,
-            showToolPayloadsByDefault: false,
-            compactRows: false,
-          })
-          notify('已恢复默认显示设置')
-        }}
-      />
-
-      <Toast toast={toast} />
-    </AppShell>
+        {(error || (!dismissed && state?.error)) && (
+          <div role="alert" className="notice">
+            {error || state?.error}
+            <button
+              onClick={() => {
+                setError('')
+                setDismissed(true)
+              }}
+            >
+              关闭
+            </button>
+          </div>
+        )}
+        {(busy || state?.job) && (
+          <div className="progress">
+            <LoaderCircle className="spin" size={16} />
+            {state?.job ? `训练中 · ${state.job.steps} 次更新` : '执行中'}
+          </div>
+        )}
+        {state && tab === 0 && (
+          <Workspace
+            key={book}
+            {...{ state, health, selected, setSelected, act, busy }}
+          />
+        )}
+        {state && tab === 1 && (
+          <Training
+            key={book}
+            state={state}
+            busy={busy || !!state.job}
+            train={(steps) => act('fit', { steps })}
+          />
+        )}
+        {state && tab === 2 && <Evaluation state={state} />}
+        {state && (
+          <footer>
+            <Check size={15} />
+            {state.synthetic
+              ? '合成试验 · 仅用于开发验证'
+              : state.allowSubmit
+                ? '已开放教学提交'
+                : '实机观察模式'}
+            <span>协议 xw.agent.v1.0</span>
+          </footer>
+        )}
+      </main>
+    </>
   )
 }
