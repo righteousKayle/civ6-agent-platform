@@ -62,6 +62,7 @@ class TestData(unittest.TestCase):
         start["input"]["memory"]["through_step"] = 2
         start["input"]["memory"]["events"] = []
         start["result"].update(terminal=None, request_id="r0")
+        w["meta"]["episode_start"] = False
         rows = select([start, w])
         self.assertEqual([r["done"] for r in rows], [False, True])
         self.assertEqual(sum(r["weight"] for r in rows), 1)
@@ -106,3 +107,23 @@ class TestData(unittest.TestCase):
             self.assertEqual(
                 annotations(rows, count=2, seed=1), annotations(rows, count=2, seed=1)
             )
+
+    def test_missing_prefix_and_disguised_actions(self):
+        for flags in [
+            dict(episode_start=False),
+            dict(forced=True),
+            dict(teacher_calls=1),
+            dict(rule_actions=1),
+        ]:
+            w = fixtures()[3]
+            w["meta"].update(flags)
+            self.assertFalse(select([w]))
+            self.assertFalse(select([w], "value"))
+
+    def test_future_plan(self):
+        inp = event()["input"]
+        inp["memory"]["plan"] = dict(turn=41, review_turn=48)
+        with self.assertRaises(ValueError):
+            packet(inp)
+        inp["memory"]["plan"]["turn"] = 40
+        self.assertIn("input", packet(inp))

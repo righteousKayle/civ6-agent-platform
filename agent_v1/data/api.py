@@ -101,6 +101,17 @@ def partition(events: list[dict]) -> dict:
 
 def _complete(episode):
     steps = [e["meta"]["step"] for e in episode]
+    # Rollouts must prove where the recorded episode began. Development branches
+    # may begin later, but the two arms must start at the identical save and step.
+    first = episode[0]["meta"]
+    if (
+        first["mode"] == "rollout"
+        and steps[0] != 0
+        and first.get("episode_start") is not True
+    ):
+        return False
+    if any(e["meta"].get("episode_start") is True for e in episode[1:]):
+        return False
     if any(b != a + 1 for a, b in zip(steps, steps[1:])):
         return False
     turns = [e["input"]["state"]["turn"] for e in episode]
@@ -165,7 +176,11 @@ def _pair(arms):
         )
     ):
         return None, "mismatched_pair"
-    if {ma.get("arm"), mb.get("arm")} != {"A", "B"} or a["input"] != b["input"]:
+    if (
+        ma["step"] != mb["step"]
+        or {ma.get("arm"), mb.get("arm")} != {"A", "B"}
+        or a["input"] != b["input"]
+    ):
         return None, "different_start"
     for ep in arms:
         if ep[0]["decision"]["source"] not in ("student", "branch"):
@@ -255,6 +270,10 @@ def _select(events, objective, model, *, synthetic):
             e["meta"]["model"] != model
             or e["meta"]["mode"] != "rollout"
             or e["decision"]["source"] != "student"
+            or e["meta"].get("forced", False)
+            or e["decision"].get("forced", False)
+            or e["meta"].get("teacher_calls", 0)
+            or e["meta"].get("rule_actions", 0)
             for e in ep
         ):
             excluded["not_current_student"] += len(ep)
