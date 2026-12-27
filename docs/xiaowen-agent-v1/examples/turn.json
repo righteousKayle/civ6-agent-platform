@@ -1,0 +1,42 @@
+{
+  "meta": {
+    "schema": "xw.agent.v1.0", "synthetic": true, "map_family": "demo-map",
+    "episode_id": "demo-A", "split": "train", "mode": "demo",
+    "model": "fixture-only", "environment": "mock-1", "step": 4
+  },
+  "input": {
+    "state": {
+      "obs_id": "obs-40-4", "turn": 40, "active": true, "blocker": "choose_production",
+      "entities": [
+        {"id": "city:7", "kind": "city", "visible": true, "as_of": 40,
+         "values": {"x": 3, "y": 5, "population": 4, "production": 9.5, "faith_pressure": null}},
+        {"id": "player:1", "kind": "rival", "visible": true, "as_of": 40,
+         "values": {"converted_civs": 1, "religion_needed": 2}}
+      ]
+    },
+    "actions": {
+      "obs_id": "obs-40-4", "complete": true,
+      "items": [
+        {"key": "a1", "actor": "city:7", "verb": "set_production", "args": {"item": "UNIT_BUILDER"}, "legal": true, "reason": null},
+        {"key": "a2", "actor": "city:7", "verb": "set_production", "args": {"item": "UNIT_SCOUT"}, "legal": true, "reason": null},
+        {"key": "a3", "actor": "player:self", "verb": "end_turn", "args": {}, "legal": false, "reason": "required_production"}
+      ]
+    },
+    "memory": {
+      "through_step": 3,
+      "events": [{"step": 3, "turn": 39, "subject": "city:7", "event": "production_finished"}],
+      "plan": null
+    }
+  },
+  "decision": {
+    "obs_id": "obs-40-4", "key": "a2", "source": "teacher",
+    "plan": {"id": "p1", "op": "create", "target": "city:7", "metric": "production_finished", "review_turn": 48},
+    "logp": null, "value": null
+  },
+  "result": {
+    "obs_id": "obs-40-4", "key": "a2", "request_id": "req-4",
+    "status": "confirmed", "after_obs_id": "obs-40-5",
+    "evidence": {"production_type": "UNIT_SCOUT"}, "terminal": null,
+    "intervention": false, "recovered": false
+  }
+}
