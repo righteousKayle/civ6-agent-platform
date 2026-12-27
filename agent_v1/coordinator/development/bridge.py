@@ -34,6 +34,18 @@ class Bridge:
     def inspect(self):
         return self.call("inspect_game")
 
+    def snapshot(self, scope):
+        snapshot = self.inspect()
+        if scope == "unit":
+            grid = self.call("inspect_map")
+            if (snapshot["session"], snapshot["turn"]) != (
+                grid["session"],
+                grid["turn"],
+            ):
+                raise ValueError("map changed during inspection")
+            snapshot["tiles"] = grid["tiles"]
+        return snapshot
+
     def check(self, snapshot, item, request_id):
         payload = dict(
             **request(item),
@@ -74,7 +86,9 @@ def capture(
 
 
 def preflight(bridge, row, decision, request_id):
-    snapshot = bridge.inspect()
+    snapshot = (
+        bridge.snapshot(row["scope"]) if row["scope"] == "unit" else bridge.inspect()
+    )
     inp = row["input"]
     if (
         snapshot["session"] != row["session"]
@@ -87,7 +101,9 @@ def preflight(bridge, row, decision, request_id):
     if changed(snapshot, item):
         raise ValueError("postcondition already satisfied before execution")
     payload = bridge.check(snapshot, item, request_id)
-    latest = bridge.inspect()
+    latest = (
+        bridge.snapshot(row["scope"]) if row["scope"] == "unit" else bridge.inspect()
+    )
     if (
         latest["session"] != row["session"]
         or observe(latest, row["scope"], row["subject"], memory=inp["memory"]) != inp

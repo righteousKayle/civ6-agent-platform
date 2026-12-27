@@ -12,7 +12,7 @@ root=.civ6-ai/v1-lessons/new-session
 "$py" -m agent_v1.coordinator.development "$root" teach --url http://127.0.0.1:18869/v1 --limit 1
 §§§
 
-以上教学端口是本地测试实例，启动后以实际地址为准。capture 获取当前可见局面和一个决策范围。civic 和 research 使用全局候选，production 与 policy 需带 --subject 城市或槽位编号。movement 与 attack 使用单位编号。候选集合只代表选定范围。attack 仅供只读分析，实机击杀等效果需要战斗事件证明。执行前检查当前 session、回合、候选、合法性与目标。当前游戏的控制者必须独占实机。
+以上教学端口是本地测试实例，启动后以实际地址为准。capture 获取当前可见局面和一个决策范围。civic 和 research 使用全局候选，production 与 policy 需带 --subject 城市或槽位编号。unit 使用单位编号，合并游戏提供的单位指令、可达格与攻击候选，并读取附近可见地块。当前可执行建城和移动，建城需同时观察到开拓者消失和同坐标城市出现。movement 与 attack 使用单位编号。候选集合只代表选定范围。attack 仅供只读分析，实机击杀等效果需要战斗事件证明。执行前检查当前 session、回合、候选、合法性与目标。当前游戏的控制者必须独占实机。
 
 §§§sh
 "$py" -m agent_v1.coordinator.development "$root" human "$qid" "$key"

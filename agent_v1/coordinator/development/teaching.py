@@ -43,6 +43,16 @@ def submit(store, bridge, qid, source):
                     raise ValueError("stale episode memory")
                 if row["input"]["state"]["turn"] < last["input"]["state"]["turn"]:
                     raise ValueError("turn moved backwards")
+            item = next(
+                x
+                for x in row["input"]["actions"]["items"]
+                if x["key"] == decision["key"]
+            )
+            if row["scope"] == "unit" and item["verb"] not in (
+                "move_unit",
+                "found_city",
+            ):
+                raise ValueError("该动作需要额外的实机回执支持")
             rid = uuid4().hex
             payload = preflight(bridge, row, decision, rid)
             db.execute(

@@ -146,3 +146,23 @@ class TeachingTest(unittest.TestCase):
         self.assertFalse(bridge.changed(snap, item))
         snap["units"]["3"]["y"] = 3
         self.assertTrue(bridge.changed(snap, item))
+
+    def test_unit_choices_and_fog(self):
+        from agent_v1.world.api import encode
+
+        snap = self.native.snapshot
+        snap.update(
+            units={"3": dict(x=1, y=2, type="UNIT_SETTLER", moves=2)},
+            unit_actions={"3": ["found_city", "skip_unit"]},
+            unit_move_options={"3": [dict(x=1, y=3), dict(x=2, y=2)]},
+            tiles=[dict(x=1, y=2, v=2), dict(x=2, y=2, v=1)],
+        )
+        inp = bridge.observe(snap, "unit", 3)
+        self.assertEqual(len(inp["state"]["entities"]), 2)
+        self.assertEqual(len(encode(inp)["actions"]), 4)
+        found = next(i for i in inp["actions"]["items"] if i["verb"] == "found_city")
+        self.assertEqual(bridge.request(found)["parameters"], dict(unit_id=3))
+        snap["cities"]["4"] = dict(x=1, y=2)
+        self.assertFalse(bridge.changed(snap, found))
+        snap["units"].clear()
+        self.assertTrue(bridge.changed(snap, found))

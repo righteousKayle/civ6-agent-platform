@@ -39,6 +39,17 @@ VERBS = (
     "melee_attack",
     "ranged_attack",
     "air_attack",
+    "found_city",
+    "skip_unit",
+    "sleep_unit",
+    "fortify_unit",
+    "alert_unit",
+    "heal_unit",
+    "rush_wonder",
+    "rush_district",
+    "activate_great_person",
+    "remove_feature",
+    "harvest_resource",
 )
 FIELDS = (
     "x y population production faith_pressure converted_civs religion_needed "

@@ -9,7 +9,7 @@ import json
 from agent_v1.world.api import empty_memory, make_actions, encode
 from agent_v1.data.teacher import validate_input
 
-SCOPES = ("research", "civic", "production", "policy", "movement", "attack")
+SCOPES = ("research", "civic", "production", "policy", "movement", "attack", "unit")
 CITY_FIELDS = (
     "x",
     "y",
@@ -58,6 +58,36 @@ def fields(d, names):
 def options(snapshot, scope, subject):
     if scope not in SCOPES:
         raise ValueError("unsupported decision scope")
+    if scope == "unit":
+        if type(subject) != int or str(subject) not in snapshot["units"]:
+            raise ValueError("unknown unit")
+        actor = "unit:" + str(subject)
+        unit = snapshot["units"][str(subject)]
+        items = [
+            dict(
+                actor=actor,
+                verb=verb,
+                args=fields(unit, ("x", "y")) if verb == "found_city" else {},
+                legal=True,
+                reason=None,
+            )
+            for verb in snapshot["unit_actions"].get(str(subject), [])
+        ]
+        for mode in ("movement", "attack"):
+            if mode == "movement" and not snapshot.get("unit_move_options", {}).get(
+                str(subject)
+            ):
+                continue
+            if mode == "attack" and not any(
+                x["parameters"].get("unit_id") == subject
+                for x in snapshot.get("attack_options", [])
+            ):
+                continue
+            items.extend(options(snapshot, mode, subject))
+        return sorted(
+            items,
+            key=lambda i: (i["verb"], i["args"].get("x", 0), i["args"].get("y", 0)),
+        )
     if scope in ("movement", "attack"):
         if type(subject) != int or str(subject) not in snapshot["units"]:
             raise ValueError("unknown unit")
@@ -133,6 +163,8 @@ def options(snapshot, scope, subject):
 
 def request(item):
     args = dict(item["args"])
+    if item["verb"] == "found_city":
+        args = {}
     if item["actor"].startswith("unit:"):
         args["unit_id"] = int(item["actor"].split(":")[1])
     if item["verb"] == "set_production":
@@ -172,6 +204,33 @@ def observe(snapshot, scope, subject=None, *, memory=None):
                     id=f"{kind}:{ident}", kind=kind, visible=True, as_of=turn, values=v
                 )
             )
+    if scope == "unit":
+        unit = snapshot["units"][str(subject)]
+        for tile in snapshot.get("tiles", []):
+            if (
+                tile.get("v") != 2
+                or max(abs(tile["x"] - unit["x"]), abs(tile["y"] - unit["y"])) > 4
+            ):
+                continue
+            values = fields(tile, ("x", "y"))
+            values.update(
+                terrain=tile.get("t"), kind=tile.get("f"), resource=tile.get("rs")
+            )
+            values.update(
+                zip(
+                    ("food", "production", "gold", "science", "culture", "faith"),
+                    tile.get("ylds", []),
+                )
+            )
+            entities.append(
+                dict(
+                    id=f"tile:{tile['x']}:{tile['y']}",
+                    kind="tile",
+                    visible=True,
+                    as_of=turn,
+                    values=values,
+                )
+            )
     state = dict(
         turn=turn,
         active=True,
@@ -206,6 +265,11 @@ def changed(snapshot, item):
     """Positive postcondition evidence only. Unknown is never converted to success."""
     verb = item["verb"]
     args = item["args"]
+    if verb == "found_city":
+        return item["actor"].split(":")[1] not in snapshot["units"] and any(
+            city.get("x") == args["x"] and city.get("y") == args["y"]
+            for city in snapshot["cities"].values()
+        )
     if verb == "move_unit":
         unit = snapshot["units"].get(item["actor"].split(":")[1], {})
         return unit.get("x") == args["x"] and unit.get("y") == args["y"]

@@ -167,7 +167,7 @@ class Console:
             civic=[None],
             policy=list(map(int, snapshot.get("available_policies", {}))),
             production=list(map(int, snapshot.get("available_production", {}))),
-            movement=list(map(int, snapshot.get("unit_move_options", {}))),
+            unit=list(map(int, snapshot.get("units", {}))),
             attack=sorted(
                 {
                     a["parameters"]["unit_id"]
@@ -198,7 +198,11 @@ class Console:
         ):
             raise ValueError("请填写地图族、局号和环境版本")
         with exclusive(book.root, "game"):
-            snapshot = self.bridge.inspect()
+            snapshot = (
+                self.bridge.snapshot("unit")
+                if body["scope"] == "unit"
+                else self.bridge.inspect()
+            )
             memory = None
             for event in receipts(book):
                 meta = event["meta"]

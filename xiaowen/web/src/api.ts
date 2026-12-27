@@ -97,6 +97,7 @@ export const scopes: Record<string, string> = {
   production: '城市生产',
   policy: '政策卡',
   movement: '单位移动',
+  unit: '单位决策',
   attack: '单位攻击',
 }
 export const statuses: Record<string, string> = {
@@ -109,5 +110,15 @@ export const statuses: Record<string, string> = {
 }
 export function choiceLabel(c: Choice) {
   const a = c.args
-  return a.item || `${c.verb} · (${a.x}, ${a.y})`
+  const verbs: Record<string, string> = {
+    found_city: '建立城市',
+    skip_unit: '跳过本回合',
+    sleep_unit: '休眠',
+    fortify_unit: '驻防',
+    alert_unit: '警戒',
+    heal_unit: '治疗',
+    move_unit: '移动',
+  }
+  if (c.verb !== 'move_unit' && verbs[c.verb]) return verbs[c.verb]
+  return a.item || `${verbs[c.verb] ?? c.verb} · (${a.x}, ${a.y})`
 }
