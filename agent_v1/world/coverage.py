@@ -119,6 +119,22 @@ def audit(records):
             for v in e["values"].values()
         )
         encoded = encode(inp)
+        # Two different keys with identical features cannot be distinguished by
+        # the current policy even when both are present in a legal set.
+        signatures = [
+            (actor, verb, tuple(features))
+            for actor, verb, features, legal in zip(
+                encoded.get("actor_index", []),
+                encoded.get("verb_index", []),
+                encoded.get("actions", []),
+                encoded.get("legal", []),
+            )
+            if legal
+        ]
+        row["encoded_collisions"] += len(signatures) - len(set(signatures))
+        row["unknown_verbs"] += sum(verb == 0 for _, verb, _ in signatures)
+        if "reason" in encoded:
+            row[encoded["reason"]] += 1
         mapping = dict(zip(encoded.get("action_keys", []), encoded.get("legal", [])))
         found = mapping.get(record["decision"]["key"], False)
         row["mapped"] += found

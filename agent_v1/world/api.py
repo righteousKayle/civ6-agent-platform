@@ -7,6 +7,18 @@ from copy import deepcopy
 
 from .memory import advance, empty_memory, restore, snapshot
 
+__all__ = [
+    "advance",
+    "empty_memory",
+    "restore",
+    "snapshot",
+    "encode",
+    "make_actions",
+    "stable_key",
+    "QueryCache",
+    "refresh",
+]
+
 VERBS = (
     "unknown",
     "set_production",
@@ -168,6 +180,7 @@ def encode(input: dict) -> dict:
             ),
         ]
     keys = []
+    key_set = set()
     seen = set()
     legal = []
     actors = []
@@ -178,7 +191,7 @@ def encode(input: dict) -> dict:
         token = stable_key(item)
         verb = item["verb"]
         actor = item["actor"]
-        if not isinstance(key, str) or not key or key in keys or token in seen:
+        if not isinstance(key, str) or not key or key in key_set or token in seen:
             raise ValueError("duplicate or missing action")
         if type(item["legal"]) != bool or not isinstance(item["args"], dict):
             raise ValueError("invalid candidate")
@@ -189,6 +202,7 @@ def encode(input: dict) -> dict:
             or (args.get("target") is not None and args["target"] not in indices)
         ):
             return refresh("unobserved_entity")
+        key_set.add(key)
         keys.append(key)
         seen.add(token)
         legal.append(item["legal"])

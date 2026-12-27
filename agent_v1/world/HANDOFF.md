@@ -9,3 +9,5 @@ python3 -m unittest discover -s agent_v1/world/tests -p 'test_*.py'
 ```
 
 仅离线 CPU 合成验证，协议 xw.agent.v1.0。实机交接和真实指标待验。交接给 I 集成。
+
+补充第 8 项测试与覆盖报告。encoded_collisions 列出动作键不同、编码相同的合法选项，unknown_verbs 单列词表外命令，真实回放先检查这两个数。
